@@ -1,0 +1,1854 @@
+//! App state, worker events and the actions the screens call.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::config::{self, APP_NAME, AppDirs, Connection, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
+use crate::db::{ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, ServerInfo};
+use crate::editsql::EditTarget;
+use crate::guard;
+use crate::history::History;
+use crate::result::{BYTE_BUDGET, Capped, ColKind, ColumnMeta, ResultTable};
+use crate::secrets;
+use crate::sqltext;
+use crate::theme::Palette;
+use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
+
+use super::dialogs::Dialog;
+use super::editor::{CompletionSource, EditorState, RunRequest};
+use super::grid::{GridState, TableEdit};
+use super::widgets::Toasts;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxMode {
+    Auto,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabKind {
+    Query,
+    Table { schema: String, table: String },
+}
+
+pub struct ResultView {
+    pub columns: Vec<ColumnMeta>,
+    pub table: ResultTable,
+    pub capped: Option<Capped>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSummary {
+    pub rows: usize,
+    pub capped: Option<Capped>,
+    pub elapsed: Duration,
+    pub affected: Option<u64>,
+}
+
+pub enum SessionState {
+    Closed,
+    Opening { since: Instant },
+    Ready,
+    Failed(DbError),
+}
+
+pub struct Running {
+    pub run_id: u64,
+    pub started: Instant,
+    pub sql: String,
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+    pub connection: String,
+    pub database: String,
+    pub editor: EditorState,
+    pub session: Option<SessionId>,
+    pub session_state: SessionState,
+    /// SQL to run once the session is open: (sql, first line in the editor).
+    pub pending: Option<(String, u32)>,
+    pub running: Option<Running>,
+    pub run_first_line: u32,
+    /// The SQL of the last run, for "Run again" and the re-run after Apply.
+    pub last_sql: String,
+    /// The table the last run read from, for "Copy as INSERT".
+    pub source_table: Option<String>,
+    pub results: Vec<ResultView>,
+    pub messages: Vec<String>,
+    pub error: Option<DbError>,
+    pub active_result: usize,
+    pub tx_mode: TxMode,
+    pub in_transaction: bool,
+    pub summary: Option<RunSummary>,
+    pub evicted: bool,
+    pub last_viewed: u64,
+    pub grid: GridState,
+    pub edit: Option<TableEdit>,
+    pub edit_note: Option<String>,
+    /// The full value fetched for the side panel: (row, col, text).
+    pub full_value: Option<(usize, usize, String)>,
+    pub show_value_panel: bool,
+    pub close_after_transaction: bool,
+}
+
+impl Tab {
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Still opening its session: no query has reached the server yet.
+    pub fn is_connecting(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.run_id == 0)
+    }
+
+    pub fn result_bytes(&self) -> usize {
+        self.results.iter().map(|r| r.table.bytes()).sum()
+    }
+}
+
+/// Schema objects for one schema, loaded on demand.
+#[derive(Default)]
+pub struct SchemaNode {
+    pub name: String,
+    pub expanded: bool,
+    pub objects: Option<Vec<DbObject>>,
+    /// Columns by table name, in table order.
+    pub columns: Option<HashMap<String, Vec<ColumnInfo>>>,
+    pub expanded_tables: std::collections::HashSet<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SchemaCache {
+    pub databases: Vec<String>,
+    pub schemas: Vec<SchemaNode>,
+    pub loaded: bool,
+    pub error: Option<String>,
+    /// Built on first use and dropped when the schema data changes.
+    completion: Option<Arc<CompletionSource>>,
+}
+
+impl SchemaCache {
+    pub fn schema_mut(&mut self, name: &str) -> Option<&mut SchemaNode> {
+        self.completion = None;
+        self.schemas.iter_mut().find(|s| s.name == name)
+    }
+
+    pub fn columns_of(&self, schema: &str, table: &str) -> Option<&[ColumnInfo]> {
+        let node = self.schemas.iter().find(|s| s.name == schema)?;
+        let columns = node.columns.as_ref()?;
+        Some(columns.get(table).map(Vec::as_slice).unwrap_or(&[]))
+    }
+
+    pub fn completion(&mut self) -> Arc<CompletionSource> {
+        if self.completion.is_none() {
+            self.completion = Some(Arc::new(self.build_completion()));
+        }
+
+        self.completion.clone().unwrap_or_default()
+    }
+
+    fn build_completion(&self) -> CompletionSource {
+        let mut source = CompletionSource {
+            schemas: self.schemas.iter().map(|s| s.name.clone()).collect(),
+            ..Default::default()
+        };
+
+        for schema in &self.schemas {
+            if let Some(objects) = &schema.objects {
+                source
+                    .tables
+                    .extend(objects.iter().map(|o| (schema.name.clone(), o.name.clone())));
+            }
+
+            for (table, columns) in schema.columns.iter().flatten() {
+                source
+                    .columns
+                    .entry(table.to_lowercase())
+                    .or_default()
+                    .extend(columns.iter().map(|c| c.name.clone()));
+            }
+        }
+
+        source
+    }
+}
+
+/// Groups a schema's columns by table, keeping their order.
+fn by_table(columns: Vec<ColumnInfo>) -> HashMap<String, Vec<ColumnInfo>> {
+    let mut map: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+
+    for column in columns {
+        map.entry(column.table.clone()).or_default().push(column);
+    }
+
+    map
+}
+
+/// Tree sessions kept open after switching away, so switching back is instant.
+const PARKED_METAS: usize = 3;
+
+/// The tree's connection: one session per current connection and database.
+pub struct Meta {
+    pub session: SessionId,
+    pub connection: String,
+    pub database: String,
+    pub state: SessionState,
+    pub info: Option<ServerInfo>,
+}
+
+pub struct TestState {
+    pub result: Option<Result<ServerInfo, DbError>>,
+}
+
+pub struct App {
+    pub dirs: AppDirs,
+    pub settings: Settings,
+    pub connections: Vec<Connection>,
+    pub worker: WorkerHandle,
+    pub palette: Palette,
+    next_id: u64,
+    view_clock: u64,
+    pub current: Option<String>,
+    pub meta: Option<Meta>,
+    /// Ready tree sessions of recently used connections, oldest first.
+    parked: Vec<Meta>,
+    pub caches: HashMap<(String, String), SchemaCache>,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub probes: HashMap<String, bool>,
+    pub toasts: Toasts,
+    pub dialogs: Vec<Dialog>,
+    pub tests: HashMap<u64, TestState>,
+    pub history: History,
+    pub tree_filter: String,
+    pub title: String,
+    pub allow_close: bool,
+    pub dark_title_bar: Option<bool>,
+    pub value_requests: HashMap<u64, (u64, usize, usize)>,
+    pub apply_runs: HashMap<u64, u64>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, dirs: AppDirs) -> Self {
+        dirs.ensure();
+        let settings = config::load_settings(&dirs);
+        let mut toasts = Toasts::default();
+        let connections = match config::load_connections(&dirs) {
+            Ok(connections) => connections,
+            Err(error) => {
+                toasts.show(error);
+                Vec::new()
+            }
+        };
+        for connection in &connections {
+            if let Err(error) = secrets::migrate_password(&connection.id, &connection.user) {
+                toasts.show(format!(
+                    "Could not move the saved password for {}: {error}",
+                    connection.name
+                ));
+            }
+        }
+        let repaint_ctx = ctx.clone();
+        let worker = worker::start(Arc::new(move || repaint_ctx.request_repaint()));
+        let history = History::new(dirs.clone());
+
+        let mut app = Self {
+            dirs,
+            settings,
+            connections,
+            worker,
+            palette: Palette::dark(),
+            next_id: 1,
+            view_clock: 0,
+            current: None,
+            meta: None,
+            parked: Vec::new(),
+            caches: HashMap::new(),
+            tabs: Vec::new(),
+            active: 0,
+            probes: HashMap::new(),
+            toasts,
+            dialogs: Vec::new(),
+            tests: HashMap::new(),
+            history,
+            tree_filter: String::new(),
+            title: String::new(),
+            allow_close: false,
+            dark_title_bar: None,
+            value_requests: HashMap::new(),
+            apply_runs: HashMap::new(),
+        };
+
+        app.apply_theme_choice(ctx);
+        app.update_probes();
+
+        // Tabs first, so opening the last connection does not add an empty tab.
+        app.restore_tabs();
+        let restored = app
+            .active_tab()
+            .and_then(|t| app.connection(&t.connection))
+            .is_some_and(|c| c.enabled);
+
+        if restored {
+            // The tree follows the restored tab; its connection stays as saved.
+            app.activate(app.active);
+        } else if let Some(id) = app
+            .settings
+            .last_connection
+            .clone()
+            .filter(|id| app.connection(id).is_some_and(|c| c.enabled))
+        {
+            app.select_connection(&id);
+        }
+
+        app
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn connection(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn current_connection(&self) -> Option<&Connection> {
+        self.current.as_deref().and_then(|id| self.connection(id))
+    }
+
+    pub fn current_database(&self) -> Option<String> {
+        self.meta.as_ref().map(|m| m.database.clone())
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    pub fn cache(&self) -> Option<&SchemaCache> {
+        let meta = self.meta.as_ref()?;
+        self.caches.get(&(meta.connection.clone(), meta.database.clone()))
+    }
+
+    pub fn cache_mut(&mut self) -> Option<&mut SchemaCache> {
+        let key = {
+            let meta = self.meta.as_ref()?;
+            (meta.connection.clone(), meta.database.clone())
+        };
+        self.caches.get_mut(&key)
+    }
+
+    pub fn cache_for(&self, connection: &str, database: &str) -> Option<&SchemaCache> {
+        self.caches.get(&(connection.to_owned(), database.to_owned()))
+    }
+
+    pub fn apply_theme_choice(&mut self, ctx: &egui::Context) {
+        let preference = match self.settings.theme {
+            ThemeChoice::System => egui::ThemePreference::System,
+            ThemeChoice::Light => egui::ThemePreference::Light,
+            ThemeChoice::Dark => egui::ThemePreference::Dark,
+        };
+        ctx.set_theme(preference);
+    }
+
+    pub fn save_settings(&self) {
+        let _ = config::save_settings(&self.dirs, &self.settings);
+    }
+
+    pub fn save_connections(&mut self) {
+        if let Err(error) = config::save_connections(&self.dirs, &self.connections) {
+            self.toasts.show(format!("Could not save connections: {error}"));
+        }
+
+        self.update_probes();
+    }
+
+    pub fn update_probes(&self) {
+        let probes = self
+            .connections
+            .iter()
+            .filter(|c| c.probe_port && !c.host.is_empty())
+            .map(|c| Probe {
+                key: c.id.clone(),
+                host: c.host.clone(),
+                port: c.port,
+            })
+            .collect();
+        self.worker.send(Command::SetProbes(probes));
+    }
+
+    pub fn connect_request(&self, connection: &Connection, database: Option<String>) -> ConnectRequest {
+        let password = secrets::load_password(&connection.id).ok().flatten();
+        ConnectRequest {
+            ca_path: connection.ca_path(&self.dirs),
+            connection: connection.clone(),
+            password,
+            database,
+            timeout: crate::db::CONNECT_TIMEOUT,
+        }
+    }
+
+    // ----- Connection and tree -----
+
+    pub fn select_connection(&mut self, id: &str) {
+        let Some(connection) = self.connection(id).cloned() else {
+            return;
+        };
+
+        if !connection.enabled {
+            self.toasts.show(format!("{} is disabled.", connection.name));
+            return;
+        }
+
+        // Come back to the database last used on this connection.
+        let database = match &self.meta {
+            Some(meta) if meta.connection == id => meta.database.clone(),
+            _ if self.settings.last_connection.as_deref() == Some(id) => self
+                .settings
+                .last_database
+                .clone()
+                .unwrap_or_else(|| connection.database.clone()),
+            _ => connection.database.clone(),
+        };
+
+        self.current = Some(id.to_owned());
+        self.remember(id, &database);
+        self.open_meta(&connection, database);
+
+        // The active query tab follows the connection.
+        let rebind = self
+            .active_tab()
+            .is_some_and(|t| t.kind == TabKind::Query && t.connection != id && !t.is_running() && !t.in_transaction);
+
+        if rebind {
+            let database = self.current_database().unwrap_or_default();
+            self.rebind_active_tab(id.to_owned(), database);
+        }
+
+        if self.tabs.is_empty() {
+            self.new_query_tab(String::new());
+        }
+    }
+
+    fn remember(&mut self, connection: &str, database: &str) {
+        let same = self.settings.last_connection.as_deref() == Some(connection)
+            && self.settings.last_database.as_deref() == Some(database);
+
+        if !same {
+            self.settings.last_connection = Some(connection.to_owned());
+            self.settings.last_database = Some(database.to_owned());
+            self.save_settings();
+        }
+    }
+
+    pub fn open_meta(&mut self, connection: &Connection, database: String) {
+        if let Some(old) = self.meta.take() {
+            self.park(old);
+        }
+
+        if let Some(index) = self
+            .parked
+            .iter()
+            .position(|m| m.connection == connection.id && m.database == database)
+        {
+            self.meta = Some(self.parked.remove(index));
+            self.load_visible_schemas();
+            return;
+        }
+
+        let session = self.next_id();
+        let request = self.connect_request(connection, Some(database.clone()).filter(|d| !d.is_empty()));
+        self.worker.send(Command::Open { session, request });
+        self.meta = Some(Meta {
+            session,
+            connection: connection.id.clone(),
+            database: database.clone(),
+            state: SessionState::Opening { since: Instant::now() },
+            info: None,
+        });
+        self.caches.entry((connection.id.clone(), database)).or_default();
+    }
+
+    fn park(&mut self, meta: Meta) {
+        if !matches!(meta.state, SessionState::Ready) {
+            self.worker.send(Command::Close { session: meta.session });
+            return;
+        }
+
+        self.parked.push(meta);
+
+        if self.parked.len() > PARKED_METAS {
+            let oldest = self.parked.remove(0);
+            self.worker.send(Command::Close {
+                session: oldest.session,
+            });
+        }
+    }
+
+    /// Closes every session of a connection that is not busy, so the next use
+    /// opens one with its new settings. Called after an edit or a delete.
+    pub fn forget_sessions(&mut self, id: &str) {
+        let mut closed = Vec::new();
+
+        if self.meta.as_ref().is_some_and(|m| m.connection == id) {
+            closed.extend(self.meta.take().map(|m| m.session));
+        }
+
+        self.parked.retain(|m| {
+            if m.connection == id {
+                closed.push(m.session);
+                false
+            } else {
+                true
+            }
+        });
+
+        let read_only = self.connection(id).is_none_or(|c| c.read_only);
+
+        for tab in self.tabs.iter_mut().filter(|t| t.connection == id) {
+            if read_only {
+                tab.tx_mode = TxMode::Auto;
+
+                if tab.edit.take().is_some() {
+                    tab.edit_note = Some("Read-only connection".into());
+                }
+            }
+
+            if tab.is_running() || tab.in_transaction {
+                continue;
+            }
+
+            if let Some(session) = tab.session.take() {
+                closed.push(session);
+            }
+
+            tab.session_state = SessionState::Closed;
+        }
+
+        for session in closed {
+            self.worker.send(Command::Close { session });
+        }
+
+        self.caches.retain(|(connection, _), _| connection != id);
+        self.probes.remove(id);
+    }
+
+    /// The tree cache a tree session (current or parked) fills.
+    fn cache_of_session(&mut self, session: SessionId) -> Option<&mut SchemaCache> {
+        let meta = self
+            .meta
+            .iter()
+            .chain(self.parked.iter())
+            .find(|m| m.session == session)?;
+        let key = (meta.connection.clone(), meta.database.clone());
+        self.caches.get_mut(&key)
+    }
+
+    pub fn select_database(&mut self, database: String) {
+        let Some(connection) = self.current_connection().cloned() else {
+            return;
+        };
+
+        self.remember(&connection.id, &database);
+        self.open_meta(&connection, database.clone());
+
+        let rebind = self
+            .active_tab()
+            .is_some_and(|t| t.kind == TabKind::Query && !t.is_running() && !t.in_transaction);
+
+        if rebind {
+            self.rebind_active_tab(connection.id.clone(), database);
+        }
+    }
+
+    pub fn refresh_tree(&mut self) {
+        let Some(meta) = &self.meta else {
+            return;
+        };
+        let session = meta.session;
+        let key = (meta.connection.clone(), meta.database.clone());
+        let expanded: Vec<String> = self
+            .caches
+            .get(&key)
+            .map(|c| {
+                c.schemas
+                    .iter()
+                    .filter(|s| s.expanded)
+                    .map(|s| s.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cache = self.caches.entry(key).or_default();
+        *cache = SchemaCache::default();
+        cache.schemas = expanded
+            .iter()
+            .map(|name| SchemaNode {
+                name: name.clone(),
+                expanded: true,
+                loading: true,
+                ..Default::default()
+            })
+            .collect();
+        self.worker.send(Command::LoadDatabases { session });
+        self.worker.send(Command::LoadSchemas { session });
+
+        for name in expanded {
+            self.worker.send(Command::LoadObjects {
+                session,
+                schema: name.clone(),
+            });
+            self.worker.send(Command::LoadColumns { session, schema: name });
+        }
+    }
+
+    pub fn load_visible_schemas(&mut self) {
+        let Some(cache) = self.cache() else {
+            return;
+        };
+        let filtering = !self.tree_filter.is_empty();
+        let waiting: Vec<String> = cache
+            .schemas
+            .iter()
+            .filter(|schema| (schema.expanded || filtering) && schema.objects.is_none() && !schema.loading)
+            .map(|schema| schema.name.clone())
+            .collect();
+
+        for name in waiting {
+            self.load_schema(&name);
+        }
+    }
+
+    pub fn load_schema(&mut self, schema: &str) {
+        let Some(session) = self.meta.as_ref().map(|m| m.session) else {
+            return;
+        };
+
+        if let Some(node) = self.cache_mut().and_then(|c| c.schema_mut(schema)) {
+            if node.objects.is_some() || node.loading {
+                return;
+            }
+
+            node.loading = true;
+        }
+
+        self.worker.send(Command::LoadObjects {
+            session,
+            schema: schema.to_owned(),
+        });
+        self.worker.send(Command::LoadColumns {
+            session,
+            schema: schema.to_owned(),
+        });
+    }
+
+    pub fn reconnect_meta(&mut self) {
+        if let Some(meta) = self.meta.as_mut() {
+            meta.state = SessionState::Opening { since: Instant::now() };
+            self.worker.send(Command::Reconnect { session: meta.session });
+        }
+    }
+
+    // ----- Tabs -----
+
+    pub fn new_query_tab(&mut self, sql: String) -> usize {
+        let id = self.next_id();
+        let connection = self.current.clone().unwrap_or_default();
+        let database = self.current_database().unwrap_or_default();
+        let number = self.tabs.iter().filter(|t| t.kind == TabKind::Query).count() + 1;
+        self.tabs.push(new_tab(
+            id,
+            format!("query {number}"),
+            TabKind::Query,
+            connection,
+            database,
+            sql,
+        ));
+        self.active = self.tabs.len() - 1;
+        self.touch_active();
+        self.save_state();
+        self.active
+    }
+
+    pub fn close_tab(&mut self, index: usize, force: bool) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+
+        if tab.in_transaction && !force {
+            self.dialogs.push(Dialog::CloseTab { tab: tab.id });
+            return;
+        }
+
+        let tab = self.tabs.remove(index);
+
+        if let Some(session) = tab.session {
+            self.worker.send(Command::Close { session });
+        }
+
+        self.apply_runs.retain(|_, id| *id != tab.id);
+        self.value_requests.retain(|_, (id, _, _)| *id != tab.id);
+
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+
+        self.touch_active();
+        self.save_state();
+    }
+
+    pub fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub fn activate(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+
+        self.active = index;
+        self.touch_active();
+
+        // The tree follows the tab's connection and database.
+        let (connection, database) = {
+            let tab = &self.tabs[index];
+            (tab.connection.clone(), tab.database.clone())
+        };
+
+        let differs = self
+            .meta
+            .as_ref()
+            .is_none_or(|m| m.connection != connection || m.database != database);
+
+        if differs && let Some(conn) = self.connection(&connection).cloned().filter(|c| c.enabled) {
+            self.current = Some(connection.clone());
+            self.remember(&connection, &database);
+            self.open_meta(&conn, database);
+        }
+    }
+
+    fn touch_active(&mut self) {
+        self.view_clock += 1;
+        let clock = self.view_clock;
+
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.last_viewed = clock;
+        }
+    }
+
+    fn rebind_active_tab(&mut self, connection: String, database: String) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+
+        if let Some(session) = tab.session.take() {
+            self.worker.send(Command::Close { session });
+        }
+
+        tab.connection = connection;
+        tab.database = database;
+        tab.session_state = SessionState::Closed;
+        tab.in_transaction = false;
+    }
+
+    pub fn open_table(&mut self, schema: &str, table: &str) {
+        let connection = self.current.clone().unwrap_or_default();
+        let database = self.current_database().unwrap_or_default();
+        let kind = TabKind::Table {
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        };
+
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.kind == kind && t.connection == connection && t.database == database)
+        {
+            self.activate(index);
+            return;
+        }
+
+        let id = self.next_id();
+        let sql = self.select_sql(schema, table, 100);
+        self.tabs
+            .push(new_tab(id, table.to_owned(), kind, connection, database, sql.clone()));
+        self.active = self.tabs.len() - 1;
+        self.touch_active();
+        self.run_sql(sql, 1, false);
+        self.save_state();
+    }
+
+    pub fn select_sql(&self, schema: &str, table: &str, limit: usize) -> String {
+        let Some(connection) = self.current_connection() else {
+            return String::new();
+        };
+        let engine = connection.engine;
+        let name = if engine == config::Engine::MySql {
+            engine.quote_ident(table)
+        } else {
+            format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+        };
+
+        match engine {
+            config::Engine::SqlServer => format!("SELECT TOP ({limit}) * FROM {name}"),
+            _ => format!("SELECT * FROM {name} LIMIT {limit}"),
+        }
+    }
+
+    pub fn qualified_name(&self, schema: &str, table: &str) -> String {
+        let Some(connection) = self.current_connection() else {
+            return table.to_owned();
+        };
+        let engine = connection.engine;
+
+        if engine == config::Engine::MySql {
+            engine.quote_ident(table)
+        } else {
+            format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+        }
+    }
+
+    // ----- Running -----
+
+    /// Runs the selection or statement under the cursor, or the whole tab.
+    pub fn run_request(&mut self, request: RunRequest) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+
+        if tab.is_running() {
+            return;
+        }
+
+        let Some(connection) = self.connection(&tab.connection) else {
+            self.toasts.show("Pick a connection first.");
+            return;
+        };
+        let engine = connection.engine;
+        let text = &tab.editor.text;
+
+        let range = match request {
+            RunRequest::All => Some(0..text.len()),
+            RunRequest::Current => tab
+                .editor
+                .selection_bytes()
+                .or_else(|| sqltext::statement_at(engine, text, tab.editor.cursor_byte())),
+        };
+
+        let Some(range) = range else {
+            return;
+        };
+
+        let sql = text[range.clone()].trim().to_owned();
+
+        if sql.is_empty() {
+            return;
+        }
+
+        let leading = text[range.clone()].len() - text[range.clone()].trim_start().len();
+        let first_line = sqltext::line_of(text, range.start + leading);
+        self.run_sql(sql, first_line, true);
+    }
+
+    /// Checks the read-only guard and the danger rules, then runs.
+    pub fn run_sql(&mut self, sql: String, first_line: u32, confirm: bool) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let Some(connection) = self.connection(&tab.connection).cloned() else {
+            return;
+        };
+        let tab_id = tab.id;
+
+        if connection.read_only {
+            if let Err(reason) = guard::check_read_only(connection.engine, &sql) {
+                let tab = self.active_tab_mut().unwrap();
+                tab.error = Some(DbError::new(reason));
+                tab.editor.error_line = None;
+                return;
+            }
+        } else if confirm {
+            let analysis = guard::analyze_writes(connection.engine, &sql);
+            let prod_write = connection.env == EnvTag::Prod && analysis.writes;
+
+            if !analysis.dangers.is_empty() || prod_write {
+                self.dialogs.push(Dialog::ConfirmRun {
+                    tab: tab_id,
+                    sql,
+                    first_line,
+                    dangers: analysis.dangers,
+                    connection: connection.name.clone(),
+                    prod: connection.env == EnvTag::Prod,
+                });
+                return;
+            }
+        }
+
+        self.start_run(tab_id, sql, first_line);
+    }
+
+    pub fn start_run(&mut self, tab_id: u64, sql: String, first_line: u32) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+
+        let session_ok = {
+            let tab = &self.tabs[index];
+            tab.session.is_some() && !matches!(tab.session_state, SessionState::Failed(_) | SessionState::Closed)
+        };
+
+        if !session_ok {
+            let (connection_id, database) = {
+                let tab = &self.tabs[index];
+                (tab.connection.clone(), tab.database.clone())
+            };
+            let Some(connection) = self.connection(&connection_id).cloned() else {
+                return;
+            };
+            let session = self.next_id();
+            let request = self.connect_request(&connection, Some(database).filter(|d| !d.is_empty()));
+            self.worker.send(Command::Open { session, request });
+            let tab = &mut self.tabs[index];
+
+            if let Some(old) = tab.session.replace(session) {
+                self.worker.send(Command::Close { session: old });
+            }
+
+            tab.session_state = SessionState::Opening { since: Instant::now() };
+            tab.pending = Some((sql, first_line));
+            tab.error = None;
+            tab.running = Some(Running {
+                run_id: 0,
+                started: Instant::now(),
+                sql: String::new(),
+            });
+            return;
+        }
+
+        self.send_run(index, sql, first_line);
+    }
+
+    fn send_run(&mut self, index: usize, sql: String, first_line: u32) {
+        let run_id = self.next_id();
+        let row_cap = self.settings.row_cap;
+        let connection = self.connection(&self.tabs[index].connection);
+        let read_only = connection.is_none_or(|c| c.read_only);
+        let engine = connection.map(|c| c.engine);
+        let tab = &mut self.tabs[index];
+        let Some(session) = tab.session else {
+            return;
+        };
+
+        let row_cap = match tab.kind {
+            // A table tab shows the first 100 rows.
+            TabKind::Table { .. } => 100,
+            TabKind::Query => row_cap,
+        };
+
+        tab.results.clear();
+        tab.messages.clear();
+        tab.error = None;
+        tab.editor.error_line = None;
+        tab.active_result = 0;
+        tab.summary = None;
+        tab.evicted = false;
+        tab.grid.reset();
+        tab.full_value = None;
+        tab.run_first_line = first_line;
+        tab.last_sql.clone_from(&sql);
+        tab.source_table = match &tab.kind {
+            TabKind::Query => engine.and_then(|e| crate::export::source_table(e, &sql)),
+            TabKind::Table { .. } => None,
+        };
+        tab.running = Some(Running {
+            run_id,
+            started: Instant::now(),
+            sql: sql.clone(),
+        });
+
+        let manual = tab.tx_mode == TxMode::Manual && !read_only;
+        self.worker.send(Command::Execute {
+            session,
+            run_id,
+            sql,
+            options: ExecOptions {
+                row_cap,
+                byte_budget: BYTE_BUDGET,
+                read_only,
+            },
+            manual,
+        });
+    }
+
+    pub fn cancel_active(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+
+        if tab.is_connecting() {
+            // Nothing reached the server yet: drop the half-open session.
+            if let Some(session) = tab.session.take() {
+                self.worker.send(Command::Close { session });
+            }
+
+            tab.session_state = SessionState::Closed;
+            tab.pending = None;
+            tab.running = None;
+            tab.messages.push("Cancelled before the connection opened.".into());
+        } else if tab.is_running()
+            && let Some(session) = tab.session
+        {
+            self.worker.send(Command::Cancel { session });
+        }
+    }
+
+    /// Runs the last statement of the tab again, through the same checks.
+    pub fn run_again(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+
+        if tab.is_running() || tab.last_sql.is_empty() {
+            return;
+        }
+
+        let (sql, first_line) = (tab.last_sql.clone(), tab.run_first_line);
+        self.active = index;
+        self.run_sql(sql, first_line, true);
+    }
+
+    pub fn end_transaction(&mut self, tab_id: u64, action: TxAction) {
+        if let Some(index) = self.tab_index(tab_id)
+            && let Some(session) = self.tabs[index].session
+        {
+            self.worker.send(Command::EndTransaction { session, action });
+        }
+    }
+
+    pub fn reconnect_tab(&mut self, tab_id: u64) {
+        if let Some(index) = self.tab_index(tab_id) {
+            let tab = &mut self.tabs[index];
+
+            if let Some(session) = tab.session {
+                tab.session_state = SessionState::Opening { since: Instant::now() };
+                tab.error = None;
+                self.worker.send(Command::Reconnect { session });
+            }
+        }
+    }
+
+    /// Sets up editing for a table tab once its columns are known.
+    pub fn prepare_table_edit(&mut self, index: usize) {
+        let (schema, table, connection_id, database) = match &self.tabs[index].kind {
+            TabKind::Table { schema, table } => (
+                schema.clone(),
+                table.clone(),
+                self.tabs[index].connection.clone(),
+                self.tabs[index].database.clone(),
+            ),
+            TabKind::Query => return,
+        };
+
+        let Some(connection) = self.connection(&connection_id).cloned() else {
+            return;
+        };
+
+        let columns = self
+            .cache_for(&connection_id, &database)
+            .and_then(|c| c.columns_of(&schema, &table))
+            .map(<[ColumnInfo]>::to_vec);
+        let is_view = self
+            .cache_for(&connection_id, &database)
+            .and_then(|c| c.schemas.iter().find(|s| s.name == schema))
+            .and_then(|s| s.objects.as_ref())
+            .and_then(|o| o.iter().find(|o| o.name == table))
+            .is_some_and(|o| o.kind == crate::db::ObjectKind::View);
+
+        let tab = &mut self.tabs[index];
+        tab.edit = None;
+
+        if connection.read_only {
+            tab.edit_note = Some("Read-only connection".into());
+            return;
+        }
+
+        if is_view {
+            tab.edit_note = Some("Views are read-only here".into());
+            return;
+        }
+
+        let Some(columns) = columns else {
+            tab.edit_note = Some("Loading columns…".into());
+            return;
+        };
+
+        let Some(result) = tab.results.first() else {
+            return;
+        };
+
+        let keys: Vec<&ColumnInfo> = columns.iter().filter(|c| c.primary_key).collect();
+
+        if keys.is_empty() {
+            tab.edit_note = Some("Read-only: the table has no primary key".into());
+            return;
+        }
+
+        let key_cols: Option<Vec<usize>> = keys
+            .iter()
+            .map(|k| result.columns.iter().position(|c| c.name == k.name))
+            .collect();
+
+        let Some(key_cols) = key_cols else {
+            tab.edit_note = Some("Read-only: key columns are not in the result".into());
+            return;
+        };
+
+        let editable_cols = result.columns.iter().map(|c| c.kind != ColKind::Binary).collect();
+        tab.edit_note = None;
+        tab.edit = Some(TableEdit {
+            target: EditTarget {
+                engine: connection.engine,
+                schema: if connection.engine == config::Engine::MySql {
+                    String::new()
+                } else {
+                    schema
+                },
+                table,
+                key_columns: keys.iter().map(|k| k.name.clone()).collect(),
+                column_types: columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect(),
+            },
+            key_cols,
+            editable_cols,
+            changes: Default::default(),
+            deleted: Default::default(),
+            added: Vec::new(),
+        });
+    }
+
+    pub fn apply_edits(&mut self, tab_id: u64) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        let tab = &self.tabs[index];
+
+        if self.connection(&tab.connection).is_none_or(|c| c.read_only) {
+            self.toasts
+                .show("The connection is read-only now. Nothing was applied.");
+            return;
+        }
+
+        if tab.is_running() || self.apply_runs.values().any(|id| *id == tab_id) {
+            return;
+        }
+
+        let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
+            return;
+        };
+
+        let statements = crate::editsql::apply_statements(&edit.target, &edit.row_edits(&result.table));
+        let run_id = self.next_id();
+        self.apply_runs.insert(run_id, tab_id);
+        self.worker.send(Command::Apply {
+            session,
+            run_id,
+            statements,
+        });
+    }
+
+    pub fn request_full_value(&mut self, tab_id: u64, row: usize, col: usize) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
+            self.toasts
+                .show("The full value needs a table view with a primary key.");
+            return;
+        };
+
+        let key: Vec<Option<String>> = edit
+            .key_cols
+            .iter()
+            .map(|c| result.table.get(row, *c).map(str::to_owned))
+            .collect();
+        let column = result.columns[col].name.clone();
+        let statement = crate::editsql::fetch_value_statement(&edit.target, &column, &key);
+        let request_id = self.next_id();
+        self.value_requests.insert(request_id, (tab_id, row, col));
+        self.worker.send(Command::FetchValue {
+            session,
+            request_id,
+            statement,
+        });
+    }
+
+    // ----- Events -----
+
+    pub fn handle_events(&mut self) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            self.handle_event(event);
+        }
+    }
+
+    fn tab_by_session(&mut self, session: SessionId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.session == Some(session))
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::TestResult { request_id, result } => {
+                if let Some(test) = self.tests.get_mut(&request_id) {
+                    test.result = Some(result);
+                }
+            }
+            Event::Opened { session, result } => self.on_opened(session, result, None),
+            Event::Reconnected {
+                session,
+                result,
+                lost_transaction,
+            } => self.on_opened(session, result, Some(lost_transaction)),
+            Event::Exec { session, run_id, event } => self.on_exec(session, run_id, event),
+            Event::RunFinished {
+                session,
+                run_id,
+                result,
+                elapsed,
+                in_transaction,
+            } => self.on_finished(session, run_id, result, elapsed, in_transaction),
+            Event::TransactionEnded {
+                session,
+                action,
+                result,
+            } => {
+                let toast = match (&result, action) {
+                    (Ok(()), TxAction::Commit) => "Committed".to_owned(),
+                    (Ok(()), TxAction::Rollback) => "Rolled back".to_owned(),
+                    (Err(error), _) => format!("Failed: {}", error.message),
+                };
+
+                let mut close = None;
+
+                if let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) {
+                    let tab = &mut self.tabs[index];
+                    tab.in_transaction = false;
+
+                    match result {
+                        Ok(()) if tab.close_after_transaction => close = Some(index),
+                        Ok(()) => {}
+                        Err(error) => {
+                            tab.close_after_transaction = false;
+                            tab.error = Some(error);
+                        }
+                    }
+                }
+
+                if let Some(index) = close {
+                    self.close_tab(index, true);
+                }
+
+                self.toasts.show(toast);
+            }
+            Event::Databases { session, result } => {
+                if let Ok(databases) = result
+                    && let Some(cache) = self.cache_of_session(session)
+                {
+                    cache.databases = databases;
+                }
+            }
+            Event::Schemas { session, result } => self.on_schemas(session, result),
+            Event::Objects {
+                session,
+                schema,
+                result,
+            } => {
+                if let Some(node) = self.cache_of_session(session).and_then(|c| c.schema_mut(&schema)) {
+                    node.loading = false;
+
+                    match result {
+                        Ok(objects) => node.objects = Some(objects),
+                        Err(error) => node.error = Some(error.message),
+                    }
+                }
+            }
+            Event::Columns {
+                session,
+                schema,
+                result,
+            } => {
+                let Some(cache) = self.cache_of_session(session) else {
+                    return;
+                };
+
+                if let Some(node) = cache.schema_mut(&schema)
+                    && let Ok(columns) = result
+                {
+                    node.columns = Some(by_table(columns));
+                }
+
+                // Table tabs waiting for columns can now offer editing.
+                let waiting: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        matches!(&t.kind, TabKind::Table { schema: s, .. } if *s == schema)
+                            && t.edit.is_none()
+                            && !t.results.is_empty()
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                for index in waiting {
+                    self.prepare_table_edit(index);
+                }
+            }
+            Event::Applied { run_id, result, .. } => {
+                let Some(tab_id) = self.apply_runs.remove(&run_id) else {
+                    return;
+                };
+
+                match result {
+                    Ok(counts) => {
+                        let total: u64 = counts.iter().sum();
+                        self.toasts.show(format!(
+                            "Applied {} change{} ({total} row{})",
+                            counts.len(),
+                            if counts.len() == 1 { "" } else { "s" },
+                            if total == 1 { "" } else { "s" }
+                        ));
+
+                        if let Some(index) = self.tab_index(tab_id) {
+                            let engine = self.connection(&self.tabs[index].connection).map(|c| c.engine);
+                            let tab = &mut self.tabs[index];
+
+                            if let Some(edit) = tab.edit.as_mut() {
+                                edit.clear();
+                            }
+
+                            // Show the new rows: re-run the last read, never a write.
+                            let (sql, first_line) = (tab.last_sql.clone(), tab.run_first_line);
+                            let reads = engine.is_some_and(|e| !guard::analyze_writes(e, &sql).writes);
+
+                            if reads && !sql.is_empty() && !tab.is_running() {
+                                self.start_run(tab_id, sql, first_line);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(index) = self.tab_index(tab_id) {
+                            self.tabs[index].error = Some(DbError::new(format!(
+                                "Nothing was changed: the whole set was rolled back.\n{}",
+                                error.message
+                            )));
+                        }
+                    }
+                }
+            }
+            Event::Value { request_id, result, .. } => {
+                let Some((tab_id, row, col)) = self.value_requests.remove(&request_id) else {
+                    return;
+                };
+
+                match result {
+                    Ok(value) => {
+                        if let Some(index) = self.tab_index(tab_id) {
+                            let tab = &mut self.tabs[index];
+                            tab.full_value = Some((row, col, value.unwrap_or_default()));
+                            tab.show_value_panel = true;
+                        }
+                    }
+                    Err(error) => self.toasts.show(format!("Could not load the value: {}", error.message)),
+                }
+            }
+            Event::Probe { key, up } => {
+                self.probes.insert(key, up);
+            }
+        }
+    }
+
+    /// `reconnect` is `Some(lost_transaction)` for a reconnect, `None` for a
+    /// first open.
+    fn on_opened(&mut self, session: SessionId, result: Result<ServerInfo, DbError>, reconnect: Option<bool>) {
+        if let Some(meta) = self
+            .meta
+            .iter_mut()
+            .chain(self.parked.iter_mut())
+            .find(|m| m.session == session)
+        {
+            match result {
+                Ok(info) => {
+                    let was_failed = matches!(meta.state, SessionState::Failed(_));
+                    meta.state = SessionState::Ready;
+                    meta.info = Some(info);
+
+                    if reconnect.is_none() || was_failed {
+                        self.worker.send(Command::LoadDatabases { session });
+                        self.worker.send(Command::LoadSchemas { session });
+                    }
+
+                    if was_failed {
+                        self.toasts.show("Reconnected");
+                    }
+                }
+                Err(error) => meta.state = SessionState::Failed(error),
+            }
+
+            return;
+        }
+
+        let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) else {
+            return;
+        };
+
+        let tab = &mut self.tabs[index];
+
+        if reconnect == Some(true) && tab.in_transaction {
+            tab.in_transaction = false;
+            tab.messages
+                .push("The connection was lost. The server rolled back the open transaction.".into());
+            self.toasts
+                .show("Connection lost: the open transaction was rolled back");
+        }
+
+        match result {
+            Ok(_) => {
+                let was_failed = matches!(tab.session_state, SessionState::Failed(_));
+                tab.session_state = SessionState::Ready;
+
+                if was_failed {
+                    tab.error = None;
+                    self.toasts.show("Reconnected");
+                }
+
+                if let Some((sql, first_line)) = tab.pending.take() {
+                    self.send_run(index, sql, first_line);
+                } else if tab.is_connecting() {
+                    tab.running = None;
+                }
+            }
+            Err(error) => {
+                tab.session_state = SessionState::Failed(error.clone());
+
+                // A run in progress reports its own error when it ends.
+                if tab.is_connecting() || !tab.is_running() {
+                    tab.pending = None;
+                    tab.running = None;
+                    tab.error = Some(DbError { lost: true, ..error });
+                }
+            }
+        }
+    }
+
+    fn on_schemas(&mut self, session: SessionId, result: Result<Vec<String>, DbError>) {
+        let current = self.meta.as_ref().is_some_and(|m| m.session == session);
+
+        let Some(cache) = self.cache_of_session(session) else {
+            return;
+        };
+
+        cache.completion = None;
+
+        match result {
+            Ok(names) => {
+                let mut old: HashMap<String, SchemaNode> =
+                    cache.schemas.drain(..).map(|s| (s.name.clone(), s)).collect();
+                cache.schemas = names
+                    .into_iter()
+                    .map(|name| {
+                        old.remove(&name).unwrap_or_else(|| SchemaNode {
+                            name,
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                cache.loaded = true;
+                cache.error = None;
+
+                // Open the main schema (dbo, public, or the only one).
+                if let Some(first) = cache.schemas.first_mut() {
+                    first.expanded = true;
+                }
+
+                if current {
+                    self.load_visible_schemas();
+                }
+            }
+            Err(error) => {
+                cache.error = Some(error.message.clone());
+
+                if error.lost
+                    && current
+                    && let Some(meta) = self.meta.as_mut()
+                {
+                    meta.state = SessionState::Failed(error);
+                }
+            }
+        }
+    }
+
+    fn on_exec(&mut self, session: SessionId, run_id: u64, event: ExecEvent) {
+        let Some(tab) = self.tab_by_session(session) else {
+            return;
+        };
+
+        if !tab.running.as_ref().is_some_and(|r| r.run_id == run_id) {
+            return;
+        }
+
+        match event {
+            ExecEvent::ResultStarted { columns } => tab.results.push(ResultView {
+                table: ResultTable::new(columns.clone()),
+                columns,
+                capped: None,
+            }),
+            ExecEvent::Rows(batch) => {
+                if let Some(result) = tab.results.last_mut() {
+                    result.table.append(batch);
+                }
+
+                self.enforce_budget();
+            }
+            ExecEvent::ResultFinished { capped, .. } => {
+                if let Some(result) = tab.results.last_mut() {
+                    result.capped = capped;
+                    result.table.shrink();
+                }
+            }
+            ExecEvent::Affected { statement, rows } => {
+                tab.messages.push(format!(
+                    "{statement}: {rows} row{} affected",
+                    if rows == 1 { "" } else { "s" }
+                ));
+                let summary = tab.summary.get_or_insert(RunSummary {
+                    rows: 0,
+                    capped: None,
+                    elapsed: Duration::ZERO,
+                    affected: None,
+                });
+                summary.affected = Some(summary.affected.unwrap_or(0) + rows);
+            }
+            ExecEvent::Message(message) => tab.messages.push(message),
+        }
+    }
+
+    fn on_finished(
+        &mut self,
+        session: SessionId,
+        run_id: u64,
+        result: Result<(), DbError>,
+        elapsed: Duration,
+        in_transaction: bool,
+    ) {
+        let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) else {
+            return;
+        };
+
+        if !self.tabs[index].running.as_ref().is_some_and(|r| r.run_id == run_id) {
+            return;
+        }
+
+        let running = self.tabs[index].running.take();
+        let ok = result.is_ok();
+        let connection_id = self.tabs[index].connection.clone();
+        let database = self.tabs[index].database.clone();
+
+        {
+            let tab = &mut self.tabs[index];
+            let lost_transaction = tab.in_transaction && !in_transaction && result.as_ref().is_err_and(|e| e.lost);
+            tab.in_transaction = in_transaction;
+
+            if lost_transaction {
+                tab.messages
+                    .push("The connection was lost. The server rolled back the open transaction.".into());
+            }
+
+            let rows = tab.results.last().map(|r| r.table.row_count()).unwrap_or(0);
+            let capped = tab.results.iter().find_map(|r| r.capped);
+            let affected = tab.summary.as_ref().and_then(|s| s.affected);
+            tab.summary = Some(RunSummary {
+                rows,
+                capped,
+                elapsed,
+                affected,
+            });
+
+            if tab.results.is_empty() && !tab.messages.is_empty() {
+                tab.active_result = 0;
+            }
+
+            match result {
+                Ok(()) => {
+                    if tab.results.is_empty() && tab.messages.is_empty() {
+                        tab.messages.push("Done.".into());
+                    }
+                }
+                Err(error) if error.is_cancelled() => {
+                    tab.messages
+                        .push("Cancelled. The query was stopped on the server.".into());
+
+                    if tab.results.is_empty() {
+                        tab.active_result = 0;
+                    }
+                }
+                Err(error) => {
+                    tab.editor.error_line = error.line.map(|line| line + tab.run_first_line - 1);
+
+                    if error.lost {
+                        tab.session_state = SessionState::Failed(error.clone());
+                    }
+
+                    tab.messages.push(error.message.clone());
+                    tab.error = Some(error);
+                }
+            }
+        }
+
+        if let Some(running) = running
+            && !running.sql.is_empty()
+            && matches!(self.tabs[index].kind, TabKind::Query)
+        {
+            self.history.add(&connection_id, &database, &running.sql, ok, elapsed);
+        }
+
+        if matches!(self.tabs[index].kind, TabKind::Table { .. }) && ok {
+            self.prepare_table_edit(index);
+
+            if self.tabs[index].edit.is_none()
+                && self.tabs[index].edit_note.as_deref() == Some("Loading columns…")
+                && let TabKind::Table { schema, .. } = self.tabs[index].kind.clone()
+            {
+                if let Some(node) = self.cache_mut().and_then(|c| c.schema_mut(&schema)) {
+                    node.expanded = true;
+                }
+
+                self.load_schema(&schema);
+            }
+        }
+    }
+
+    /// Keeps all result cell data under the shared budget: drops the rows of
+    /// the hidden tab seen longest ago.
+    fn enforce_budget(&mut self) {
+        loop {
+            let total: usize = self.tabs.iter().map(Tab::result_bytes).sum();
+
+            if total <= BYTE_BUDGET {
+                return;
+            }
+
+            let victim = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != self.active && t.result_bytes() > 0 && !t.is_running())
+                .min_by_key(|(_, t)| t.last_viewed)
+                .map(|(i, _)| i);
+
+            let Some(victim) = victim else {
+                return;
+            };
+
+            let tab = &mut self.tabs[victim];
+
+            for result in &mut tab.results {
+                result.table.clear_rows();
+            }
+
+            tab.evicted = true;
+            tab.edit = None;
+        }
+    }
+
+    // ----- Saved state -----
+
+    pub fn save_state(&self) {
+        let state = SavedState {
+            tabs: self
+                .tabs
+                .iter()
+                .filter(|t| t.kind == TabKind::Query)
+                .map(|t| SavedTab {
+                    title: t.title.clone(),
+                    sql: t.editor.text.clone(),
+                    connection: Some(t.connection.clone()).filter(|c| !c.is_empty()),
+                    database: Some(t.database.clone()).filter(|d| !d.is_empty()),
+                })
+                .collect(),
+            active_tab: self.active,
+        };
+        let _ = config::save_state(&self.dirs, &state);
+    }
+
+    fn restore_tabs(&mut self) {
+        let state = config::load_state(&self.dirs);
+
+        for saved in state.tabs {
+            let id = self.next_id();
+            let connection = saved
+                .connection
+                .filter(|c| self.connection(c).is_some())
+                .or_else(|| self.current.clone())
+                .unwrap_or_default();
+            let database = saved
+                .database
+                .filter(|_| !connection.is_empty())
+                .or_else(|| self.connection(&connection).map(|c| c.database.clone()))
+                .unwrap_or_default();
+            let mut tab = new_tab(id, saved.title, TabKind::Query, connection, database, saved.sql);
+            tab.editor.focus_next_frame = false;
+            self.tabs.push(tab);
+        }
+
+        if self.tabs.is_empty() && self.current.is_some() {
+            self.new_query_tab(String::new());
+        }
+
+        self.active = state.active_tab.min(self.tabs.len().saturating_sub(1));
+    }
+
+    pub fn window_title(&self) -> String {
+        match (self.current_connection(), self.current_database()) {
+            (Some(connection), Some(database)) if !database.is_empty() => {
+                format!("{APP_NAME} — {} / {database}", connection.name)
+            }
+            (Some(connection), _) => format!("{APP_NAME} — {}", connection.name),
+            _ => APP_NAME.to_owned(),
+        }
+    }
+}
+
+fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: String, sql: String) -> Tab {
+    Tab {
+        id,
+        title,
+        kind,
+        connection,
+        database,
+        editor: EditorState::new(sql),
+        session: None,
+        session_state: SessionState::Closed,
+        pending: None,
+        running: None,
+        run_first_line: 1,
+        last_sql: String::new(),
+        source_table: None,
+        results: Vec::new(),
+        messages: Vec::new(),
+        error: None,
+        active_result: 0,
+        tx_mode: TxMode::Auto,
+        in_transaction: false,
+        summary: None,
+        evicted: false,
+        last_viewed: 0,
+        grid: GridState::default(),
+        edit: None,
+        edit_note: None,
+        full_value: None,
+        show_value_panel: false,
+        close_after_transaction: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TestDir;
+
+    #[test]
+    fn restores_and_renders_tabs_with_parked_connections() {
+        let temp = TestDir::new();
+        let dirs = temp.dirs();
+        let connections = ["First", "Second"].map(|name| Connection {
+            name: name.into(),
+            database: "default_db".into(),
+            enabled: false,
+            ..Connection::default()
+        });
+        config::save_connections(&dirs, &connections).unwrap();
+        config::save_settings(
+            &dirs,
+            &Settings {
+                last_connection: Some(connections[0].id.clone()),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let tabs = connections
+            .iter()
+            .zip(["first_db", "second_db"])
+            .map(|(connection, database)| SavedTab {
+                title: connection.name.clone(),
+                sql: "SELECT 1".into(),
+                connection: Some(connection.id.clone()),
+                database: Some(database.into()),
+            })
+            .collect();
+        config::save_state(&dirs, &SavedState { tabs, active_tab: 1 }).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, dirs);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs[1].connection, connections[1].id);
+        assert_eq!(app.tabs[1].database, "second_db");
+        assert_eq!(app.tabs[1].editor.text, "SELECT 1");
+        assert!(app.current.is_none());
+        assert!(app.meta.is_none());
+
+        // Model two ready tree sessions without opening network connections.
+        for (index, connection) in app.connections.iter_mut().enumerate() {
+            connection.enabled = true;
+            let database = app.tabs[index].database.clone();
+            app.caches.insert(
+                (connection.id.clone(), database.clone()),
+                SchemaCache {
+                    loaded: true,
+                    ..SchemaCache::default()
+                },
+            );
+            app.parked.push(Meta {
+                session: index as u64 + 100,
+                connection: connection.id.clone(),
+                database,
+                state: SessionState::Ready,
+                info: None,
+            });
+        }
+
+        for index in [1, 0, 1] {
+            app.activate(index);
+            assert_eq!(app.current.as_deref(), Some(connections[index].id.as_str()));
+            assert_eq!(app.meta.as_ref().unwrap().session, index as u64 + 100);
+            assert_eq!(
+                app.current_database().as_deref(),
+                Some(app.tabs[index].database.as_str())
+            );
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Panel::left("headless-tree").show(ui, |ui| super::super::tree::show(ui, &mut app));
+                egui::CentralPanel::default().show(ui, |ui| super::super::center(ui, &mut app));
+            });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+        }
+
+        app.tree_filter = "dt".into();
+        app.on_schemas(101, Ok(vec!["public".into(), "archive".into()]));
+        let archive = &app.cache().unwrap().schemas[1];
+        assert!(archive.loading);
+        assert!(!archive.expanded);
+
+        app.save_state();
+        let state = config::load_state(&app.dirs);
+        assert_eq!(state.active_tab, 1);
+        assert_eq!(state.tabs[0].database.as_deref(), Some("first_db"));
+        assert_eq!(state.tabs[1].database.as_deref(), Some("second_db"));
+    }
+}

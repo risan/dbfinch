@@ -1,0 +1,828 @@
+//! MySQL through mysql_async (text protocol for queries).
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
+use mysql_async::prelude::Queryable;
+use mysql_async::{Conn as MyConn, Opts, OptsBuilder, Params, Row, SslOpts, Value};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    APPLICATION_NAME, Budget, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent, ExecOptions,
+    ObjectKind, ParamStatement, Sink, check_one_row, statement_label,
+};
+use crate::config::{RDS_BUNDLE_PEM, TlsMode};
+use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
+
+const BINARY_CHARSET: u16 = 63;
+
+/// How long a stopped query may take to end before the connection is
+/// replaced.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ROW_CAP_STOPPED: &str = "Stopped collecting results at the row cap. Later statements may have executed.";
+const MEMORY_CAP_STOPPED: &str =
+    "Stopped collecting results at the 40 MB memory limit. Later statements may have executed.";
+
+pub struct Conn {
+    conn: Option<MyConn>,
+    opts: Opts,
+    in_transaction: bool,
+    lost_transaction: bool,
+}
+
+/// How a value is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    Text,
+    Binary,
+    Bit,
+}
+
+impl Conn {
+    pub async fn connect(request: &ConnectRequest) -> DbResult<(Conn, String)> {
+        let opts = build_opts(request);
+        let conn = MyConn::new(opts.clone()).await.map_err(to_error)?;
+        let mut me = Conn {
+            conn: Some(conn),
+            opts,
+            in_transaction: false,
+            lost_transaction: false,
+        };
+        let version: Option<String> = me.conn()?.query_first("SELECT VERSION()").await.map_err(to_error)?;
+        let version = version.unwrap_or_default();
+        let product = if version.to_ascii_lowercase().contains("mariadb") {
+            format!("MariaDB {}", version.split('-').next().unwrap_or(&version))
+        } else {
+            format!("MySQL {}", version.split('-').next().unwrap_or(&version))
+        };
+        Ok((me, product))
+    }
+
+    fn conn(&mut self) -> DbResult<&mut MyConn> {
+        self.conn.as_mut().ok_or_else(|| DbError::lost("Connection closed."))
+    }
+
+    async fn reconnect(&mut self) -> DbResult<()> {
+        if let Some(old) = self.conn.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), old.disconnect()).await;
+        }
+
+        // The server rolls back what the old connection had open.
+        self.lost_transaction |= self.in_transaction;
+        self.in_transaction = false;
+        self.conn = Some(MyConn::new(self.opts.clone()).await.map_err(to_error)?);
+        Ok(())
+    }
+
+    pub async fn close(mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.disconnect().await;
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    pub fn take_lost_transaction(&mut self) -> bool {
+        std::mem::take(&mut self.lost_transaction)
+    }
+
+    /// The server reports an open transaction in each OK packet. This also
+    /// catches the implicit commit of DDL and a typed BEGIN or COMMIT.
+    fn sync_transaction_state(&mut self) {
+        if let Some(ok) = self.conn.as_ref().and_then(MyConn::last_ok_packet) {
+            self.in_transaction = ok.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+        }
+    }
+
+    pub async fn ping(&mut self) -> DbResult<()> {
+        self.conn()?.ping().await.map_err(to_error)
+    }
+
+    pub async fn begin(&mut self) -> DbResult<()> {
+        self.simple("START TRANSACTION").await?;
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    pub async fn commit(&mut self) -> DbResult<()> {
+        self.in_transaction = false;
+        self.simple("COMMIT").await
+    }
+
+    pub async fn rollback(&mut self) -> DbResult<()> {
+        self.in_transaction = false;
+        self.simple("ROLLBACK").await
+    }
+
+    pub async fn simple(&mut self, sql: &str) -> DbResult<()> {
+        self.conn()?.query_drop(sql).await.map_err(to_error)
+    }
+
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        options: &ExecOptions,
+        mut sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        // Read-only connections: the server refuses writes inside this
+        // transaction, also ones hidden in functions.
+        if options.read_only {
+            self.simple("START TRANSACTION READ ONLY").await?;
+        }
+
+        let outcome = self.run(sql, options, &mut sink, cancel).await;
+
+        if options.read_only {
+            if self.conn.is_some() {
+                let end = if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                let ended = self.simple(end).await;
+
+                if outcome.is_ok() {
+                    ended?;
+                }
+            }
+        } else {
+            self.sync_transaction_state();
+        }
+
+        outcome
+    }
+
+    async fn run(
+        &mut self,
+        sql: &str,
+        options: &ExecOptions,
+        sink: &mut Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        let connection_id = self.conn()?.id();
+        let mut stop_server_query = false;
+        let mut interrupted = false;
+        let mut out_of_step = false;
+        let mut failure = None;
+        let mut statement_index = 0;
+        let ranges = crate::sqltext::split_statements(crate::config::Engine::MySql, sql);
+        let mut budget = Budget::new(options);
+
+        let opts = self.opts.clone();
+        let mut kill: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut give_up: Option<Instant> = None;
+
+        {
+            let conn = self.conn.as_mut().ok_or_else(|| DbError::lost("Connection closed."))?;
+
+            // On cancel, KILL QUERY from a side connection and keep waiting for
+            // the answer: dropping a half-read future would put this
+            // connection out of step. If no answer comes in time, the
+            // connection is replaced.
+            let started = {
+                let pending = conn.query_iter(sql);
+                tokio::pin!(pending);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut pending => break Some(result),
+                        _ = cancel.cancelled(), if kill.is_none() => {
+                            kill = Some(spawn_kill(opts.clone(), connection_id));
+                            interrupted = true;
+                            give_up = Some(Instant::now() + STOP_TIMEOUT);
+                        }
+                        _ = super::sleep_until(give_up) => break None,
+                    }
+                }
+            };
+
+            let Some(started) = started else {
+                if let Some(kill) = kill.take() {
+                    let _ = kill.await;
+                }
+
+                let _ = self.reconnect().await;
+                return Err(DbError::cancelled());
+            };
+
+            if interrupted {
+                if let Ok(result) = started {
+                    drop(result);
+                }
+
+                if let Some(kill) = kill.take() {
+                    self.finish_kill(kill).await;
+                }
+
+                return Err(DbError::cancelled());
+            }
+
+            let mut result = started.map_err(to_error)?;
+
+            'sets: for _ in 0..10_000 {
+                let columns = result.columns().map(|c| c.to_vec()).unwrap_or_default();
+
+                if columns.is_empty() {
+                    let label = ranges
+                        .get(statement_index)
+                        .map(|r| statement_label(&sql[r.clone()]))
+                        .unwrap_or_else(|| "Statement".into());
+                    let rows = result.affected_rows();
+
+                    // Moving on reads the next statement's result: an error
+                    // here belongs to that statement.
+                    if let Err(error) = result.next().await {
+                        failure = Some(to_error(error));
+                        statement_index += 1;
+                        break 'sets;
+                    }
+
+                    sink(ExecEvent::Affected { statement: label, rows });
+                } else {
+                    let metas: Vec<ColumnMeta> = columns.iter().map(column_meta).collect();
+                    let kinds: Vec<ValueKind> = columns.iter().map(value_kind).collect();
+                    let mut collector = budget.start(sink, metas);
+                    let mut capped = None;
+
+                    loop {
+                        let row = {
+                            let pending = result.next();
+                            tokio::pin!(pending);
+
+                            loop {
+                                let due = collector.flush_due();
+                                tokio::select! {
+                                    biased;
+                                    row = &mut pending => break Some(row),
+                                    _ = cancel.cancelled(), if kill.is_none() => {
+                                        kill = Some(spawn_kill(opts.clone(), connection_id));
+                                        interrupted = true;
+                                        give_up = Some(Instant::now() + STOP_TIMEOUT);
+                                    }
+                                    _ = super::sleep_until(give_up) => break None,
+                                    _ = super::sleep_until(due) => collector.flush(sink),
+                                }
+                            }
+                        };
+
+                        let Some(row) = row else {
+                            out_of_step = true;
+                            break;
+                        };
+
+                        if interrupted {
+                            break;
+                        }
+
+                        match row {
+                            Ok(Some(row)) => {
+                                let cells = (0..row.len()).map(|i| {
+                                    value_text(row.as_ref(i), kinds.get(i).copied().unwrap_or(ValueKind::Text), true)
+                                });
+
+                                if let Some(reason) = collector.push(sink, cells) {
+                                    capped = Some(reason);
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                let error = to_error(error);
+
+                                // Past the last row, `next` reads the next
+                                // statement's result; a killed query is this one.
+                                if !error.message.contains("interrupted") {
+                                    statement_index += 1;
+                                }
+
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+
+                    budget.finish(collector, sink, capped);
+
+                    if out_of_step {
+                        break 'sets;
+                    }
+
+                    if let Some(capped) = capped {
+                        // The server received the whole batch and may have run ahead.
+                        if statement_index + 1 < ranges.len() {
+                            let note = match capped {
+                                Capped::RowCap(_) => ROW_CAP_STOPPED,
+                                Capped::ByteBudget => MEMORY_CAP_STOPPED,
+                            };
+                            sink(ExecEvent::Message(note.into()));
+                        }
+
+                        stop_server_query = true;
+                        break 'sets;
+                    }
+
+                    if interrupted {
+                        stop_server_query = true;
+                        break 'sets;
+                    }
+
+                    if failure.is_some() {
+                        break 'sets;
+                    }
+                }
+
+                statement_index += 1;
+
+                if result.is_empty() {
+                    // The next statement's error is stored, not returned yet.
+                    if let Err(error) = result.next().await {
+                        failure = Some(to_error(error));
+                    }
+
+                    break;
+                }
+            }
+
+            // Do not read the rest here: when stopping early, the server-side
+            // query is stopped first (below).
+            drop(result);
+        }
+
+        if out_of_step {
+            if let Some(kill) = kill.take() {
+                let _ = kill.await;
+            }
+
+            let _ = self.reconnect().await;
+        } else if stop_server_query {
+            let kill = kill.unwrap_or_else(|| spawn_kill(opts.clone(), connection_id));
+            self.finish_kill(kill).await;
+        }
+
+        if interrupted {
+            return Err(DbError::cancelled());
+        }
+
+        if let Some(error) = &failure
+            && error.lost
+        {
+            let _ = self.reconnect().await;
+        }
+
+        match failure {
+            Some(mut error) => {
+                // MySQL counts lines from the failing statement, and names no
+                // line at all for most errors: point at that statement.
+                if let Some(range) = ranges.get(statement_index) {
+                    let first_line = crate::sqltext::line_of(sql, range.start);
+                    error.line = Some(first_line + error.line.unwrap_or(1) - 1);
+                }
+
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Wait for the side connection's bounded kill attempt before proceeding.
+    async fn finish_kill(&mut self, kill: tokio::task::JoinHandle<bool>) {
+        if matches!(kill.await, Ok(true)) {
+            self.drain_or_reconnect().await;
+        } else {
+            let _ = self.reconnect().await;
+        }
+    }
+
+    /// Reads what is left of a stopped query. If that fails, opens a new
+    /// connection.
+    async fn drain_or_reconnect(&mut self) {
+        let drained = match self.conn.as_mut() {
+            Some(conn) => {
+                let drain = async {
+                    // The stopped query ends with an error; read up to it.
+                    let _ = conn.query_drop("DO 0").await;
+                    conn.ping().await
+                };
+                matches!(tokio::time::timeout(STOP_TIMEOUT, drain).await, Ok(Ok(())))
+            }
+            None => false,
+        };
+
+        if !drained {
+            let _ = self.reconnect().await;
+        }
+    }
+
+    pub async fn list_databases(&mut self) -> DbResult<Vec<String>> {
+        self.conn()?
+            .query("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name")
+            .await
+            .map_err(to_error)
+    }
+
+    /// In MySQL a schema is a database: the tree shows the current one.
+    pub async fn list_schemas(&mut self) -> DbResult<Vec<String>> {
+        let current: Option<Option<String>> = self.conn()?.query_first("SELECT DATABASE()").await.map_err(to_error)?;
+
+        match current.flatten() {
+            Some(db) => Ok(vec![db]),
+            None => self.list_databases().await,
+        }
+    }
+
+    pub async fn list_objects(&mut self, schema: &str) -> DbResult<Vec<DbObject>> {
+        let rows: Vec<(String, String, Option<i64>)> = self
+            .conn()?
+            .exec(
+                "SELECT table_name, table_type, table_rows FROM information_schema.tables \
+                 WHERE table_schema = ? ORDER BY table_name",
+                (schema,),
+            )
+            .await
+            .map_err(to_error)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(name, kind, rows)| {
+                let view = kind.contains("VIEW");
+                DbObject {
+                    name,
+                    kind: if view { ObjectKind::View } else { ObjectKind::Table },
+                    row_estimate: if view { None } else { rows },
+                }
+            })
+            .collect())
+    }
+
+    pub async fn list_columns(&mut self, schema: &str) -> DbResult<Vec<ColumnInfo>> {
+        let rows: Vec<(String, String, String, String, String)> = self
+            .conn()?
+            .exec(
+                "SELECT table_name, column_name, column_type, is_nullable, column_key \
+                 FROM information_schema.columns WHERE table_schema = ? \
+                 ORDER BY table_name, ordinal_position",
+                (schema,),
+            )
+            .await
+            .map_err(to_error)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(table, name, type_name, nullable, key)| ColumnInfo {
+                table,
+                name,
+                type_name,
+                nullable: nullable == "YES",
+                primary_key: key == "PRI",
+            })
+            .collect())
+    }
+
+    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+        // Inside the user's transaction, a savepoint undoes just this set.
+        let own_transaction = !self.in_transaction;
+        let (open, undo, close): (&str, &[&str], &str) = if own_transaction {
+            ("START TRANSACTION", &["ROLLBACK"], "COMMIT")
+        } else {
+            (
+                "SAVEPOINT jbdb_apply",
+                &["ROLLBACK TO SAVEPOINT jbdb_apply", "RELEASE SAVEPOINT jbdb_apply"],
+                "RELEASE SAVEPOINT jbdb_apply",
+            )
+        };
+
+        self.simple(open).await?;
+        let mut counts = Vec::with_capacity(statements.len());
+
+        for (index, statement) in statements.iter().enumerate() {
+            let conn = self.conn()?;
+            let outcome = match conn.exec_drop(statement.sql.as_str(), params(statement)).await {
+                Ok(()) => {
+                    let count = conn.affected_rows();
+                    check_one_row(index, statement, count).map(|()| count)
+                }
+                Err(error) => Err(to_error(error)),
+            };
+
+            match outcome {
+                Ok(count) => counts.push(count),
+                Err(error) => {
+                    for sql in undo {
+                        let _ = self.simple(sql).await;
+                    }
+
+                    return Err(error);
+                }
+            }
+        }
+
+        self.simple(close).await?;
+        Ok(counts)
+    }
+
+    pub async fn fetch_value(&mut self, statement: &ParamStatement) -> DbResult<Option<String>> {
+        let row: Option<Row> = self
+            .conn()?
+            .exec_first(statement.sql.as_str(), params(statement))
+            .await
+            .map_err(to_error)?;
+
+        Ok(row.and_then(|row| {
+            let kind = row.columns_ref().first().map(value_kind).unwrap_or(ValueKind::Text);
+            value_text(row.as_ref(0), kind, false).map(Cow::into_owned)
+        }))
+    }
+}
+
+fn params(statement: &ParamStatement) -> Params {
+    if statement.params.is_empty() {
+        return Params::Empty;
+    }
+
+    Params::Positional(
+        statement
+            .params
+            .iter()
+            .map(|p| match p {
+                Some(text) => Value::Bytes(text.as_bytes().to_vec()),
+                None => Value::NULL,
+            })
+            .collect(),
+    )
+}
+
+fn build_opts(request: &ConnectRequest) -> Opts {
+    let connection = &request.connection;
+    let database = request.database();
+    let mut builder = OptsBuilder::default()
+        .ip_or_hostname(connection.host.clone())
+        .tcp_port(connection.port)
+        .user(Some(connection.user.clone()))
+        .pass(request.password.clone())
+        .prefer_socket(false)
+        .stmt_cache_size(16usize)
+        // "Rows affected" counts matched rows, as on the other engines.
+        .client_found_rows(true)
+        .connect_attributes(std::collections::HashMap::from([(
+            "program_name".to_owned(),
+            APPLICATION_NAME.to_owned(),
+        )]));
+
+    if !database.is_empty() {
+        builder = builder.db_name(Some(database.to_owned()));
+    }
+
+    if connection.tls.mode == TlsMode::Verify {
+        let mut ssl = SslOpts::default();
+
+        if connection.tls.trust_server_cert {
+            ssl = ssl
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true);
+        }
+
+        if connection.tls.ca_file.trim().eq_ignore_ascii_case("rds") {
+            ssl = ssl.with_root_certs(vec![RDS_BUNDLE_PEM.as_bytes().into()]);
+        } else if let Some(path) = &request.ca_path {
+            ssl = ssl.with_root_certs(vec![path.clone().into()]);
+        }
+
+        if !connection.tls.cert_hostname.trim().is_empty() {
+            ssl = ssl.with_danger_tls_hostname_override(Some(connection.tls.cert_hostname.trim().to_owned()));
+        }
+
+        builder = builder.ssl_opts(Some(ssl));
+    }
+
+    Opts::from(builder)
+}
+
+fn is_binary(column: &mysql_async::Column) -> bool {
+    let binary_type = matches!(
+        column.column_type(),
+        ColumnType::MYSQL_TYPE_BLOB
+            | ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+            | ColumnType::MYSQL_TYPE_GEOMETRY
+            | ColumnType::MYSQL_TYPE_BIT
+    );
+    binary_type && column.character_set() == BINARY_CHARSET && column.column_type() != ColumnType::MYSQL_TYPE_BIT
+}
+
+fn value_kind(column: &mysql_async::Column) -> ValueKind {
+    if column.column_type() == ColumnType::MYSQL_TYPE_BIT {
+        ValueKind::Bit
+    } else if is_binary(column) {
+        ValueKind::Binary
+    } else {
+        ValueKind::Text
+    }
+}
+
+fn column_meta(column: &mysql_async::Column) -> ColumnMeta {
+    use ColumnType::*;
+
+    let ty = column.column_type();
+    let unsigned = column.flags().contains(ColumnFlags::UNSIGNED_FLAG);
+    let (name, kind) = match ty {
+        MYSQL_TYPE_TINY => ("tinyint", ColKind::Number),
+        MYSQL_TYPE_SHORT => ("smallint", ColKind::Number),
+        MYSQL_TYPE_INT24 => ("mediumint", ColKind::Number),
+        MYSQL_TYPE_LONG => ("int", ColKind::Number),
+        MYSQL_TYPE_LONGLONG => ("bigint", ColKind::Number),
+        MYSQL_TYPE_FLOAT => ("float", ColKind::Number),
+        MYSQL_TYPE_DOUBLE => ("double", ColKind::Number),
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => ("decimal", ColKind::Number),
+        MYSQL_TYPE_YEAR => ("year", ColKind::Number),
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => ("date", ColKind::DateTime),
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => ("time", ColKind::DateTime),
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 => ("datetime", ColKind::DateTime),
+        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 => ("timestamp", ColKind::DateTime),
+        MYSQL_TYPE_JSON => ("json", ColKind::Json),
+        MYSQL_TYPE_BIT => ("bit", ColKind::Number),
+        MYSQL_TYPE_ENUM => ("enum", ColKind::Text),
+        MYSQL_TYPE_SET => ("set", ColKind::Text),
+        MYSQL_TYPE_GEOMETRY => ("geometry", ColKind::Binary),
+        MYSQL_TYPE_NULL => ("null", ColKind::Other),
+        MYSQL_TYPE_BLOB | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB => {
+            if is_binary(column) {
+                ("blob", ColKind::Binary)
+            } else {
+                ("text", ColKind::Text)
+            }
+        }
+        MYSQL_TYPE_STRING => {
+            if is_binary(column) {
+                ("binary", ColKind::Binary)
+            } else {
+                ("char", ColKind::Text)
+            }
+        }
+        _ => {
+            if is_binary(column) {
+                ("varbinary", ColKind::Binary)
+            } else {
+                ("varchar", ColKind::Text)
+            }
+        }
+    };
+
+    let type_name = if unsigned && kind == ColKind::Number {
+        format!("{name} unsigned")
+    } else {
+        name.to_owned()
+    };
+
+    ColumnMeta {
+        name: column.name_str().into_owned(),
+        type_name,
+        kind,
+    }
+}
+
+/// Display text for a value. `cut` limits long text to 4 KB.
+pub fn value_text(value: Option<&Value>, kind: ValueKind, cut: bool) -> Option<Cow<'_, str>> {
+    let value = value?;
+
+    match value {
+        Value::NULL => None,
+        Value::Bytes(bytes) => match kind {
+            ValueKind::Binary => Some(Cow::Owned(binary_preview(bytes))),
+            // BIT(n) arrives as big-endian bytes.
+            ValueKind::Bit => Some(Cow::Owned(
+                bytes
+                    .iter()
+                    .fold(0u64, |number, byte| (number << 8) | u64::from(*byte))
+                    .to_string(),
+            )),
+            ValueKind::Text => Some(match String::from_utf8_lossy(bytes) {
+                Cow::Borrowed(text) if cut => cut_long(text),
+                Cow::Owned(text) if cut => Cow::Owned(cut_long(&text).into_owned()),
+                text => text,
+            }),
+        },
+        Value::Int(v) => Some(Cow::Owned(v.to_string())),
+        Value::UInt(v) => Some(Cow::Owned(v.to_string())),
+        Value::Float(v) => Some(Cow::Owned(v.to_string())),
+        Value::Double(v) => Some(Cow::Owned(v.to_string())),
+        Value::Date(year, month, day, hour, minute, second, micros) => {
+            let mut text = format!("{year:04}-{month:02}-{day:02}");
+
+            if (*hour, *minute, *second, *micros) != (0, 0, 0, 0) {
+                text.push_str(&format!(" {hour:02}:{minute:02}:{second:02}"));
+
+                if *micros > 0 {
+                    text.push_str(format!(".{micros:06}").trim_end_matches('0'));
+                }
+            }
+
+            Some(Cow::Owned(text))
+        }
+        Value::Time(negative, days, hours, minutes, seconds, micros) => {
+            let total_hours = *days * 24 + u32::from(*hours);
+            let sign = if *negative { "-" } else { "" };
+            let mut text = format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}");
+
+            if *micros > 0 {
+                text.push_str(format!(".{micros:06}").trim_end_matches('0'));
+            }
+
+            Some(Cow::Owned(text))
+        }
+    }
+}
+
+/// `KILL QUERY` from a second connection. Returns whether it was sent.
+fn spawn_kill(opts: Opts, connection_id: u32) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let kill = async {
+            let mut side = MyConn::new(opts).await?;
+            side.query_drop(format!("KILL QUERY {connection_id}")).await
+        };
+        matches!(tokio::time::timeout(STOP_TIMEOUT, kill).await, Ok(Ok(())))
+    })
+}
+
+pub(crate) fn to_error(error: mysql_async::Error) -> DbError {
+    match error {
+        mysql_async::Error::Server(server) => {
+            let line = server
+                .message
+                .split("at line ")
+                .nth(1)
+                .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok());
+            DbError {
+                message: format!("ERROR {} ({}): {}", server.code, server.state, server.message),
+                line,
+                lost: false,
+            }
+        }
+        mysql_async::Error::Io(io) => DbError::lost(format!("Connection lost: {io}")),
+        mysql_async::Error::Driver(driver) => {
+            let text = driver.to_string();
+            let lost = text.to_ascii_lowercase().contains("closed");
+            DbError {
+                message: text,
+                line: None,
+                lost,
+            }
+        }
+        other => DbError::new(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_values() {
+        assert_eq!(value_text(Some(&Value::NULL), ValueKind::Text, true), None);
+        assert_eq!(
+            value_text(Some(&Value::Bytes(vec![])), ValueKind::Text, true).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Bytes(vec![0xff, 0x00])), ValueKind::Binary, true).as_deref(),
+            Some("0xFF00")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Date(2026, 1, 2, 3, 4, 5, 120_000)), ValueKind::Text, true).as_deref(),
+            Some("2026-01-02 03:04:05.12")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Date(2026, 1, 2, 0, 0, 0, 0)), ValueKind::Text, true).as_deref(),
+            Some("2026-01-02")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Time(true, 1, 2, 3, 4, 0)), ValueKind::Text, true).as_deref(),
+            Some("-26:03:04")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Bytes("12.50".into())), ValueKind::Text, true).as_deref(),
+            Some("12.50")
+        );
+        let long = Value::Bytes(vec![b'a'; 5000]);
+        assert!(
+            value_text(Some(&long), ValueKind::Text, true)
+                .unwrap()
+                .ends_with(crate::result::CUT_MARK)
+        );
+        assert_eq!(value_text(Some(&long), ValueKind::Text, false).unwrap().len(), 5000);
+        assert_eq!(
+            value_text(Some(&Value::Bytes(vec![1])), ValueKind::Bit, true).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            value_text(Some(&Value::Bytes(vec![1, 2])), ValueKind::Bit, true).as_deref(),
+            Some("258")
+        );
+    }
+}

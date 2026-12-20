@@ -1,0 +1,764 @@
+//! Database clients. One enum, a `match` per operation.
+
+pub mod mssql;
+mod mssql_messages;
+pub mod mysql;
+pub mod pg;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Connection, Engine};
+use crate::result::{Capped, ColumnMeta, ResultTable};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const APPLICATION_NAME: &str = "DBFinch";
+
+/// Everything needed to open one connection.
+#[derive(Clone)]
+pub struct ConnectRequest {
+    pub connection: Connection,
+    pub password: Option<String>,
+    /// Overrides `connection.database` (the database picker).
+    pub database: Option<String>,
+    /// The resolved CA file, when the connection names one.
+    pub ca_path: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+impl ConnectRequest {
+    pub fn database(&self) -> &str {
+        self.database.as_deref().unwrap_or(&self.connection.database)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerInfo {
+    /// For example "PostgreSQL 17.2" or "SQL Server 2022".
+    pub product: String,
+    pub elapsed: Duration,
+    pub database: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DbError {
+    pub message: String,
+    /// 1-based line in the text that was sent, when the server names one.
+    pub line: Option<u32>,
+    /// The connection is gone; offer "Reconnect".
+    pub lost: bool,
+}
+
+impl DbError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            lost: false,
+        }
+    }
+
+    pub fn lost(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            lost: true,
+        }
+    }
+
+    /// The user stopped the query: not a failure.
+    pub fn cancelled() -> Self {
+        Self::new(CANCELLED)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.message == CANCELLED && !self.lost
+    }
+
+    pub fn with_line_offset(mut self, first_line: u32) -> Self {
+        if let Some(line) = self.line {
+            let moved = line + first_line - 1;
+            self.line = Some(moved);
+            // SQL Server puts the line in the text too; keep the two the same.
+            self.message = self
+                .message
+                .replacen(&format!(", Line {line}\n"), &format!(", Line {moved}\n"), 1);
+        }
+
+        self
+    }
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+const CANCELLED: &str = "Cancelled.";
+
+/// Streamed results of one run.
+#[derive(Debug)]
+pub enum ExecEvent {
+    ResultStarted { columns: Vec<ColumnMeta> },
+    Rows(ResultTable),
+    ResultFinished { rows: usize, capped: Option<Capped> },
+    Affected { statement: String, rows: u64 },
+    Message(String),
+}
+
+pub type Sink<'a> = &'a mut (dyn FnMut(ExecEvent) + Send);
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExecOptions {
+    pub row_cap: usize,
+    pub byte_budget: usize,
+    /// Run inside a server-side read-only transaction (PostgreSQL, MySQL).
+    pub read_only: bool,
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self {
+            row_cap: crate::config::DEFAULT_ROW_CAP,
+            byte_budget: crate::result::BYTE_BUDGET,
+            read_only: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Table,
+    View,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DbObject {
+    pub name: String,
+    pub kind: ObjectKind,
+    pub row_estimate: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnInfo {
+    pub table: String,
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+/// A statement with text parameters (cell edits, full-value fetch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamStatement {
+    pub sql: String,
+    pub params: Vec<Option<String>>,
+}
+
+pub enum DbClient {
+    SqlServer(Box<mssql::Conn>),
+    Postgres(pg::Conn),
+    MySql(mysql::Conn),
+}
+
+impl DbClient {
+    pub async fn connect(request: &ConnectRequest) -> DbResult<(DbClient, ServerInfo)> {
+        let started = Instant::now();
+        let work = async {
+            match request.connection.engine {
+                Engine::SqlServer => mssql::Conn::connect(request)
+                    .await
+                    .map(|(c, p)| (DbClient::SqlServer(Box::new(c)), p)),
+                Engine::Postgres => pg::Conn::connect(request)
+                    .await
+                    .map(|(c, p)| (DbClient::Postgres(c), p)),
+                Engine::MySql => mysql::Conn::connect(request)
+                    .await
+                    .map(|(c, p)| (DbClient::MySql(c), p)),
+            }
+        };
+
+        let (client, product) = tokio::time::timeout(request.timeout, work).await.map_err(|_| {
+            DbError::new(format!(
+                "Timed out after {} s connecting to {}.",
+                request.timeout.as_secs(),
+                request.connection.address()
+            ))
+        })??;
+
+        let info = ServerInfo {
+            product,
+            elapsed: started.elapsed(),
+            database: request.database().to_owned(),
+        };
+        Ok((client, info))
+    }
+
+    pub fn engine(&self) -> Engine {
+        match self {
+            DbClient::SqlServer(_) => Engine::SqlServer,
+            DbClient::Postgres(_) => Engine::Postgres,
+            DbClient::MySql(_) => Engine::MySql,
+        }
+    }
+
+    /// Runs a batch, streaming results into `sink`. Stops reading at the row
+    /// cap or byte budget and stops the server-side query at once.
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        options: &ExecOptions,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.execute(sql, options, sink, cancel).await,
+            DbClient::Postgres(c) => c.execute(sql, options, sink, cancel).await,
+            DbClient::MySql(c) => c.execute(sql, options, sink, cancel).await,
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        match self {
+            DbClient::SqlServer(c) => c.in_transaction(),
+            DbClient::Postgres(c) => c.in_transaction(),
+            DbClient::MySql(c) => c.in_transaction(),
+        }
+    }
+
+    /// True once after the client had to reopen its connection while a
+    /// transaction was open (the server rolled it back).
+    pub fn take_lost_transaction(&mut self) -> bool {
+        match self {
+            DbClient::SqlServer(c) => c.take_lost_transaction(),
+            DbClient::Postgres(c) => c.take_lost_transaction(),
+            DbClient::MySql(c) => c.take_lost_transaction(),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match self {
+            DbClient::Postgres(c) => c.is_closed(),
+            _ => false,
+        }
+    }
+
+    pub async fn ping(&mut self) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.ping().await,
+            DbClient::Postgres(c) => c.ping().await,
+            DbClient::MySql(c) => c.ping().await,
+        }
+    }
+
+    pub async fn begin(&mut self) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.begin().await,
+            DbClient::Postgres(c) => c.begin().await,
+            DbClient::MySql(c) => c.begin().await,
+        }
+    }
+
+    pub async fn commit(&mut self) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.commit().await,
+            DbClient::Postgres(c) => c.commit().await,
+            DbClient::MySql(c) => c.commit().await,
+        }
+    }
+
+    pub async fn rollback(&mut self) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.rollback().await,
+            DbClient::Postgres(c) => c.rollback().await,
+            DbClient::MySql(c) => c.rollback().await,
+        }
+    }
+
+    pub async fn list_databases(&mut self) -> DbResult<Vec<String>> {
+        match self {
+            DbClient::SqlServer(c) => c.list_databases().await,
+            DbClient::Postgres(c) => c.list_databases().await,
+            DbClient::MySql(c) => c.list_databases().await,
+        }
+    }
+
+    pub async fn list_schemas(&mut self) -> DbResult<Vec<String>> {
+        match self {
+            DbClient::SqlServer(c) => c.list_schemas().await,
+            DbClient::Postgres(c) => c.list_schemas().await,
+            DbClient::MySql(c) => c.list_schemas().await,
+        }
+    }
+
+    pub async fn list_objects(&mut self, schema: &str) -> DbResult<Vec<DbObject>> {
+        match self {
+            DbClient::SqlServer(c) => c.list_objects(schema).await,
+            DbClient::Postgres(c) => c.list_objects(schema).await,
+            DbClient::MySql(c) => c.list_objects(schema).await,
+        }
+    }
+
+    pub async fn list_columns(&mut self, schema: &str) -> DbResult<Vec<ColumnInfo>> {
+        match self {
+            DbClient::SqlServer(c) => c.list_columns(schema).await,
+            DbClient::Postgres(c) => c.list_columns(schema).await,
+            DbClient::MySql(c) => c.list_columns(schema).await,
+        }
+    }
+
+    /// Runs statements in one transaction; returns rows affected per statement.
+    /// Rolls back everything when one fails.
+    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+        match self {
+            DbClient::SqlServer(c) => c.apply(statements).await,
+            DbClient::Postgres(c) => c.apply(statements).await,
+            DbClient::MySql(c) => c.apply(statements).await,
+        }
+    }
+
+    /// Runs a one-row, one-column query and returns the value uncut.
+    pub async fn fetch_value(&mut self, statement: &ParamStatement) -> DbResult<Option<String>> {
+        match self {
+            DbClient::SqlServer(c) => c.fetch_value(statement).await,
+            DbClient::Postgres(c) => c.fetch_value(statement).await,
+            DbClient::MySql(c) => c.fetch_value(statement).await,
+        }
+    }
+
+    pub async fn close(self) {
+        match self {
+            DbClient::SqlServer(c) => c.close().await,
+            DbClient::Postgres(_) => {}
+            DbClient::MySql(c) => c.close().await,
+        }
+    }
+}
+
+/// Words after which the server's transaction state may differ from ours:
+/// the engine then asks the server. Over-matching only costs a round trip.
+pub(crate) fn mentions_transaction_control(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::SqlServer => sql
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| {
+                ["TRAN", "TRANSACTION", "COMMIT", "ROLLBACK", "IMPLICIT_TRANSACTIONS"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+            }),
+        _ => crate::sqltext::split_statements(engine, sql)
+            .into_iter()
+            .any(|range| transaction_verb(&sql[range]).is_some()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxVerb {
+    Begin,
+    End,
+    /// SAVEPOINT, RELEASE, ROLLBACK TO, CALL, DO: inside or around a transaction.
+    Other,
+}
+
+/// How a statement changes the transaction state (PostgreSQL, MySQL).
+pub(crate) fn transaction_verb(statement: &str) -> Option<TxVerb> {
+    let mut words = strip_leading_comments(statement)
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    let first = words.next()?.to_ascii_uppercase();
+    let second = words.next().map(str::to_ascii_uppercase);
+
+    match first.as_str() {
+        "BEGIN" => Some(TxVerb::Begin),
+        "START" if second.as_deref() == Some("TRANSACTION") => Some(TxVerb::Begin),
+        "COMMIT" | "END" | "ABORT" => Some(TxVerb::End),
+        "ROLLBACK" if second.as_deref() == Some("TO") => Some(TxVerb::Other),
+        "ROLLBACK" => Some(TxVerb::End),
+        "PREPARE" if second.as_deref() == Some("TRANSACTION") => Some(TxVerb::End),
+        "SAVEPOINT" | "RELEASE" | "CALL" | "DO" | "XA" => Some(TxVerb::Other),
+        _ => None,
+    }
+}
+
+/// Cell edits address one row each by its key: any other count means the
+/// key did not match as shown, and nothing must be kept.
+pub(crate) fn check_one_row(index: usize, statement: &ParamStatement, count: u64) -> DbResult<()> {
+    let verb = statement
+        .sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+
+    if (verb == "UPDATE" || verb == "DELETE") && count != 1 {
+        return Err(DbError::new(format!(
+            "Change {}: the {} matched {count} rows instead of 1, so nothing was changed. \
+             Run the table again to see its current rows.",
+            index + 1,
+            verb.to_lowercase()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Collects rows of one result set into batches and enforces the limits.
+pub(crate) struct Collector {
+    batch: ResultTable,
+    rows: usize,
+    bytes: usize,
+    row_cap: usize,
+    byte_budget: usize,
+    last_flush: Instant,
+}
+
+const BATCH_ROWS: usize = 2_000;
+const BATCH_INTERVAL: Duration = Duration::from_millis(80);
+
+impl Collector {
+    /// `byte_budget` is what is left of the run's budget.
+    pub fn start(sink: &mut Sink<'_>, columns: Vec<ColumnMeta>, row_cap: usize, byte_budget: usize) -> Self {
+        sink(ExecEvent::ResultStarted {
+            columns: columns.clone(),
+        });
+
+        Self {
+            batch: ResultTable::new(columns),
+            rows: 0,
+            bytes: 0,
+            row_cap,
+            byte_budget,
+            last_flush: Instant::now(),
+        }
+    }
+
+    /// Adds a row. Returns `Some` when a limit is reached and reading must stop.
+    pub fn push<I, S>(&mut self, sink: &mut Sink<'_>, values: I) -> Option<Capped>
+    where
+        I: IntoIterator<Item = Option<S>>,
+        S: AsRef<str>,
+    {
+        // A row past the cap proves the result was cut; it is not kept.
+        if self.rows >= self.row_cap {
+            return Some(Capped::RowCap(self.row_cap));
+        }
+
+        if self.bytes >= self.byte_budget {
+            return Some(Capped::ByteBudget);
+        }
+
+        let before = self.batch.text_bytes();
+        self.batch.push_cells(values);
+        self.bytes += self.batch.text_bytes() - before;
+        self.rows += 1;
+
+        if self.batch.row_count() >= BATCH_ROWS || self.last_flush.elapsed() >= BATCH_INTERVAL {
+            self.flush(sink);
+        }
+
+        if self.bytes >= self.byte_budget {
+            return Some(Capped::ByteBudget);
+        }
+
+        None
+    }
+
+    /// When rows are waiting, the moment they should be shown even if no
+    /// more rows arrive (a slow query that trickles rows).
+    pub fn flush_due(&self) -> Option<tokio::time::Instant> {
+        (self.batch.row_count() > 0).then(|| tokio::time::Instant::from_std(self.last_flush + BATCH_INTERVAL))
+    }
+
+    pub fn flush(&mut self, sink: &mut Sink<'_>) {
+        if self.batch.row_count() > 0 {
+            let next = self.batch.empty_like();
+            let full = std::mem::replace(&mut self.batch, next);
+            sink(ExecEvent::Rows(full));
+        }
+
+        self.last_flush = Instant::now();
+    }
+
+    /// Ends the result set; returns the bytes it used of the budget.
+    pub fn finish(mut self, sink: &mut Sink<'_>, capped: Option<Capped>) -> usize {
+        self.flush(sink);
+        sink(ExecEvent::ResultFinished {
+            rows: self.rows,
+            capped,
+        });
+        self.bytes
+    }
+}
+
+/// Sleeps until `due`, or forever when nothing waits (for `select!`).
+pub(crate) async fn sleep_until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The run's byte budget, shared by its result sets.
+pub(crate) struct Budget {
+    pub row_cap: usize,
+    pub left: usize,
+}
+
+impl Budget {
+    pub fn new(options: &ExecOptions) -> Self {
+        Self {
+            row_cap: options.row_cap,
+            left: options.byte_budget,
+        }
+    }
+
+    pub fn start(&self, sink: &mut Sink<'_>, columns: Vec<ColumnMeta>) -> Collector {
+        Collector::start(sink, columns, self.row_cap, self.left)
+    }
+
+    pub fn finish(&mut self, collector: Collector, sink: &mut Sink<'_>, capped: Option<Capped>) {
+        let used = collector.finish(sink, capped);
+        self.left = self.left.saturating_sub(used);
+    }
+
+    pub fn spent(&self) -> bool {
+        self.left == 0
+    }
+}
+
+pub(crate) const BUDGET_SPENT: &str = "Stopped at the 40 MB memory limit: the statements after it did not run.";
+
+/// Label for "N rows affected" lines: the verb and the table it changes,
+/// such as "UPDATE dbo.dealers" or "INSERT INTO t"; for other statements the
+/// first words ("CREATE TABLE t", "EXEC proc").
+pub(crate) fn statement_label(sql: &str) -> String {
+    let mut words = strip_leading_comments(sql).split_whitespace().peekable();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let verb = first.to_ascii_uppercase();
+    let upper = |word: Option<&&str>| word.map(|w| w.to_ascii_uppercase()).unwrap_or_default();
+
+    let mut label = match verb.as_str() {
+        "UPDATE" | "INSERT" | "REPLACE" | "DELETE" | "MERGE" => {
+            // Skip modifiers: TOP (n), LOW_PRIORITY, IGNORE, ONLY.
+            loop {
+                let next = upper(words.peek());
+
+                if next == "TOP" {
+                    words.next();
+                    words.next();
+                } else if next.starts_with("TOP(")
+                    || ["LOW_PRIORITY", "IGNORE", "ONLY", "QUICK", "DELAYED"].contains(&next.as_str())
+                {
+                    words.next();
+                } else {
+                    break;
+                }
+            }
+
+            let joiner = match verb.as_str() {
+                "UPDATE" => None,
+                "DELETE" => Some("FROM"),
+                _ => Some("INTO"),
+            };
+
+            if let Some(joiner) = joiner
+                && upper(words.peek()) == joiner
+            {
+                words.next();
+            }
+
+            let target = words.next().map(table_name).unwrap_or_default();
+
+            match joiner {
+                Some(joiner) => format!("{verb} {joiner} {target}"),
+                None => format!("{verb} {target}"),
+            }
+        }
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" => {
+            let mut parts = vec![verb.clone()];
+            parts.extend(words.take(2).map(table_name));
+            parts.join(" ")
+        }
+        _ => {
+            let mut parts = vec![first.to_owned()];
+            parts.extend(words.next().map(table_name));
+            parts.join(" ")
+        }
+    };
+
+    label = label.trim_end().to_owned();
+
+    if label.chars().count() > 40 {
+        label = label.chars().take(40).collect::<String>() + "…";
+    }
+
+    label
+}
+
+/// A name as written, without what follows it: `t(a, b)` gives `t`.
+fn table_name(word: &str) -> String {
+    word.split(['(', ';', ',']).next().unwrap_or(word).to_owned()
+}
+
+fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+
+        if let Some(rest) = sql.strip_prefix("--") {
+            sql = rest.split_once('\n').map(|(_, after)| after).unwrap_or("");
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            sql = after_block_comment(rest);
+        } else {
+            return sql;
+        }
+    }
+}
+
+fn after_block_comment(mut sql: &str) -> &str {
+    let mut depth = 1;
+
+    while let Some(offset) = sql.find(['/', '*']) {
+        sql = &sql[offset..];
+
+        if let Some(rest) = sql.strip_prefix("/*") {
+            depth += 1;
+            sql = rest;
+        } else if let Some(rest) = sql.strip_prefix("*/") {
+            depth -= 1;
+            sql = rest;
+
+            if depth == 0 {
+                return sql;
+            }
+        } else {
+            sql = &sql[1..];
+        }
+    }
+
+    ""
+}
+
+pub(crate) fn format_date(date: time::Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+}
+
+/// `HH:MM:SS` plus the fraction without trailing zeros.
+pub(crate) fn format_time(time: time::Time) -> String {
+    let mut text = format!("{:02}:{:02}:{:02}", time.hour(), time.minute(), time.second());
+    let nanos = time.nanosecond();
+
+    if nanos > 0 {
+        let fraction = format!("{nanos:09}");
+        text.push('.');
+        text.push_str(fraction.trim_end_matches('0'));
+    }
+
+    text
+}
+
+pub(crate) fn format_datetime(date: time::Date, time: time::Time) -> String {
+    format!("{} {}", format_date(date), format_time(time))
+}
+
+pub(crate) fn format_offset_datetime(value: time::OffsetDateTime) -> String {
+    let offset = value.offset();
+    let (hours, minutes, _) = offset.as_hms();
+    let sign = if offset.is_negative() { '-' } else { '+' };
+    format!(
+        "{} {sign}{:02}:{:02}",
+        format_datetime(value.date(), value.time()),
+        hours.unsigned_abs(),
+        minutes.unsigned_abs()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dates_and_times() {
+        let date = time::macros::date!(2026 - 01 - 02);
+        let time = time::macros::time!(03:04:05.120);
+        assert_eq!(format_date(date), "2026-01-02");
+        assert_eq!(format_time(time), "03:04:05.12");
+        assert_eq!(format_time(time::macros::time!(23:59:00)), "23:59:00");
+        let offset = time::macros::datetime!(2026-01-02 03:04:05 -05:30);
+        assert_eq!(format_offset_datetime(offset), "2026-01-02 03:04:05 -05:30");
+    }
+
+    #[test]
+    fn finds_transaction_control() {
+        assert!(mentions_transaction_control(
+            Engine::SqlServer,
+            "begin tran; update t set a = 1"
+        ));
+        assert!(!mentions_transaction_control(
+            Engine::SqlServer,
+            "IF 1 = 1 BEGIN SELECT 1 END"
+        ));
+        assert!(mentions_transaction_control(Engine::Postgres, "select 1;\nend"));
+        assert!(mentions_transaction_control(
+            Engine::Postgres,
+            "/* outer /* nested */ note */ -- one more comment\nBEGIN"
+        ));
+        assert!(!mentions_transaction_control(
+            Engine::Postgres,
+            "select case when a then 1 end from t"
+        ));
+        assert_eq!(transaction_verb("rollback to savepoint x"), Some(TxVerb::Other));
+        assert_eq!(transaction_verb("START TRANSACTION READ ONLY"), Some(TxVerb::Begin));
+        assert_eq!(transaction_verb("rollback"), Some(TxVerb::End));
+        assert_eq!(transaction_verb("starting"), None);
+    }
+
+    #[test]
+    fn edits_must_hit_one_row() {
+        let update = ParamStatement {
+            sql: "UPDATE t SET a = $1 WHERE id = $2".into(),
+            params: Vec::new(),
+        };
+        assert!(check_one_row(0, &update, 1).is_ok());
+        assert!(check_one_row(0, &update, 0).is_err());
+        let insert = ParamStatement {
+            sql: "INSERT INTO t VALUES ($1)".into(),
+            params: Vec::new(),
+        };
+        assert!(check_one_row(0, &insert, 0).is_ok());
+    }
+
+    #[test]
+    fn labels_statements() {
+        assert_eq!(
+            statement_label("UPDATE   dbo.dealers\n SET a = 1"),
+            "UPDATE dbo.dealers"
+        );
+        assert_eq!(statement_label("update top (5) t set a = 1"), "UPDATE t");
+        assert_eq!(statement_label("insert into t(a, b) values (1, 2)"), "INSERT INTO t");
+        assert_eq!(
+            statement_label("INSERT IGNORE INTO people VALUES (1)"),
+            "INSERT INTO people"
+        );
+        assert_eq!(
+            statement_label("DELETE FROM [dbo].[x] WHERE id = 1"),
+            "DELETE FROM [dbo].[x]"
+        );
+        assert_eq!(statement_label("delete dbo.x where id = 1"), "DELETE FROM dbo.x");
+        assert_eq!(statement_label("MERGE INTO x USING y ON 1 = 1"), "MERGE INTO x");
+        assert_eq!(statement_label("-- note\nCREATE TABLE t (a int)"), "CREATE TABLE t");
+        assert_eq!(statement_label("EXEC proc @a = 1"), "EXEC proc");
+        assert_eq!(
+            statement_label(&format!("UPDATE {} SET a = 1", "x".repeat(50)))
+                .chars()
+                .count(),
+            41
+        );
+    }
+}

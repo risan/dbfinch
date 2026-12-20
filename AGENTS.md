@@ -1,0 +1,69 @@
+# Maintaining DBFinch
+
+DBFinch is a native Windows SQL client built with Rust and egui/eframe. It supports SQL Server, PostgreSQL, and MySQL. Use the MSVC Rust toolchain and Visual Studio Build Tools with the C++ workload and Windows SDK. OpenGL (`glow`) is the default renderer. To check the alternate renderer, run `cargo check --locked --no-default-features --features wgpu`.
+
+## Build and test
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --lib
+cargo build --locked --release
+```
+
+The normal release binary is `target\release\dbfinch.exe`. The Credential Manager tests use the Windows vault and need an interactive Windows logon. Error `0x80070520` in those tests indicates the session has no usable logon for Credential Manager.
+
+`cargo test --locked --test engines -- --nocapture` exercises live servers through `JBDB_TEST_MSSQL`, `JBDB_TEST_PG`, and `JBDB_TEST_MYSQL`. An unset variable makes the corresponding test return early, so check the output before reporting engine coverage. Set these URL variables only for disposable local fixtures. The tests create and drop the `jbdb_scratch` database on SQL Server and MySQL and the `jbdb_scratch` schema with `CASCADE` on PostgreSQL. Run one suite at a time against a given fixture. Keep fixture URLs, credentials, real connection details, and query data out of commits and test logs.
+
+## Where to work
+
+| Area | Entry points |
+| --- | --- |
+| App startup, window, and UI state | `src/main.rs`, `src/ui/mod.rs`, `src/ui/app.rs` |
+| Connections, settings, and migration | `src/ui/connections.rs`, `src/config.rs`, `src/secrets.rs` |
+| Sessions, cancellation, and transactions | `src/worker.rs`, `src/db/mod.rs`, `src/db/{mssql,pg,mysql}.rs` |
+| Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |
+| Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/editsql.rs` |
+| Theme and shared controls | `src/theme.rs`, `src/ui/widgets.rs`, `src/ui/titlebar.rs` |
+
+- The worker owns database clients and serializes commands per session. Keep database work off the UI thread. Match results to their session and run IDs, and check transaction state after cancellation, timeouts, and reconnects. An interrupted write may have reached the server. Reconnecting must never replay it automatically.
+- Keep the client read-only guard in `src/guard.rs` fail-closed and preserve the server-side read-only handling for PostgreSQL and MySQL. Database permissions are the enforcement boundary. Keep table edits parameterized and scoped by primary key, with the existing affected-row checks.
+- Keep row and byte budgets in the streaming path and keep the grid virtualized. Preserve NULL, empty text, and truncated previews as distinct states. SQL text ranges use UTF-8 byte offsets and egui editor cursors use character indices. Exercise non-ASCII text when changing editor or result handling.
+- Store passwords in Windows Credential Manager. Keep legacy config and credential migration compatible and preserve existing destination data if both old and new settings are present.
+
+## Desktop verification
+
+Warn the user before using `scripts\drive.ps1`. It takes foreground focus and sends real keyboard and mouse input to the desktop. Run smoke tests with a disposable `DBFINCH_CONFIG_DIR` (or `-ConfigDir` for `drive.ps1`) and local fixtures. Keep screenshots free of private data. `scripts\measure.ps1` measures startup and idle resource use and can take a screenshot.
+
+## Release checklist
+
+1. Check the version, formatting, lint, library tests, and live engine tests. Check the release build in a clean Windows profile, including connection setup, browsing, run and cancel, read-only behavior, edits, and transaction controls. Test migration with disposable legacy settings when migration changes.
+2. Review `cargo package --locked --list` for source, bundled assets and licenses, and accidental private files. For a crates.io release, verify with `cargo publish --locked --dry-run` before publishing.
+3. Build public executables from the repository root with remapped user and checkout paths. Use a separate target directory so regular builds retain their normal paths.
+
+   ```powershell
+   & {
+       $oldRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+       $oldTargetDir = $env:CARGO_TARGET_DIR
+       $userPath = $HOME
+       $repoPath = (Get-Location).ProviderPath
+       $remapFlags = @(
+           "--remap-path-prefix=$userPath=/user"
+           "--remap-path-prefix=$($userPath.Replace('\', '/'))=/user"
+           "--remap-path-prefix=$repoPath=/dbfinch"
+           "--remap-path-prefix=$($repoPath.Replace('\', '/'))=/dbfinch"
+       )
+
+       try {
+           $env:CARGO_ENCODED_RUSTFLAGS = $remapFlags -join [char]0x1F
+           $env:CARGO_TARGET_DIR = 'target/distribution'
+           cargo build --locked --release
+           if ($LASTEXITCODE -ne 0) { throw 'Distribution build failed.' }
+       } finally {
+           $env:CARGO_ENCODED_RUSTFLAGS = $oldRustFlags
+           $env:CARGO_TARGET_DIR = $oldTargetDir
+       }
+   }
+   ```
+
+4. Inspect `target\distribution\release\dbfinch.exe` for local paths and verify that exact binary in a clean Windows profile before attaching it to a release. Keep the tag, package version, and release notes aligned.

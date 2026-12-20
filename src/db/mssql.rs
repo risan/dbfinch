@@ -1,0 +1,937 @@
+//! SQL Server through tiberius.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use futures_util::TryStreamExt;
+use sqlparser::ast::{SetExpr, Statement};
+use sqlparser::parser::Parser;
+use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, FromSql, QueryItem, ToSql};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
+
+use super::mssql_messages::MessageCapture;
+use super::{
+    APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
+    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, check_one_row, mentions_transaction_control,
+    statement_label,
+};
+use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
+use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
+use crate::sqltext;
+
+type TdsClient = Client<Compat<TcpStream>>;
+const ATTENTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct QueryRun {
+    budget: Budget,
+    messages: MessageCapture,
+}
+
+pub struct Conn {
+    client: TdsClient,
+    request: ConnectRequest,
+    in_transaction: bool,
+    lost_transaction: bool,
+}
+
+impl Conn {
+    pub async fn connect(request: &ConnectRequest) -> DbResult<(Conn, String)> {
+        let client = open(request).await?;
+        let mut conn = Conn {
+            client,
+            request: request.clone(),
+            in_transaction: false,
+            lost_transaction: false,
+        };
+        let product = conn.product().await?;
+        Ok((conn, product))
+    }
+
+    async fn product(&mut self) -> DbResult<String> {
+        let row = self
+            .client
+            .simple_query("SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), @@VERSION")
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+
+        let Some(row) = row else {
+            return Ok("SQL Server".into());
+        };
+
+        let version: Option<&str> = row.get(0);
+        let banner: Option<&str> = row.get(1);
+        let year = banner
+            .and_then(|b| {
+                b.split_whitespace()
+                    .find(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()))
+            })
+            .unwrap_or("");
+        let mut product = "SQL Server".to_owned();
+
+        if !year.is_empty() {
+            product.push(' ');
+            product.push_str(year);
+        }
+
+        if let Some(version) = version {
+            product.push_str(&format!(" ({version})"));
+        }
+
+        Ok(product)
+    }
+
+    pub async fn close(self) {
+        let _ = self.client.close().await;
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    pub fn take_lost_transaction(&mut self) -> bool {
+        std::mem::take(&mut self.lost_transaction)
+    }
+
+    /// Asks the server: a typed BEGIN TRAN or COMMIT, or an error that
+    /// rolled the transaction back, changes it without telling us.
+    async fn sync_transaction_state(&mut self) {
+        let count = async {
+            let row = self.client.simple_query("SELECT @@TRANCOUNT").await?.into_row().await?;
+            Ok::<_, tiberius::error::Error>(row.and_then(|row| row.get::<i32, _>(0)))
+        };
+
+        if let Ok(Some(count)) = count.await {
+            self.in_transaction = count > 0;
+        }
+    }
+
+    pub async fn ping(&mut self) -> DbResult<()> {
+        self.client
+            .simple_query("SELECT 1")
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+        Ok(())
+    }
+
+    pub async fn begin(&mut self) -> DbResult<()> {
+        self.client.begin_transaction().await.map_err(to_error)?;
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    pub async fn commit(&mut self) -> DbResult<()> {
+        self.in_transaction = false;
+        self.client.commit_transaction().await.map_err(to_error)
+    }
+
+    pub async fn rollback(&mut self) -> DbResult<()> {
+        self.in_transaction = false;
+        self.client.rollback_transaction().await.map_err(to_error)
+    }
+
+    /// After an interrupted read the stream can be out of step; start over.
+    async fn reconnect(&mut self) -> DbResult<()> {
+        self.client = open(&self.request).await?;
+        // The server rolls back what the old connection had open.
+        self.lost_transaction |= self.in_transaction;
+        self.in_transaction = false;
+        Ok(())
+    }
+
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+        options: &ExecOptions,
+        mut sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        let may_have_transaction = self.in_transaction || mentions_transaction_control(Engine::SqlServer, sql);
+        let outcome = self
+            .run_batches(sql, options, &mut sink, cancel, may_have_transaction)
+            .await;
+        let lost = outcome.as_ref().is_err_and(|e| e.lost);
+
+        if !options.read_only && !lost && may_have_transaction {
+            self.sync_transaction_state().await;
+        }
+
+        outcome
+    }
+
+    async fn run_batches(
+        &mut self,
+        sql: &str,
+        options: &ExecOptions,
+        sink: &mut Sink<'_>,
+        cancel: &CancellationToken,
+        may_have_transaction: bool,
+    ) -> DbResult<()> {
+        let mut run = QueryRun {
+            budget: Budget::new(options),
+            messages: MessageCapture::new(),
+        };
+
+        for batch_range in sqltext::split_go_batches(sql) {
+            let batch = &sql[batch_range.clone()];
+            let batch_line = sqltext::line_of(sql, batch_range.start);
+
+            for chunk in split_batch(batch) {
+                if cancel.is_cancelled() {
+                    return Err(DbError::cancelled());
+                }
+
+                if run.budget.spent() {
+                    sink(ExecEvent::Message(BUDGET_SPENT.into()));
+                    return Ok(());
+                }
+
+                let text = &batch[chunk.range.clone()];
+                let first_line = batch_line + sqltext::line_of(batch, chunk.range.start) - 1;
+
+                let outcome = if chunk.returns_rows {
+                    let server_cap = if chunk.can_limit_rows && may_have_transaction {
+                        i32::try_from(run.budget.row_cap.saturating_add(1)).ok()
+                    } else {
+                        None
+                    };
+                    self.stream_query(text, &mut run, sink, cancel, may_have_transaction, server_cap)
+                        .await
+                } else {
+                    self.execute_counted(text, sink, cancel, may_have_transaction, &run.messages)
+                        .await
+                };
+
+                run.messages.forward(sink);
+                outcome.map_err(|e| e.with_line_offset(first_line))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn execute_counted(
+        &mut self,
+        text: &str,
+        sink: &mut Sink<'_>,
+        cancel: &CancellationToken,
+        may_have_transaction: bool,
+        messages: &MessageCapture,
+    ) -> DbResult<()> {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = messages.observe(self.client.execute(text, &[])) => Some(result),
+        };
+
+        let Some(result) = result else {
+            self.stop_running(may_have_transaction).await?;
+            return Err(DbError::cancelled());
+        };
+
+        let result = result.map_err(to_error)?;
+        let counts = result.rows_affected();
+        let label = statement_label(text);
+
+        if counts.is_empty() {
+            sink(ExecEvent::Affected {
+                statement: label,
+                rows: 0,
+            });
+            return Ok(());
+        }
+
+        for count in counts {
+            sink(ExecEvent::Affected {
+                statement: label.clone(),
+                rows: *count,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn stream_query(
+        &mut self,
+        text: &str,
+        run: &mut QueryRun,
+        sink: &mut Sink<'_>,
+        cancel: &CancellationToken,
+        may_have_transaction: bool,
+        server_cap: Option<i32>,
+    ) -> DbResult<()> {
+        let mut stopped_early = false;
+        let mut interrupted = false;
+        let mut failure = None;
+
+        {
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                stream = run.messages.observe(async {
+                    match server_cap {
+                        // This SELECT temporarily replaces the session's ROWCOUNT.
+                        // sp_executesql restores the previous setting on return.
+                        Some(limit) => self.client.query(format!("SET ROWCOUNT {limit}; {text}"), &[]).await,
+                        None => self.client.simple_query(text).await,
+                    }
+                }) => Some(stream),
+            };
+
+            let Some(stream) = stream else {
+                drop(stream);
+                self.stop_running(may_have_transaction).await?;
+                return Err(DbError::cancelled());
+            };
+
+            let mut stream = stream.map_err(to_error)?;
+            let mut collector: Option<Collector> = None;
+            let mut capped = None;
+
+            loop {
+                let due = collector.as_ref().and_then(Collector::flush_due);
+                let item = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        interrupted = true;
+                        break;
+                    }
+                    item = run.messages.observe(stream.try_next()) => item,
+                    _ = super::sleep_until(due) => {
+                        if let Some(active) = collector.as_mut() {
+                            active.flush(sink);
+                        }
+
+                        continue;
+                    }
+                };
+
+                match item {
+                    Ok(None) => break,
+                    Ok(Some(QueryItem::Metadata(meta))) => {
+                        if let Some(done) = collector.take() {
+                            run.budget.finish(done, sink, None);
+                        }
+
+                        let columns = meta.columns().iter().map(column_meta).collect();
+                        collector = Some(run.budget.start(sink, columns));
+                    }
+                    Ok(Some(QueryItem::Row(row))) => {
+                        let Some(active) = collector.as_mut() else {
+                            continue;
+                        };
+
+                        if let Some(reason) = active.push(sink, row.cells().map(|(_, data)| cell_text(data))) {
+                            let drain = server_cap.is_some() && matches!(reason, crate::result::Capped::RowCap(_));
+                            capped = Some(reason);
+                            if drain {
+                                // The extra row proves truncation. Read through the response boundary.
+                                continue;
+                            }
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some(to_error(error));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(done) = collector.take() {
+                run.budget.finish(done, sink, capped);
+            }
+        }
+
+        if interrupted {
+            self.stop_running(may_have_transaction).await?;
+            return Err(DbError::cancelled());
+        }
+
+        if stopped_early {
+            self.stop_running(may_have_transaction).await?;
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn stop_running(&mut self, may_have_transaction: bool) -> DbResult<()> {
+        let cause = match tokio::time::timeout(ATTENTION_TIMEOUT, self.client.cancel_query()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "timed out waiting for the server".to_owned(),
+        };
+
+        // The driver can stop at the original response and leave a separate
+        // Attention acknowledgment unread. Further requests would get stale results.
+        if may_have_transaction {
+            return Err(DbError::lost(format!(
+                "Could not confirm the query stopped: {cause}. The connection cannot be reused and any open transaction will be rolled back."
+            )));
+        }
+
+        self.reconnect().await.map_err(|error| {
+            DbError::lost(format!(
+                "Could not confirm the query stopped: {cause}. Reconnect failed: {error}"
+            ))
+        })
+    }
+
+    pub async fn list_databases(&mut self) -> DbResult<Vec<String>> {
+        self.strings(
+            "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name",
+            &[],
+        )
+        .await
+    }
+
+    pub async fn list_schemas(&mut self) -> DbResult<Vec<String>> {
+        self.strings(
+            "SELECT s.name FROM sys.schemas s \
+             WHERE s.name = 'dbo' OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id AND o.type IN ('U', 'V')) \
+             ORDER BY CASE WHEN s.name = 'dbo' THEN 0 ELSE 1 END, s.name",
+            &[],
+        )
+        .await
+    }
+
+    pub async fn list_objects(&mut self, schema: &str) -> DbResult<Vec<DbObject>> {
+        let schema = schema.to_owned();
+        let rows = self
+            .client
+            .query(
+                "SELECT o.name, RTRIM(o.type), \
+                   (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)) \
+                 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE s.name = @P1 AND o.type IN ('U', 'V') ORDER BY o.name",
+                &[&schema],
+            )
+            .await
+            .map_err(to_error)?
+            .into_first_result()
+            .await
+            .map_err(to_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let name: &str = row.get(0).unwrap_or_default();
+                let kind: &str = row.get(1).unwrap_or_default();
+                let rows: Option<i64> = row.get(2);
+                DbObject {
+                    name: name.to_owned(),
+                    kind: if kind == "V" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    },
+                    row_estimate: if kind == "V" { None } else { rows },
+                }
+            })
+            .collect())
+    }
+
+    pub async fn list_columns(&mut self, schema: &str) -> DbResult<Vec<ColumnInfo>> {
+        let schema = schema.to_owned();
+        let rows = self
+            .client
+            .query(
+                "SELECT o.name, c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, c.is_nullable, \
+                   CAST(CASE WHEN ic.column_id IS NULL THEN 0 ELSE 1 END AS bit) \
+                 FROM sys.columns c \
+                 JOIN sys.objects o ON o.object_id = c.object_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 LEFT JOIN sys.indexes i ON i.object_id = o.object_id AND i.is_primary_key = 1 \
+                 LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.column_id = c.column_id \
+                 WHERE s.name = @P1 AND o.type IN ('U', 'V') \
+                 ORDER BY o.name, c.column_id",
+                &[&schema],
+            )
+            .await
+            .map_err(to_error)?
+            .into_first_result()
+            .await
+            .map_err(to_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let table: &str = row.get(0).unwrap_or_default();
+                let name: &str = row.get(1).unwrap_or_default();
+                let type_name: &str = row.get(2).unwrap_or_default();
+                let max_length: i16 = row.get(3).unwrap_or_default();
+                let precision: u8 = row.get(4).unwrap_or_default();
+                let scale: u8 = row.get(5).unwrap_or_default();
+                let nullable: bool = row.get(6).unwrap_or(true);
+                let primary_key: bool = row.get(7).unwrap_or(false);
+                ColumnInfo {
+                    table: table.to_owned(),
+                    name: name.to_owned(),
+                    type_name: full_type_name(type_name, max_length, precision, scale),
+                    nullable,
+                    primary_key,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+        // Inside the user's transaction, a savepoint undoes just this set.
+        let own_transaction = !self.in_transaction;
+
+        if own_transaction {
+            self.client.begin_transaction().await.map_err(to_error)?;
+        } else {
+            self.simple("SAVE TRANSACTION jbdb_apply").await?;
+        }
+
+        let mut counts = Vec::with_capacity(statements.len());
+
+        for (index, statement) in statements.iter().enumerate() {
+            let outcome = match self.apply_one(statement).await {
+                Ok(count) => check_one_row(index, statement, count).map(|()| count),
+                Err(error) => Err(error),
+            };
+
+            match outcome {
+                Ok(count) => counts.push(count),
+                Err(error) => {
+                    if own_transaction {
+                        let _ = self.client.rollback_transaction().await;
+                    } else {
+                        let _ = self.simple("ROLLBACK TRANSACTION jbdb_apply").await;
+                        self.sync_transaction_state().await;
+                    }
+
+                    return Err(error);
+                }
+            }
+        }
+
+        if own_transaction {
+            self.client.commit_transaction().await.map_err(to_error)?;
+        }
+
+        Ok(counts)
+    }
+
+    /// Runs one edit; returns the rows it touched. `@@ROWCOUNT` counts this
+    /// statement only, not rows changed by triggers, and works under NOCOUNT.
+    async fn apply_one(&mut self, statement: &ParamStatement) -> DbResult<u64> {
+        let params: Vec<&dyn ToSql> = statement.params.iter().map(|p| p as &dyn ToSql).collect();
+        let sql = format!("{};\nSELECT CAST(@@ROWCOUNT AS bigint)", statement.sql);
+        let row = self
+            .client
+            .query(sql.as_str(), &params)
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+        let count: Option<i64> = row.and_then(|row| row.get(0));
+        Ok(count.unwrap_or(0).max(0) as u64)
+    }
+
+    async fn simple(&mut self, sql: &str) -> DbResult<()> {
+        self.client
+            .simple_query(sql)
+            .await
+            .map_err(to_error)?
+            .into_results()
+            .await
+            .map_err(to_error)?;
+        Ok(())
+    }
+
+    pub async fn fetch_value(&mut self, statement: &ParamStatement) -> DbResult<Option<String>> {
+        let params: Vec<&dyn ToSql> = statement.params.iter().map(|p| p as &dyn ToSql).collect();
+        let row = self
+            .client
+            .query(statement.sql.as_str(), &params)
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+
+        Ok(row.and_then(|row| {
+            row.cells()
+                .next()
+                .and_then(|(_, data)| full_text(data).map(Cow::into_owned))
+        }))
+    }
+
+    async fn strings(&mut self, sql: &str, params: &[&dyn ToSql]) -> DbResult<Vec<String>> {
+        let rows = self
+            .client
+            .query(sql, params)
+            .await
+            .map_err(to_error)?
+            .into_first_result()
+            .await
+            .map_err(to_error)?;
+
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.get::<&str, _>(0).map(str::to_owned))
+            .collect())
+    }
+}
+
+async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
+    let connection = &request.connection;
+    let mut config = Config::new();
+    config.host(&connection.host);
+    config.port(connection.port);
+    config.application_name(APPLICATION_NAME);
+
+    let database = request.database();
+
+    if !database.is_empty() {
+        config.database(database);
+    }
+
+    config.authentication(AuthMethod::sql_server(
+        &connection.user,
+        request.password.as_deref().unwrap_or_default(),
+    ));
+
+    match connection.tls.mode {
+        TlsMode::Off => config.encryption(EncryptionLevel::NotSupported),
+        TlsMode::Verify => {
+            config.encryption(EncryptionLevel::Required);
+
+            if connection.tls.trust_server_cert {
+                config.trust_cert();
+            } else if connection.tls.ca_file.trim().eq_ignore_ascii_case("rds") {
+                config.trust_cert_ca_bundle(RDS_BUNDLE_PEM.as_bytes().to_vec());
+            } else if let Some(path) = &request.ca_path {
+                config.trust_cert_ca(path.to_string_lossy());
+            }
+
+            if !connection.tls.cert_hostname.trim().is_empty() {
+                config.hostname_in_certificate(connection.tls.cert_hostname.trim());
+            }
+        }
+    }
+
+    let tcp = TcpStream::connect(config.get_addr())
+        .await
+        .map_err(|e| DbError::new(format!("Cannot reach {}: {e}", connection.address())))?;
+    tcp.set_nodelay(true).map_err(|e| DbError::new(e.to_string()))?;
+
+    let mut client = Client::connect(config, tcp.compat_write()).await.map_err(to_error)?;
+
+    client
+        .simple_query("SET LOCK_TIMEOUT 5000;")
+        .await
+        .map_err(to_error)?
+        .into_results()
+        .await
+        .map_err(to_error)?;
+
+    Ok(client)
+}
+
+struct Chunk {
+    range: std::ops::Range<usize>,
+    returns_rows: bool,
+    can_limit_rows: bool,
+}
+
+/// Splits a GO batch into requests. Statements are sent one by one (to get
+/// "rows affected") only when the batch is plain DML/DDL and queries; anything
+/// with variables, blocks or procedures goes as one request.
+fn split_batch(batch: &str) -> Vec<Chunk> {
+    let whole = || {
+        vec![Chunk {
+            range: 0..batch.len(),
+            returns_rows: true,
+            can_limit_rows: false,
+        }]
+    };
+
+    let dialect = sqlparser::dialect::MsSqlDialect {};
+    let Ok(statements) = Parser::parse_sql(&dialect, batch) else {
+        return whole();
+    };
+
+    if !statements.iter().all(is_simple) {
+        return whole();
+    }
+
+    let mut chunks = Vec::new();
+
+    for range in sqltext::split_statements(Engine::SqlServer, batch) {
+        let text = &batch[range.clone()];
+        let parsed = match Parser::parse_sql(&dialect, text) {
+            Ok(parsed) => parsed,
+            Err(_) => return whole(),
+        };
+        let can_limit_rows = matches!(parsed.as_slice(), [Statement::Query(query)]
+            if query.for_clause.is_none() && matches!(query.body.as_ref(), SetExpr::Select(select) if select.into.is_none() && !select.from.is_empty()))
+            && !text.contains("@@");
+        chunks.push(Chunk {
+            range,
+            returns_rows: parsed.iter().any(returns_rows),
+            can_limit_rows,
+        });
+    }
+
+    chunks
+}
+
+fn is_simple(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::Truncate(_)
+            | Statement::Drop { .. }
+            | Statement::CreateTable(_)
+            | Statement::AlterTable(_)
+            | Statement::CreateIndex(_)
+    )
+}
+
+fn returns_rows(statement: &Statement) -> bool {
+    match statement {
+        Statement::Query(_) => true,
+        Statement::Insert(insert) => insert.returning.is_some() || insert.output.is_some(),
+        Statement::Update(update) => update.output.is_some(),
+        Statement::Delete(delete) => delete.output.is_some(),
+        Statement::Merge(merge) => merge.output.is_some(),
+        _ => false,
+    }
+}
+
+fn full_type_name(type_name: &str, max_length: i16, precision: u8, scale: u8) -> String {
+    match type_name {
+        "varchar" | "char" | "varbinary" | "binary" => {
+            if max_length < 0 {
+                format!("{type_name}(max)")
+            } else {
+                format!("{type_name}({max_length})")
+            }
+        }
+        "nvarchar" | "nchar" => {
+            if max_length < 0 {
+                format!("{type_name}(max)")
+            } else {
+                format!("{type_name}({})", max_length / 2)
+            }
+        }
+        "decimal" | "numeric" => format!("{type_name}({precision},{scale})"),
+        _ => type_name.to_owned(),
+    }
+}
+
+fn column_meta(column: &tiberius::Column) -> ColumnMeta {
+    let (type_name, kind) = match column.column_type() {
+        ColumnType::Bit | ColumnType::Bitn => ("bit", ColKind::Bool),
+        ColumnType::Int1 => ("tinyint", ColKind::Number),
+        ColumnType::Int2 => ("smallint", ColKind::Number),
+        ColumnType::Int4 => ("int", ColKind::Number),
+        ColumnType::Int8 => ("bigint", ColKind::Number),
+        ColumnType::Intn => ("int", ColKind::Number),
+        ColumnType::Float4 => ("real", ColKind::Number),
+        ColumnType::Float8 | ColumnType::Floatn => ("float", ColKind::Number),
+        ColumnType::Money | ColumnType::Money4 => ("money", ColKind::Number),
+        ColumnType::Decimaln | ColumnType::Numericn => ("decimal", ColKind::Number),
+        ColumnType::Datetime | ColumnType::Datetimen => ("datetime", ColKind::DateTime),
+        ColumnType::Datetime4 => ("smalldatetime", ColKind::DateTime),
+        ColumnType::Daten => ("date", ColKind::DateTime),
+        ColumnType::Timen => ("time", ColKind::DateTime),
+        ColumnType::Datetime2 => ("datetime2", ColKind::DateTime),
+        ColumnType::DatetimeOffsetn => ("datetimeoffset", ColKind::DateTime),
+        ColumnType::Guid => ("uniqueidentifier", ColKind::Text),
+        ColumnType::BigVarChar => ("varchar", ColKind::Text),
+        ColumnType::BigChar => ("char", ColKind::Text),
+        ColumnType::NVarchar => ("nvarchar", ColKind::Text),
+        ColumnType::NChar => ("nchar", ColKind::Text),
+        ColumnType::Text => ("text", ColKind::Text),
+        ColumnType::NText => ("ntext", ColKind::Text),
+        ColumnType::BigVarBin => ("varbinary", ColKind::Binary),
+        ColumnType::BigBinary => ("binary", ColKind::Binary),
+        ColumnType::Image => ("image", ColKind::Binary),
+        ColumnType::Xml => ("xml", ColKind::Text),
+        ColumnType::Udt => ("udt", ColKind::Other),
+        ColumnType::SSVariant => ("sql_variant", ColKind::Other),
+        ColumnType::Null => ("null", ColKind::Other),
+    };
+
+    ColumnMeta {
+        name: column.name().to_owned(),
+        type_name: type_name.to_owned(),
+        kind,
+    }
+}
+
+/// Display text for one cell; long text is cut at 4 KB.
+pub fn cell_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
+    match data {
+        ColumnData::String(Some(text)) => Some(cut_long(text)),
+        ColumnData::Xml(Some(xml)) => Some(Cow::Owned(cut_long(xml.as_ref().as_ref()).into_owned())),
+        ColumnData::Binary(Some(bytes)) => Some(Cow::Owned(binary_preview(bytes))),
+        other => full_text(other),
+    }
+}
+
+/// Display text for one cell, uncut.
+pub fn full_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
+    let owned = |text: String| Some(Cow::Owned(text));
+
+    match data {
+        ColumnData::U8(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::I16(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::I32(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::I64(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::F32(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::F64(v) => v.and_then(|v| owned(v.to_string())),
+        ColumnData::Bit(v) => v.map(|v| Cow::Borrowed(if v { "1" } else { "0" })),
+        ColumnData::String(v) => v.as_deref().map(Cow::Borrowed),
+        ColumnData::Guid(v) => v.and_then(|g| owned(g.to_string().to_uppercase())),
+        ColumnData::Binary(v) => v.as_ref().and_then(|b| owned(binary_preview(b))),
+        ColumnData::Numeric(v) => v.and_then(|n| owned(numeric_text(n))),
+        ColumnData::Xml(v) => v.as_ref().and_then(|x| owned(x.to_string())),
+        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
+            time::PrimitiveDateTime::from_sql(data)
+                .ok()
+                .flatten()
+                .and_then(|dt| owned(super::format_datetime(dt.date(), dt.time())))
+        }
+        ColumnData::Date(_) => time::Date::from_sql(data)
+            .ok()
+            .flatten()
+            .and_then(|d| owned(super::format_date(d))),
+        ColumnData::Time(_) => time::Time::from_sql(data)
+            .ok()
+            .flatten()
+            .and_then(|t| owned(super::format_time(t))),
+        ColumnData::DateTimeOffset(_) => time::OffsetDateTime::from_sql(data)
+            .ok()
+            .flatten()
+            .and_then(|t| owned(super::format_offset_datetime(t))),
+    }
+}
+
+/// Exact text of a NUMERIC/DECIMAL from its integer value and scale; this
+/// also covers precision past 28 digits, which `rust_decimal` cannot hold.
+fn numeric_text(number: tiberius::numeric::Numeric) -> String {
+    let value = number.value();
+    let scale = usize::from(number.scale());
+    let sign = if value < 0 { "-" } else { "" };
+    let digits = value.unsigned_abs().to_string();
+
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    format!("{sign}{whole}.{fraction}")
+}
+
+pub(crate) fn to_error(error: tiberius::error::Error) -> DbError {
+    match error {
+        tiberius::error::Error::Server(token) => DbError {
+            message: format!(
+                "Msg {}, Level {}, State {}, Line {}\n{}",
+                token.code(),
+                token.class(),
+                token.state(),
+                token.line(),
+                token.message()
+            ),
+            line: if token.line() > 0 { Some(token.line()) } else { None },
+            lost: false,
+        },
+        tiberius::error::Error::Io { kind, message } => DbError::lost(format!("Connection lost ({kind:?}): {message}")),
+        other => {
+            let text = other.to_string();
+            let lost = text.contains("poison") || text.contains("closed");
+            DbError {
+                message: text,
+                line: None,
+                lost,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_cells() {
+        assert_eq!(cell_text(&ColumnData::I32(None)), None);
+        assert_eq!(cell_text(&ColumnData::String(Some("".into()))).as_deref(), Some(""));
+        assert_eq!(cell_text(&ColumnData::Bit(Some(true))).as_deref(), Some("1"));
+        assert_eq!(
+            cell_text(&ColumnData::Binary(Some(vec![1u8, 2, 255].into()))).as_deref(),
+            Some("0x0102FF")
+        );
+        let long = "x".repeat(5000);
+        assert!(
+            cell_text(&ColumnData::String(Some(long.into())))
+                .unwrap()
+                .ends_with(crate::result::CUT_MARK)
+        );
+        assert_eq!(
+            cell_text(&ColumnData::String(Some("日本 🚀".into()))).as_deref(),
+            Some("日本 🚀")
+        );
+    }
+
+    #[test]
+    fn formats_numerics_exactly() {
+        use tiberius::numeric::Numeric;
+
+        assert_eq!(numeric_text(Numeric::new_with_scale(1250, 2)), "12.50");
+        assert_eq!(numeric_text(Numeric::new_with_scale(-5, 3)), "-0.005");
+        assert_eq!(numeric_text(Numeric::new_with_scale(42, 0)), "42");
+        let big = 12_345_678_901_234_567_890_123_456_789_012_345_678i128;
+        assert_eq!(
+            numeric_text(Numeric::new_with_scale(big, 0)),
+            "12345678901234567890123456789012345678"
+        );
+    }
+
+    #[test]
+    fn splits_simple_batches_by_statement() {
+        let chunks = split_batch("SELECT 1; UPDATE t SET a = 1 WHERE b = 2; INSERT INTO t VALUES (1)");
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks[0].returns_rows);
+        assert!(!chunks[1].returns_rows);
+        assert!(!chunks[2].returns_rows);
+    }
+
+    #[test]
+    fn keeps_variable_batches_whole() {
+        let chunks = split_batch("DECLARE @x int = 1; SELECT @x;");
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].returns_rows);
+    }
+
+    #[test]
+    fn names_types() {
+        assert_eq!(full_type_name("nvarchar", 100, 0, 0), "nvarchar(50)");
+        assert_eq!(full_type_name("varchar", -1, 0, 0), "varchar(max)");
+        assert_eq!(full_type_name("decimal", 9, 18, 2), "decimal(18,2)");
+    }
+}

@@ -1,0 +1,706 @@
+//! The worker thread: one tokio runtime that owns every database client.
+//! The UI sends `Command`s and reads `Event`s; the worker asks for a repaint
+//! after each event, so the UI never polls.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::db::{
+    ColumnInfo, ConnectRequest, DbClient, DbError, DbObject, DbResult, ExecEvent, ExecOptions, ParamStatement,
+    ServerInfo,
+};
+
+pub type SessionId = u64;
+
+/// Idle time after which a session pings before running, to notice a
+/// connection the network dropped (SSM closes idle sessions after ~20 min).
+const PING_AFTER_IDLE: Duration = Duration::from_secs(45);
+/// A ping that takes longer means a half-open connection: reconnect.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_EVERY: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxAction {
+    Commit,
+    Rollback,
+}
+
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub key: String,
+    pub host: String,
+    pub port: u16,
+}
+
+pub enum Command {
+    Test {
+        request_id: u64,
+        request: ConnectRequest,
+    },
+    Open {
+        session: SessionId,
+        request: ConnectRequest,
+    },
+    Close {
+        session: SessionId,
+    },
+    Reconnect {
+        session: SessionId,
+    },
+    Execute {
+        session: SessionId,
+        run_id: u64,
+        sql: String,
+        options: ExecOptions,
+        /// Open a transaction first if none is open (Manual mode).
+        manual: bool,
+    },
+    Cancel {
+        session: SessionId,
+    },
+    EndTransaction {
+        session: SessionId,
+        action: TxAction,
+    },
+    LoadDatabases {
+        session: SessionId,
+    },
+    LoadSchemas {
+        session: SessionId,
+    },
+    LoadObjects {
+        session: SessionId,
+        schema: String,
+    },
+    LoadColumns {
+        session: SessionId,
+        schema: String,
+    },
+    Apply {
+        session: SessionId,
+        run_id: u64,
+        statements: Vec<ParamStatement>,
+    },
+    FetchValue {
+        session: SessionId,
+        request_id: u64,
+        statement: ParamStatement,
+    },
+    SetProbes(Vec<Probe>),
+}
+
+#[derive(Debug)]
+pub enum Event {
+    TestResult {
+        request_id: u64,
+        result: Result<ServerInfo, DbError>,
+    },
+    Opened {
+        session: SessionId,
+        result: Result<ServerInfo, DbError>,
+    },
+    Reconnected {
+        session: SessionId,
+        result: Result<ServerInfo, DbError>,
+        lost_transaction: bool,
+    },
+    Exec {
+        session: SessionId,
+        run_id: u64,
+        event: ExecEvent,
+    },
+    RunFinished {
+        session: SessionId,
+        run_id: u64,
+        result: Result<(), DbError>,
+        elapsed: Duration,
+        in_transaction: bool,
+    },
+    TransactionEnded {
+        session: SessionId,
+        action: TxAction,
+        result: Result<(), DbError>,
+    },
+    Databases {
+        session: SessionId,
+        result: Result<Vec<String>, DbError>,
+    },
+    Schemas {
+        session: SessionId,
+        result: Result<Vec<String>, DbError>,
+    },
+    Objects {
+        session: SessionId,
+        schema: String,
+        result: Result<Vec<DbObject>, DbError>,
+    },
+    Columns {
+        session: SessionId,
+        schema: String,
+        result: Result<Vec<ColumnInfo>, DbError>,
+    },
+    Applied {
+        session: SessionId,
+        run_id: u64,
+        result: Result<Vec<u64>, DbError>,
+    },
+    Value {
+        session: SessionId,
+        request_id: u64,
+        result: Result<Option<String>, DbError>,
+    },
+    Probe {
+        key: String,
+        up: bool,
+    },
+}
+
+pub type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// The UI side of the worker.
+pub struct WorkerHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    pub events: std::sync::mpsc::Receiver<Event>,
+}
+
+impl WorkerHandle {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+}
+
+#[derive(Clone)]
+struct Outbox {
+    events: std::sync::mpsc::Sender<Event>,
+    repaint: Repaint,
+}
+
+impl Outbox {
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+        (self.repaint)();
+    }
+}
+
+pub fn start(repaint: Repaint) -> WorkerHandle {
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let outbox = Outbox {
+        events: event_tx,
+        repaint,
+    };
+
+    std::thread::Builder::new()
+        .name("db-worker".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            runtime.block_on(run(command_rx, outbox));
+        })
+        .expect("worker thread");
+
+    WorkerHandle {
+        commands: command_tx,
+        events: event_rx,
+    }
+}
+
+struct SessionHandle {
+    commands: mpsc::UnboundedSender<SessionCommand>,
+    /// The most recently queued run, which the UI shows as running.
+    latest_run: Option<CancellationToken>,
+    /// Set on Close: commands still queued are dropped, not run.
+    closed: CancellationToken,
+}
+
+enum SessionCommand {
+    Reconnect,
+    Execute {
+        run_id: u64,
+        sql: String,
+        options: ExecOptions,
+        manual: bool,
+        token: CancellationToken,
+    },
+    EndTransaction(TxAction),
+    LoadDatabases,
+    LoadSchemas,
+    LoadObjects(String),
+    LoadColumns(String),
+    Apply {
+        run_id: u64,
+        statements: Vec<ParamStatement>,
+    },
+    FetchValue {
+        request_id: u64,
+        statement: ParamStatement,
+    },
+}
+
+async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
+    let mut sessions: HashMap<SessionId, SessionHandle> = HashMap::new();
+    let probes: Arc<Mutex<Vec<Probe>>> = Arc::default();
+    tokio::spawn(probe_loop(probes.clone(), outbox.clone()));
+
+    while let Some(command) = commands.recv().await {
+        let forward = |sessions: &HashMap<SessionId, SessionHandle>, session: SessionId, cmd: SessionCommand| {
+            if let Some(handle) = sessions.get(&session) {
+                let _ = handle.commands.send(cmd);
+            }
+        };
+
+        match command {
+            Command::Test { request_id, request } => {
+                let outbox = outbox.clone();
+                tokio::spawn(async move {
+                    let result = match DbClient::connect(&request).await {
+                        Ok((client, info)) => {
+                            client.close().await;
+                            Ok(info)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    outbox.send(Event::TestResult { request_id, result });
+                });
+            }
+            Command::Open { session, request } => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let handle = SessionHandle {
+                    commands: tx,
+                    latest_run: None,
+                    closed: CancellationToken::new(),
+                };
+                tokio::spawn(session_task(
+                    session,
+                    request,
+                    rx,
+                    handle.closed.clone(),
+                    outbox.clone(),
+                ));
+                sessions.insert(session, handle);
+            }
+            Command::Close { session } => {
+                if let Some(handle) = sessions.remove(&session) {
+                    handle.closed.cancel();
+                }
+            }
+            Command::Cancel { session } => {
+                if let Some(token) = sessions.get(&session).and_then(|handle| handle.latest_run.as_ref()) {
+                    token.cancel();
+                }
+            }
+            Command::Reconnect { session } => forward(&sessions, session, SessionCommand::Reconnect),
+            Command::Execute {
+                session,
+                run_id,
+                sql,
+                options,
+                manual,
+            } => {
+                if let Some(handle) = sessions.get_mut(&session) {
+                    let token = handle.closed.child_token();
+                    handle.latest_run = Some(token.clone());
+                    let _ = handle.commands.send(SessionCommand::Execute {
+                        run_id,
+                        sql,
+                        options,
+                        manual,
+                        token,
+                    });
+                }
+            }
+            Command::EndTransaction { session, action } => {
+                forward(&sessions, session, SessionCommand::EndTransaction(action))
+            }
+            Command::LoadDatabases { session } => forward(&sessions, session, SessionCommand::LoadDatabases),
+            Command::LoadSchemas { session } => forward(&sessions, session, SessionCommand::LoadSchemas),
+            Command::LoadObjects { session, schema } => {
+                forward(&sessions, session, SessionCommand::LoadObjects(schema))
+            }
+            Command::LoadColumns { session, schema } => {
+                forward(&sessions, session, SessionCommand::LoadColumns(schema))
+            }
+            Command::Apply {
+                session,
+                run_id,
+                statements,
+            } => forward(&sessions, session, SessionCommand::Apply { run_id, statements }),
+            Command::FetchValue {
+                session,
+                request_id,
+                statement,
+            } => forward(&sessions, session, SessionCommand::FetchValue { request_id, statement }),
+            Command::SetProbes(list) => {
+                *probes.lock().unwrap() = list;
+            }
+        }
+    }
+}
+
+struct Session {
+    id: SessionId,
+    request: ConnectRequest,
+    client: Option<DbClient>,
+    last_used: Instant,
+    in_transaction: bool,
+    /// The connection dropped while a transaction was open; told to the UI
+    /// with the next reconnect.
+    transaction_lost: bool,
+    outbox: Outbox,
+}
+
+impl Session {
+    /// Makes sure there is a live connection; reconnects once by itself.
+    async fn ensure_alive(&mut self) -> Result<(), DbError> {
+        let idle = self.last_used.elapsed() > PING_AFTER_IDLE;
+
+        if let Some(client) = self.client.as_mut() {
+            if !idle {
+                return Ok(());
+            }
+
+            if matches!(tokio::time::timeout(PING_TIMEOUT, client.ping()).await, Ok(Ok(()))) {
+                return Ok(());
+            }
+        }
+
+        self.reconnect().await.map(|_| ())
+    }
+
+    async fn reconnect(&mut self) -> Result<ServerInfo, DbError> {
+        if let Some(old) = self.client.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), old.close()).await;
+        }
+
+        let lost_transaction = std::mem::take(&mut self.transaction_lost) || self.in_transaction;
+        self.in_transaction = false;
+        let result = DbClient::connect(&self.request).await;
+
+        let result = result.map(|(client, info)| {
+            self.client = Some(client);
+            self.last_used = Instant::now();
+            info
+        });
+
+        self.outbox.send(Event::Reconnected {
+            session: self.id,
+            result: result.clone(),
+            lost_transaction,
+        });
+        result
+    }
+
+    fn client(&mut self) -> Result<&mut DbClient, DbError> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| DbError::lost("Not connected. Use Reconnect."))
+    }
+
+    /// Notes a lost connection so the next command reconnects.
+    fn check<T>(&mut self, result: &Result<T, DbError>) {
+        self.last_used = Instant::now();
+
+        if let Err(error) = result
+            && (error.lost || self.client.as_ref().is_some_and(DbClient::is_closed))
+        {
+            self.client = None;
+            self.transaction_lost |= self.in_transaction;
+            self.in_transaction = false;
+        }
+    }
+
+    /// Runs one operation on a live client and notes a lost connection.
+    async fn with_client<T>(&mut self, operation: impl AsyncFnOnce(&mut DbClient) -> DbResult<T>) -> DbResult<T> {
+        // Inside a transaction, reconnecting would silently drop it.
+        if !self.in_transaction
+            && let Err(error) = self.ensure_alive().await
+        {
+            self.check::<T>(&Err(error.clone()));
+            return Err(error);
+        }
+
+        let result = match self.client() {
+            Ok(client) => operation(client).await,
+            Err(error) => Err(error),
+        };
+        self.check(&result);
+        result
+    }
+}
+
+async fn session_task(
+    id: SessionId,
+    request: ConnectRequest,
+    mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+    closed: CancellationToken,
+    outbox: Outbox,
+) {
+    let mut session = Session {
+        id,
+        request,
+        client: None,
+        last_used: Instant::now(),
+        in_transaction: false,
+        transaction_lost: false,
+        outbox: outbox.clone(),
+    };
+
+    let opened = tokio::select! {
+        biased;
+        _ = closed.cancelled() => return,
+        opened = DbClient::connect(&session.request) => opened,
+    };
+    let result = opened.map(|(client, info)| {
+        session.client = Some(client);
+        info
+    });
+    outbox.send(Event::Opened { session: id, result });
+
+    loop {
+        let command = tokio::select! {
+            biased;
+            _ = closed.cancelled() => break,
+            command = commands.recv() => command,
+        };
+        let Some(command) = command else {
+            break;
+        };
+        match command {
+            SessionCommand::Reconnect => {
+                let _ = session.reconnect().await;
+            }
+            SessionCommand::Execute {
+                run_id,
+                sql,
+                options,
+                manual,
+                token,
+            } => {
+                let started = Instant::now();
+
+                let result = run_batch(&mut session, run_id, &sql, &options, manual, &token).await;
+                session.check(&result);
+
+                if let Some(client) = session.client.as_mut() {
+                    if client.take_lost_transaction() {
+                        outbox.send(Event::Exec {
+                            session: id,
+                            run_id,
+                            event: ExecEvent::Message(
+                                "The connection had to be reopened, so the server rolled back the open transaction."
+                                    .into(),
+                            ),
+                        });
+                    }
+
+                    session.in_transaction = client.in_transaction();
+                } else {
+                    session.in_transaction = false;
+                }
+
+                outbox.send(Event::RunFinished {
+                    session: id,
+                    run_id,
+                    result,
+                    elapsed: started.elapsed(),
+                    in_transaction: session.in_transaction,
+                });
+            }
+            SessionCommand::EndTransaction(action) => {
+                let result = match session.client() {
+                    Ok(client) => match action {
+                        TxAction::Commit => client.commit().await,
+                        TxAction::Rollback => client.rollback().await,
+                    },
+                    Err(error) => Err(error),
+                };
+                session.in_transaction = false;
+                session.check(&result);
+                outbox.send(Event::TransactionEnded {
+                    session: id,
+                    action,
+                    result,
+                });
+            }
+            SessionCommand::LoadDatabases => {
+                let result = session.with_client(async |c| c.list_databases().await).await;
+                outbox.send(Event::Databases { session: id, result });
+            }
+            SessionCommand::LoadSchemas => {
+                let result = session.with_client(async |c| c.list_schemas().await).await;
+                outbox.send(Event::Schemas { session: id, result });
+            }
+            SessionCommand::LoadObjects(schema) => {
+                let result = session.with_client(async |c| c.list_objects(&schema).await).await;
+                outbox.send(Event::Objects {
+                    session: id,
+                    schema,
+                    result,
+                });
+            }
+            SessionCommand::LoadColumns(schema) => {
+                let result = session.with_client(async |c| c.list_columns(&schema).await).await;
+                outbox.send(Event::Columns {
+                    session: id,
+                    schema,
+                    result,
+                });
+            }
+            SessionCommand::Apply { run_id, statements } => {
+                let result = session.with_client(async |c| c.apply(&statements).await).await;
+
+                if let Some(client) = session.client.as_ref() {
+                    session.in_transaction = client.in_transaction();
+                }
+
+                outbox.send(Event::Applied {
+                    session: id,
+                    run_id,
+                    result,
+                });
+            }
+            SessionCommand::FetchValue { request_id, statement } => {
+                let result = session.with_client(async |c| c.fetch_value(&statement).await).await;
+                outbox.send(Event::Value {
+                    session: id,
+                    request_id,
+                    result,
+                });
+            }
+        }
+    }
+
+    if let Some(mut client) = session.client.take() {
+        if session.in_transaction {
+            let _ = client.rollback().await;
+        }
+
+        client.close().await;
+    }
+}
+
+async fn run_batch(
+    session: &mut Session,
+    run_id: u64,
+    sql: &str,
+    options: &ExecOptions,
+    manual: bool,
+    token: &CancellationToken,
+) -> Result<(), DbError> {
+    if token.is_cancelled() {
+        return Err(DbError::cancelled());
+    }
+
+    let id = session.id;
+    let outbox = session.outbox.clone();
+
+    if !session.in_transaction {
+        // A ping or reconnect can hang on a dead network: Cancel stops the wait.
+        let prepare = async {
+            session.ensure_alive().await?;
+
+            if manual {
+                session.client()?.begin().await?;
+                session.in_transaction = true;
+            }
+
+            Ok::<_, DbError>(())
+        };
+
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                // A half-sent ping or BEGIN leaves the connection out of step.
+                session.client = None;
+                return Err(DbError::cancelled());
+            }
+            prepared = prepare => prepared?,
+        }
+    }
+
+    let mut sink = move |event: ExecEvent| {
+        outbox.send(Event::Exec {
+            session: id,
+            run_id,
+            event,
+        });
+    };
+
+    session.client()?.execute(sql, options, &mut sink, token).await
+}
+
+async fn probe_loop(probes: Arc<Mutex<Vec<Probe>>>, outbox: Outbox) {
+    let mut last: HashMap<String, bool> = HashMap::new();
+    let mut interval = tokio::time::interval(PROBE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+        let list = probes.lock().unwrap().clone();
+
+        if list.is_empty() {
+            continue;
+        }
+
+        let checks = list.into_iter().map(|probe| async move {
+            let address = format!("{}:{}", probe.host, probe.port);
+            let up = matches!(
+                tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(address)).await,
+                Ok(Ok(_))
+            );
+            (probe.key, up)
+        });
+
+        for (key, up) in futures_util::future::join_all(checks).await {
+            if last.get(&key) != Some(&up) {
+                last.insert(key.clone(), up);
+                outbox.send(Event::Probe { key, up });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_queued_run_preserves_transaction_state() {
+        let (events, _) = std::sync::mpsc::channel();
+        let mut session = Session {
+            id: 1,
+            request: ConnectRequest {
+                connection: crate::config::Connection::default(),
+                password: None,
+                database: None,
+                ca_path: None,
+                timeout: PING_TIMEOUT,
+            },
+            client: None,
+            last_used: Instant::now(),
+            in_transaction: true,
+            transaction_lost: false,
+            outbox: Outbox {
+                events,
+                repaint: Arc::new(|| {}),
+            },
+        };
+        let closed = CancellationToken::new();
+        let token = closed.child_token();
+        closed.cancel();
+
+        let error = run_batch(&mut session, 1, "SELECT 1", &ExecOptions::default(), true, &token)
+            .await
+            .unwrap_err();
+
+        assert!(error.is_cancelled());
+        assert!(session.in_transaction);
+    }
+}

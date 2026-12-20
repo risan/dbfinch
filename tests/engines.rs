@@ -1,0 +1,819 @@
+//! Integration tests against the test databases (see PLAN.md "Tests").
+//! Each engine runs one test that sets up a scratch area, runs every check in
+//! order, and removes the scratch area at the end.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use dbfinch::config::Engine;
+use dbfinch::db::{DbClient, ExecOptions, ObjectKind};
+use dbfinch::result::{CUT_MARK, Capped};
+use tokio_util::sync::CancellationToken;
+
+/// Engine-specific SQL used by the shared checks.
+struct Dialect {
+    engine: Engine,
+    /// Schema the scratch tables live in, as the tree shows it.
+    schema: &'static str,
+    /// Table name prefix: `jbdb_scratch.` where the schema is not the default.
+    prefix: &'static str,
+    create_table: &'static str,
+    create_view: &'static str,
+    types_query: &'static str,
+    many_rows: &'static str,
+    sleep: &'static str,
+    open_transactions: Option<&'static str>,
+    /// A transaction typed by the user in auto-commit mode.
+    typed_begin: &'static str,
+}
+
+const MSSQL_DIALECT: Dialect = Dialect {
+    engine: Engine::SqlServer,
+    schema: "dbo",
+    prefix: "dbo.",
+    create_table: "CREATE TABLE dbo.people (id int NOT NULL PRIMARY KEY, name nvarchar(50) NULL, score decimal(10,2) NULL)",
+    create_view: "CREATE VIEW dbo.people_view AS SELECT id, name FROM dbo.people",
+    types_query: "SELECT CAST(NULL AS int), N'', CAST(12.50 AS decimal(10,2)), CAST('2026-01-02 03:04:05.120' AS datetime2), \
+                  CAST('2026-01-02 03:04:05 -05:30' AS datetimeoffset), 0xDEADBEEF, N'日本語 🚀', REPLICATE(CAST('x' AS varchar(max)), 5000), \
+                  CAST(1 AS bit), N'NULL'",
+    many_rows: "SELECT TOP (20000000) a.object_id, a.name, b.name AS other FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c",
+    sleep: "WAITFOR DELAY '00:00:30'",
+    open_transactions: Some("SELECT @@TRANCOUNT"),
+    typed_begin: "BEGIN TRANSACTION",
+};
+
+const PG_DIALECT: Dialect = Dialect {
+    engine: Engine::Postgres,
+    schema: "jbdb_scratch",
+    prefix: "jbdb_scratch.",
+    create_table: "CREATE TABLE jbdb_scratch.people (id int NOT NULL PRIMARY KEY, name varchar(50) NULL, score numeric(10,2) NULL)",
+    create_view: "CREATE VIEW jbdb_scratch.people_view AS SELECT id, name FROM jbdb_scratch.people",
+    types_query: "SELECT NULL::int, ''::text, 12.50::numeric(10,2), '2026-01-02 03:04:05.12'::timestamp, \
+                  '2026-01-02 03:04:05-05:30'::timestamptz AT TIME ZONE 'UTC', '\\xdeadbeef'::bytea, '日本語 🚀'::text, repeat('x', 5000), \
+                  true, 'NULL'::text",
+    many_rows: "SELECT g, md5(g::text) FROM generate_series(1, 2000000) g",
+    sleep: "SELECT pg_sleep(30)",
+    open_transactions: None,
+    typed_begin: "BEGIN",
+};
+
+const MYSQL_DIALECT: Dialect = Dialect {
+    engine: Engine::MySql,
+    schema: "jbdb_scratch",
+    prefix: "",
+    create_table: "CREATE TABLE people (id int NOT NULL PRIMARY KEY, name varchar(50) NULL, score decimal(10,2) NULL)",
+    create_view: "CREATE VIEW people_view AS SELECT id, name FROM people",
+    types_query: "SELECT CAST(NULL AS SIGNED), '', CAST(12.50 AS DECIMAL(10,2)), CAST('2026-01-02 03:04:05.12' AS DATETIME(2)), \
+                  '2026-01-02 03:04:05', 0xDEADBEEF, '日本語 🚀', REPEAT('x', 5000), true, 'NULL'",
+    many_rows: "SELECT a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 AS n, MD5(a.n + b.n) AS h \
+                FROM (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) e \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) f",
+    sleep: "SELECT SLEEP(30)",
+    open_transactions: None,
+    typed_begin: "START TRANSACTION",
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_server() {
+    let Some(base) = request(MSSQL) else {
+        return;
+    };
+
+    let mut master = connect(&base).await;
+    run(
+        &mut master,
+        "IF DB_ID('jbdb_scratch') IS NOT NULL BEGIN ALTER DATABASE jbdb_scratch SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE jbdb_scratch; END",
+    )
+    .await;
+    run(&mut master, "CREATE DATABASE jbdb_scratch").await;
+
+    let scratch = with_database(&base, "jbdb_scratch");
+    exercise(&MSSQL_DIALECT, &scratch).await;
+    sql_server_extras(&scratch).await;
+
+    run(
+        &mut master,
+        "ALTER DATABASE jbdb_scratch SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE jbdb_scratch",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres() {
+    let Some(base) = request(PG) else {
+        return;
+    };
+
+    let mut admin = connect(&base).await;
+    run(&mut admin, "DROP SCHEMA IF EXISTS jbdb_scratch CASCADE").await;
+    run(&mut admin, "CREATE SCHEMA jbdb_scratch").await;
+
+    exercise(&PG_DIALECT, &base).await;
+    postgres_read_only(&base).await;
+
+    run(&mut admin, "DROP SCHEMA IF EXISTS jbdb_scratch CASCADE").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql() {
+    let Some(base) = request(MYSQL) else {
+        return;
+    };
+
+    let mut admin = connect(&base).await;
+    run(&mut admin, "DROP DATABASE IF EXISTS jbdb_scratch").await;
+    run(&mut admin, "CREATE DATABASE jbdb_scratch").await;
+
+    let scratch = with_database(&base, "jbdb_scratch");
+    exercise(&MYSQL_DIALECT, &scratch).await;
+    mysql_read_only(&scratch).await;
+
+    run(&mut admin, "DROP DATABASE IF EXISTS jbdb_scratch").await;
+}
+
+async fn exercise(dialect: &Dialect, request: &dbfinch::db::ConnectRequest) {
+    let engine = dialect.engine;
+    let (mut client, info) = DbClient::connect(request).await.expect("connects");
+    eprintln!(
+        "{engine:?}: connected in {} ms, {}",
+        info.elapsed.as_millis(),
+        info.product
+    );
+    assert!(!info.product.is_empty());
+
+    // Schema objects.
+    run(&mut client, dialect.create_table).await;
+    run(&mut client, dialect.create_view).await;
+
+    let schemas = client.list_schemas().await.expect("schemas");
+    assert!(
+        schemas.iter().any(|s| s == dialect.schema),
+        "{engine:?} schemas: {schemas:?}"
+    );
+
+    let databases = client.list_databases().await.expect("databases");
+    assert!(!databases.is_empty());
+
+    let objects = client.list_objects(dialect.schema).await.expect("objects");
+    let table = objects.iter().find(|o| o.name == "people").expect("table listed");
+    assert_eq!(table.kind, ObjectKind::Table);
+    let view = objects.iter().find(|o| o.name == "people_view").expect("view listed");
+    assert_eq!(view.kind, ObjectKind::View);
+
+    let columns = client.list_columns(dialect.schema).await.expect("columns");
+    let id = columns
+        .iter()
+        .find(|c| c.table == "people" && c.name == "id")
+        .expect("id column");
+    assert!(id.primary_key);
+    assert!(!id.nullable);
+    let name = columns
+        .iter()
+        .find(|c| c.table == "people" && c.name == "name")
+        .expect("name column");
+    assert!(!name.primary_key);
+    assert!(name.nullable);
+    assert!(name.type_name.contains("50"), "{engine:?}: {}", name.type_name);
+
+    // Cell formatting.
+    let types = run(&mut client, dialect.types_query).await;
+    let cell = |col| types.cell(0, 0, col);
+    assert_eq!(cell(0), None, "{engine:?}: NULL");
+    assert_eq!(cell(1).as_deref(), Some(""), "{engine:?}: empty string");
+    assert_eq!(cell(2).as_deref(), Some("12.50"), "{engine:?}: decimal");
+    assert_eq!(
+        cell(3).as_deref(),
+        Some("2026-01-02 03:04:05.12"),
+        "{engine:?}: datetime"
+    );
+    let zoned = cell(4).unwrap();
+    assert!(zoned.starts_with("2026-01-02"), "{engine:?}: zoned {zoned}");
+    assert_eq!(cell(5).as_deref(), Some("0xDEADBEEF"), "{engine:?}: binary");
+    assert_eq!(cell(6).as_deref(), Some("日本語 🚀"), "{engine:?}: unicode");
+    let long = cell(7).unwrap();
+    assert!(long.ends_with(CUT_MARK), "{engine:?}: long text cut");
+    assert!(long.len() < 4200);
+    assert!(
+        matches!(cell(8).as_deref(), Some("1") | Some("true")),
+        "{engine:?}: bool {:?}",
+        cell(8)
+    );
+    assert_eq!(cell(9).as_deref(), Some("NULL"), "{engine:?}: text NULL is not a null");
+    assert!(types.results[0].columns[2].kind.right_aligned());
+
+    // Several result sets and rows affected.
+    let prefix = dialect.prefix;
+    let several = run(
+        &mut client,
+        &format!(
+            "INSERT INTO {prefix}people (id, name, score) VALUES (1, 'Ada', 1.5); \
+             INSERT INTO {prefix}people (id, name, score) VALUES (2, 'Grace', 2.5); \
+             SELECT id, name FROM {prefix}people ORDER BY id; SELECT COUNT(*) FROM {prefix}people"
+        ),
+    )
+    .await;
+    assert_eq!(several.results.len(), 2, "{engine:?}: two result sets");
+    assert_eq!(several.results[0].table.row_count(), 2);
+    assert_eq!(several.cell(1, 0, 0).as_deref(), Some("2"));
+    assert_eq!(
+        several.affected.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+        vec![1, 1],
+        "{engine:?}: rows affected {:?}",
+        several.affected
+    );
+
+    // Error with a line number.
+    let (_, outcome) = run_with(
+        &mut client,
+        "SELECT 1;\nSELECT * FROM no_such_table_here",
+        ExecOptions::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    let error = outcome.expect_err("missing table fails");
+    assert!(!error.lost);
+    assert_eq!(error.line, Some(2), "{engine:?}: error line in {}", error.message);
+
+    // Row cap: stop reading at the cap, stop the query at once.
+    let started = Instant::now();
+    let options = ExecOptions {
+        row_cap: 1_000,
+        ..Default::default()
+    };
+    let (capped, outcome) = run_with(&mut client, dialect.many_rows, options, &CancellationToken::new()).await;
+    outcome.expect("capped run ends cleanly");
+    assert_eq!(capped.results[0].table.row_count(), 1_000);
+    assert_eq!(capped.results[0].capped, Some(Capped::RowCap(1_000)));
+    eprintln!(
+        "{engine:?}: capped at 1,000 rows in {} ms",
+        started.elapsed().as_millis()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{engine:?}: cap stops quickly"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT 1").await.as_deref(),
+        Some("1"),
+        "{engine:?}: usable after cap"
+    );
+
+    if let Some(sql) = dialect.open_transactions {
+        assert_eq!(
+            scalar(&mut client, sql).await.as_deref(),
+            Some("0"),
+            "no transaction left open"
+        );
+    }
+
+    // 50,000 rows stay small.
+    let options = ExecOptions {
+        row_cap: 50_000,
+        ..Default::default()
+    };
+    let (big, outcome) = run_with(&mut client, dialect.many_rows, options, &CancellationToken::new()).await;
+    outcome.expect("50k run");
+    let table = &big.results[0].table;
+    assert_eq!(table.row_count(), 50_000);
+    eprintln!(
+        "{engine:?}: 50,000 rows hold {:.1} MB of cell data",
+        table.bytes() as f64 / 1_048_576.0
+    );
+    assert!(table.bytes() < 20 * 1_048_576);
+
+    // Cancel a long query: stops within 2 s and the connection still works.
+    for sql in [dialect.sleep, dialect.many_rows] {
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            canceller.cancel();
+        });
+        let options = ExecOptions {
+            row_cap: 50_000_000,
+            byte_budget: usize::MAX,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let (_, outcome) = run_with(&mut client, sql, options, &token).await;
+        let took = started.elapsed();
+        eprintln!(
+            "{engine:?}: cancel of `{}` took {} ms",
+            sql.chars().take(20).collect::<String>(),
+            took.as_millis()
+        );
+        assert!(outcome.is_err(), "{engine:?}: cancelled run reports it");
+        assert!(
+            took < Duration::from_millis(2_500),
+            "{engine:?}: cancel within 2 s, took {took:?}"
+        );
+        assert_eq!(
+            scalar(&mut client, "SELECT 1").await.as_deref(),
+            Some("1"),
+            "{engine:?}: usable after cancel"
+        );
+    }
+
+    // Transactions: manual rollback, manual commit, auto-commit.
+    let count_sql = format!("SELECT COUNT(*) FROM {prefix}people");
+    client.begin().await.expect("begin");
+    run(
+        &mut client,
+        &format!("INSERT INTO {prefix}people (id, name) VALUES (10, 'Rolled back')"),
+    )
+    .await;
+    assert_eq!(scalar(&mut client, &count_sql).await.as_deref(), Some("3"));
+    client.rollback().await.expect("rollback");
+    assert_eq!(
+        scalar(&mut client, &count_sql).await.as_deref(),
+        Some("2"),
+        "{engine:?}: rollback"
+    );
+
+    client.begin().await.expect("begin");
+    run(
+        &mut client,
+        &format!("INSERT INTO {prefix}people (id, name) VALUES (11, 'Kept')"),
+    )
+    .await;
+    client.commit().await.expect("commit");
+
+    let mut other = connect(request).await;
+    assert_eq!(
+        scalar(&mut other, &count_sql).await.as_deref(),
+        Some("3"),
+        "{engine:?}: commit seen elsewhere"
+    );
+    run(&mut client, &format!("DELETE FROM {prefix}people WHERE id = 11")).await;
+    assert_eq!(
+        scalar(&mut other, &count_sql).await.as_deref(),
+        Some("2"),
+        "{engine:?}: auto-commit"
+    );
+
+    transaction_state(dialect, &mut client, &mut other).await;
+    byte_budget_per_run(dialect, &mut client).await;
+
+    // Edits applied in one transaction.
+    edits(dialect, &mut client, &mut other).await;
+
+    client.close().await;
+    other.close().await;
+}
+
+/// The transaction state follows the server, and a stopped or failed
+/// statement does not end the user's transaction.
+async fn transaction_state(dialect: &Dialect, client: &mut DbClient, other: &mut DbClient) {
+    let engine = dialect.engine;
+    let prefix = dialect.prefix;
+    let count_sql = format!("SELECT COUNT(*) FROM {prefix}people");
+
+    // Manual transaction: a capped read and a failed statement keep it.
+    client.begin().await.expect("begin");
+    run(
+        client,
+        &format!("INSERT INTO {prefix}people (id, name) VALUES (20, 'In the transaction')"),
+    )
+    .await;
+    let spid = if engine == Engine::SqlServer {
+        scalar(client, "SELECT @@SPID").await
+    } else {
+        None
+    };
+    let options = ExecOptions {
+        row_cap: 10,
+        ..Default::default()
+    };
+    let (capped, outcome) = run_with(client, dialect.many_rows, options, &CancellationToken::new()).await;
+    outcome.expect("capped read in a transaction");
+    assert_eq!(capped.results[0].capped, Some(Capped::RowCap(10)));
+    if engine == Engine::SqlServer {
+        let next = run(client, "SELECT TOP (12) @@SPID AS session_id FROM sys.all_objects").await;
+        assert_eq!(
+            next.results[0].table.row_count(),
+            12,
+            "row limit was scoped to the capped read"
+        );
+        assert_eq!(next.results[0].columns[0].name, "session_id");
+        assert_eq!(next.cell(0, 0, 0), spid, "the same server session survived the cap");
+    }
+    let (_, outcome) = run_with(
+        client,
+        "SELECT * FROM no_such_table_here",
+        ExecOptions::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert!(client.in_transaction(), "{engine:?}: still in the transaction");
+    assert_eq!(
+        scalar(client, &count_sql).await.as_deref(),
+        Some("3"),
+        "{engine:?}: transaction survived the cap and the error"
+    );
+    client.rollback().await.expect("rollback");
+    assert_eq!(scalar(client, &count_sql).await.as_deref(), Some("2"));
+
+    // A transaction typed in auto-commit mode is noticed and can be
+    // committed with the Commit button.
+    run(
+        client,
+        &format!(
+            "{}; INSERT INTO {prefix}people (id, name) VALUES (21, 'Typed')",
+            dialect.typed_begin
+        ),
+    )
+    .await;
+    assert!(client.in_transaction(), "{engine:?}: typed BEGIN noticed");
+
+    // SQL Server readers wait for the open insert's lock; skip the peek there.
+    if engine != Engine::SqlServer {
+        assert_eq!(
+            scalar(other, &count_sql).await.as_deref(),
+            Some("2"),
+            "not committed yet"
+        );
+    }
+
+    client.commit().await.expect("commit a typed transaction");
+    assert!(!client.in_transaction());
+    assert_eq!(
+        scalar(other, &count_sql).await.as_deref(),
+        Some("3"),
+        "{engine:?}: committed"
+    );
+
+    // A COMMIT typed in a manual transaction ends it.
+    client.begin().await.expect("begin");
+    run(client, &format!("DELETE FROM {prefix}people WHERE id = 21")).await;
+    run(client, "COMMIT").await;
+    assert!(!client.in_transaction(), "{engine:?}: typed COMMIT noticed");
+    assert_eq!(scalar(other, &count_sql).await.as_deref(), Some("2"));
+}
+
+/// The byte budget covers all result sets collected by the run.
+async fn byte_budget_per_run(dialect: &Dialect, client: &mut DbClient) {
+    let engine = dialect.engine;
+    let options = ExecOptions {
+        row_cap: 50_000_000,
+        byte_budget: 300_000,
+        ..Default::default()
+    };
+    let sql = format!("{}; {}; SELECT 1", dialect.many_rows, dialect.many_rows);
+    let (budget, outcome) = run_with(client, &sql, options, &CancellationToken::new()).await;
+    outcome.expect("budget run ends cleanly");
+    assert_eq!(
+        budget.results.len(),
+        1,
+        "{engine:?}: only the capped result is collected"
+    );
+    assert_eq!(budget.results[0].capped, Some(Capped::ByteBudget));
+    let warning = if engine == Engine::MySql {
+        "Later statements may have executed"
+    } else {
+        "did not run"
+    };
+    assert!(
+        budget.messages.iter().any(|m| m.contains(warning)),
+        "{engine:?}: expected a cap warning in {:?}",
+        budget.messages
+    );
+    assert_eq!(
+        scalar(client, "SELECT 1").await.as_deref(),
+        Some("1"),
+        "{engine:?}: usable after the budget stop"
+    );
+}
+
+async fn edits(dialect: &Dialect, client: &mut DbClient, other: &mut DbClient) {
+    use dbfinch::editsql::{EditTarget, RowEdit, apply_statements, fetch_value_statement};
+
+    let engine = dialect.engine;
+    let target = EditTarget {
+        engine,
+        schema: if engine == Engine::MySql {
+            String::new()
+        } else {
+            dialect.schema.to_owned()
+        },
+        table: "people".into(),
+        key_columns: vec!["id".into()],
+        column_types: vec![
+            ("id".into(), "int".into()),
+            ("name".into(), "varchar(50)".into()),
+            ("score".into(), "numeric(10,2)".into()),
+        ],
+    };
+    let edits = vec![
+        RowEdit::Update {
+            key: vec![Some("1".into())],
+            changes: vec![("name".into(), Some("Ada L.".into())), ("score".into(), None)],
+        },
+        RowEdit::Insert {
+            values: vec![
+                ("id".into(), Some("3".into())),
+                ("name".into(), Some("Linus".into())),
+                ("score".into(), Some("3.25".into())),
+            ],
+        },
+        RowEdit::Delete {
+            key: vec![Some("2".into())],
+        },
+    ];
+    let statements = apply_statements(&target, &edits);
+    let counts = client.apply(&statements).await.expect("edits apply");
+    assert_eq!(counts, vec![1, 1, 1], "{engine:?}: one row each");
+
+    let prefix = dialect.prefix;
+    let rows = run(
+        other,
+        &format!("SELECT id, name, score FROM {prefix}people ORDER BY id"),
+    )
+    .await;
+    let table = &rows.results[0].table;
+    assert_eq!(table.row_count(), 2);
+    assert_eq!(table.get(0, 1), Some("Ada L."));
+    assert_eq!(table.get(0, 2), None);
+    assert_eq!(table.get(1, 0), Some("3"));
+    assert_eq!(table.get(1, 2), Some("3.25"));
+
+    // A failing edit rolls back the whole set.
+    let bad = vec![
+        RowEdit::Update {
+            key: vec![Some("1".into())],
+            changes: vec![("name".into(), Some("Should not stay".into()))],
+        },
+        RowEdit::Insert {
+            values: vec![
+                ("id".into(), Some("3".into())),
+                ("name".into(), Some("Duplicate".into())),
+            ],
+        },
+    ];
+    assert!(client.apply(&apply_statements(&target, &bad)).await.is_err());
+    assert_eq!(
+        scalar(other, &format!("SELECT name FROM {prefix}people WHERE id = 1"))
+            .await
+            .as_deref(),
+        Some("Ada L."),
+        "{engine:?}: failed apply rolled back"
+    );
+
+    // A key that matches no row changes nothing.
+    let missing = vec![
+        RowEdit::Update {
+            key: vec![Some("1".into())],
+            changes: vec![("name".into(), Some("Should not stay".into()))],
+        },
+        RowEdit::Delete {
+            key: vec![Some("999".into())],
+        },
+    ];
+    let error = client
+        .apply(&apply_statements(&target, &missing))
+        .await
+        .expect_err("a key that matches nothing fails");
+    assert!(error.message.contains("matched 0 rows"), "{}", error.message);
+    assert_eq!(
+        scalar(other, &format!("SELECT name FROM {prefix}people WHERE id = 1"))
+            .await
+            .as_deref(),
+        Some("Ada L."),
+        "{engine:?}: nothing kept"
+    );
+
+    // Setting a value it already has still counts as the one row.
+    let same = vec![RowEdit::Update {
+        key: vec![Some("1".into())],
+        changes: vec![("name".into(), Some("Ada L.".into()))],
+    }];
+    assert_eq!(
+        client
+            .apply(&apply_statements(&target, &same))
+            .await
+            .expect("same value"),
+        vec![1]
+    );
+
+    // Inside a manual transaction a failed set undoes only itself.
+    client.begin().await.expect("begin");
+    run(
+        client,
+        &format!("INSERT INTO {prefix}people (id, name) VALUES (30, 'Kept in the transaction')"),
+    )
+    .await;
+    assert!(client.apply(&apply_statements(&target, &bad)).await.is_err());
+    assert!(client.in_transaction(), "{engine:?}: transaction still open");
+    assert_eq!(
+        scalar(client, &format!("SELECT name FROM {prefix}people WHERE id = 30"))
+            .await
+            .as_deref(),
+        Some("Kept in the transaction"),
+        "{engine:?}: earlier work kept"
+    );
+    assert_eq!(
+        scalar(client, &format!("SELECT name FROM {prefix}people WHERE id = 1"))
+            .await
+            .as_deref(),
+        Some("Ada L."),
+        "{engine:?}: the failed set undone"
+    );
+    client.rollback().await.expect("rollback");
+
+    // The full value of a cut cell.
+    run(
+        client,
+        &format!(
+            "UPDATE {prefix}people SET name = '{}' WHERE id = 3",
+            "y".repeat(50) // the column is varchar(50); fetch should return it whole
+        ),
+    )
+    .await;
+    let fetch = fetch_value_statement(&target, "name", &[Some("3".into())]);
+    let value = client.fetch_value(&fetch).await.expect("fetch value");
+    assert_eq!(value.as_deref(), Some("y".repeat(50).as_str()));
+}
+
+async fn sql_server_extras(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    assert_eq!(
+        scalar(&mut client, "SELECT @@LOCK_TIMEOUT").await.as_deref(),
+        Some("5000")
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT APP_NAME()").await.as_deref(),
+        Some("DBFinch"),
+        "application_name is set"
+    );
+
+    let printed = run(
+        &mut client,
+        "PRINT 'Before the rows'; SELECT 42; PRINT 'After the rows';",
+    )
+    .await;
+    assert_eq!(printed.cell(0, 0, 0).as_deref(), Some("42"));
+    assert!(
+        printed
+            .messages
+            .iter()
+            .any(|message| message.trim() == "Before the rows")
+    );
+    assert!(
+        printed
+            .messages
+            .iter()
+            .any(|message| message.trim() == "After the rows")
+    );
+
+    // Variables and blocks run as one batch; GO splits batches.
+    let batch = run(
+        &mut client,
+        "DECLARE @x int = 41;\nSELECT @x + 1;\nGO\nSELECT 'second batch'",
+    )
+    .await;
+    assert_eq!(batch.cell(0, 0, 0).as_deref(), Some("42"));
+    assert_eq!(batch.cell(1, 0, 0).as_deref(), Some("second batch"));
+
+    // Error line inside the second GO batch counts from the top of the script.
+    let (_, outcome) = run_with(
+        &mut client,
+        "SELECT 1\nGO\nSELECT 2\nSELECT * FROM no_such_table",
+        ExecOptions::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.unwrap_err().line, Some(4));
+
+    // NUMERIC wider than 28 digits keeps every digit.
+    let numbers = run(
+        &mut client,
+        "SELECT CAST('12345678901234567890123456789012345678' AS decimal(38,0)), CAST(-0.005 AS decimal(10,3))",
+    )
+    .await;
+    assert_eq!(
+        numbers.cell(0, 0, 0).as_deref(),
+        Some("12345678901234567890123456789012345678")
+    );
+    assert_eq!(numbers.cell(0, 0, 1).as_deref(), Some("-0.005"));
+    client.close().await;
+}
+
+async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    run(
+        &mut client,
+        "CREATE FUNCTION jbdb_scratch.sneaky() RETURNS int LANGUAGE sql AS $$ INSERT INTO jbdb_scratch.people (id, name) VALUES (99, 'x') RETURNING id $$",
+    )
+    .await;
+
+    let read_only = ExecOptions {
+        read_only: true,
+        ..Default::default()
+    };
+
+    // With the guard skipped, the server still refuses writes.
+    for sql in [
+        "INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x')",
+        "SELECT jbdb_scratch.sneaky()",
+        "CREATE TABLE jbdb_scratch.nope (a int)",
+    ] {
+        let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("server refuses");
+        assert!(
+            error.message.contains("read-only transaction"),
+            "{sql}: {}",
+            error.message
+        );
+    }
+
+    // A capped read does not break the statements after it.
+    let capped = ExecOptions {
+        row_cap: 10,
+        ..read_only
+    };
+    let (rows, outcome) = run_with(
+        &mut client,
+        "SELECT g FROM generate_series(1, 100000) g; SELECT 'after'",
+        capped,
+        &CancellationToken::new(),
+    )
+    .await;
+    outcome.expect("capped read-only batch");
+    assert_eq!(rows.results.len(), 2);
+    assert_eq!(rows.cell(1, 0, 0).as_deref(), Some("after"));
+
+    // Reads still work, and no transaction is left open.
+    let (rows, outcome) = run_with(
+        &mut client,
+        "SELECT COUNT(*) FROM jbdb_scratch.people",
+        read_only,
+        &CancellationToken::new(),
+    )
+    .await;
+    outcome.unwrap();
+    assert_eq!(rows.cell(0, 0, 0).as_deref(), Some("2"));
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT count(*) FROM jbdb_scratch.people WHERE id IN (98, 99)"
+        )
+        .await
+        .as_deref(),
+        Some("0")
+    );
+    client.close().await;
+}
+
+async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    // The test container logs binary changes; allow a function that writes.
+    run(&mut client, "SET GLOBAL log_bin_trust_function_creators = 1").await;
+    run(
+        &mut client,
+        "CREATE FUNCTION sneaky() RETURNS int MODIFIES SQL DATA NOT DETERMINISTIC BEGIN INSERT INTO people (id, name) VALUES (99, 'x'); RETURN 1; END",
+    )
+    .await;
+
+    let read_only = ExecOptions {
+        read_only: true,
+        ..Default::default()
+    };
+
+    for sql in [
+        "INSERT INTO people (id, name) VALUES (98, 'x')",
+        "SELECT sneaky()",
+        "UPDATE people SET name = 'x'",
+    ] {
+        let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("server refuses");
+        assert!(
+            error.message.contains("READ ONLY transaction"),
+            "{sql}: {}",
+            error.message
+        );
+    }
+
+    let (rows, outcome) = run_with(
+        &mut client,
+        "SELECT COUNT(*) FROM people",
+        read_only,
+        &CancellationToken::new(),
+    )
+    .await;
+    outcome.unwrap();
+    assert_eq!(rows.cell(0, 0, 0).as_deref(), Some("2"));
+
+    // BIT columns show as numbers.
+    run(&mut client, "CREATE TABLE bits (a bit(1), b bit(10))").await;
+    run(&mut client, "INSERT INTO bits VALUES (b'1', b'1000000001')").await;
+    let bits = run(&mut client, "SELECT a, b FROM bits").await;
+    assert_eq!(bits.cell(0, 0, 0).as_deref(), Some("1"));
+    assert_eq!(bits.cell(0, 0, 1).as_deref(), Some("513"));
+    client.close().await;
+}

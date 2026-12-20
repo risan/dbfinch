@@ -1,0 +1,391 @@
+//! Plain-text SQL helpers: split a script into statements, find the statement
+//! under the cursor, split SQL Server scripts on `GO` lines. These work on
+//! half-typed text too, so they use a small scanner rather than the parser.
+
+use std::ops::Range;
+
+use crate::config::Engine;
+
+/// Byte ranges of the statements in `sql`, split on `;` outside strings,
+/// quoted names and comments. Ranges exclude the `;` and surrounding space;
+/// empty statements are left out.
+pub fn split_statements(engine: Engine, sql: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+
+    for end in semicolons(engine, sql) {
+        push_trimmed(sql, start..end, &mut ranges);
+        start = end + 1;
+    }
+
+    push_trimmed(sql, start..sql.len(), &mut ranges);
+    ranges
+}
+
+/// The statement under `cursor` (a byte offset). When the cursor sits just
+/// after a `;` or in blank space, the statement before it is used.
+pub fn statement_at(engine: Engine, sql: &str, cursor: usize) -> Option<Range<usize>> {
+    let statements = split_statements(engine, sql);
+
+    if statements.is_empty() {
+        return None;
+    }
+
+    let cursor = cursor.min(sql.len());
+
+    if let Some(found) = statements.iter().find(|r| r.start <= cursor && cursor <= r.end) {
+        return Some(found.clone());
+    }
+
+    statements
+        .iter()
+        .rev()
+        .find(|r| r.end <= cursor)
+        .or_else(|| statements.first())
+        .cloned()
+}
+
+/// Splits a SQL Server script on lines that hold only `GO` (as sqlcmd does).
+pub fn split_go_batches(sql: &str) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+
+    for line in sql.split_inclusive('\n') {
+        let trimmed = line.trim();
+
+        if trimmed.eq_ignore_ascii_case("go") {
+            push_trimmed(sql, start..offset, &mut batches);
+            start = offset + line.len();
+        }
+
+        offset += line.len();
+    }
+
+    push_trimmed(sql, start..sql.len(), &mut batches);
+    batches
+}
+
+/// Converts a byte offset to a 1-based line number.
+pub fn line_of(sql: &str, byte: usize) -> u32 {
+    let byte = byte.min(sql.len());
+    sql.as_bytes()[..byte].iter().filter(|b| **b == b'\n').count() as u32 + 1
+}
+
+/// Converts a 0-based char index (as servers report positions) to a byte offset.
+pub fn char_to_byte(sql: &str, chars: usize) -> usize {
+    sql.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(sql.len())
+}
+
+fn push_trimmed(sql: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+    let text = &sql[range.clone()];
+    let leading = text.len() - text.trim_start().len();
+    let trimmed = text.trim();
+
+    if trimmed.is_empty() || only_comments(trimmed) {
+        return;
+    }
+
+    let start = range.start + leading;
+    out.push(start..start + trimmed.len());
+}
+
+fn only_comments(text: &str) -> bool {
+    let mut rest = text.trim_start();
+
+    loop {
+        if rest.is_empty() {
+            return true;
+        }
+
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map(|(_, r)| r).unwrap_or("").trim_start();
+            continue;
+        }
+
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map(|(_, r)| r).unwrap_or("").trim_start();
+            continue;
+        }
+
+        return false;
+    }
+}
+
+/// Byte offsets of every `;` that ends a statement.
+fn semicolons(engine: Engine, sql: &str) -> Vec<usize> {
+    let bytes = sql.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            found.push(i);
+            i += 1;
+        } else if let Some(run) = quoted_run(engine, bytes, i) {
+            i = run.end;
+        } else {
+            i += 1;
+        }
+    }
+
+    found
+}
+
+/// True when `byte` sits inside a string, quoted name or comment, where
+/// autocomplete has nothing to offer.
+pub fn in_quote_or_comment(engine: Engine, sql: &str, byte: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let byte = byte.min(bytes.len());
+    let mut i = 0;
+
+    while i < byte {
+        match quoted_run(engine, bytes, i) {
+            Some(run) if byte < run.end || !run.closed => return true,
+            Some(run) => i = run.end,
+            None => i += 1,
+        }
+    }
+
+    false
+}
+
+/// A string, quoted name or comment: where it ends, and whether it is closed.
+struct Run {
+    end: usize,
+    closed: bool,
+}
+
+impl Run {
+    fn until(end: Option<usize>, len: usize) -> Self {
+        match end {
+            Some(end) => Run { end, closed: true },
+            None => Run {
+                end: len,
+                closed: false,
+            },
+        }
+    }
+}
+
+/// The run that starts at `i`, if one does.
+fn quoted_run(engine: Engine, bytes: &[u8], i: usize) -> Option<Run> {
+    let len = bytes.len();
+    let next = bytes.get(i + 1).copied();
+    let prev = i.checked_sub(1).map(|p| bytes[p]);
+
+    let end = match bytes[i] {
+        b'-' if next == Some(b'-') => find_from(bytes, i, b"\n").map(|p| p + 1),
+        b'#' if engine == Engine::MySql => find_from(bytes, i, b"\n").map(|p| p + 1),
+        b'/' if next == Some(b'*') => skip_block_comment(bytes, i, engine == Engine::Postgres),
+        b'\'' => {
+            let escape_string = engine == Engine::Postgres
+                && prev.is_some_and(|b| b.eq_ignore_ascii_case(&b'e'))
+                && !(i > 1 && is_ident_byte(bytes[i - 2]));
+            skip_quoted(bytes, i, b'\'', engine == Engine::MySql || escape_string)
+        }
+        b'"' => skip_quoted(bytes, i, b'"', engine == Engine::MySql),
+        b'`' if engine == Engine::MySql => skip_quoted(bytes, i, b'`', false),
+        b'[' if engine == Engine::SqlServer => skip_quoted(bytes, i, b']', false),
+        b'$' if engine == Engine::Postgres && !prev.is_some_and(is_ident_byte) => {
+            return dollar_quote(bytes, i).map(|end| Run::until(end, len));
+        }
+        _ => return None,
+    };
+
+    Some(Run::until(end, len))
+}
+
+fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if from >= bytes.len() {
+        return None;
+    }
+
+    bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// A byte that continues an identifier: `a$b$` is a name, not a dollar quote.
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+/// The end of a `/* … */` comment starting at `start`. PostgreSQL nests them.
+fn skip_block_comment(bytes: &[u8], start: usize, nested: bool) -> Option<usize> {
+    if !nested {
+        return find_from(bytes, start + 2, b"*/").map(|p| p + 2);
+    }
+
+    let mut depth = 0;
+    let mut i = start;
+
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    None
+}
+
+/// The end of a quoted run starting at `start`; doubled quotes stay inside.
+fn skip_quoted(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) -> Option<usize> {
+    let mut i = start + 1;
+
+    while i < bytes.len() {
+        if backslash_escapes && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+
+        if bytes[i] == close {
+            if bytes.get(i + 1) == Some(&close) {
+                i += 2;
+                continue;
+            }
+
+            return Some(i + 1);
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+/// `$tag$ … $tag$` (PostgreSQL): `None` when `start` begins no dollar quote
+/// (a `$1` parameter), else the end, which is `None` while unclosed.
+fn dollar_quote(bytes: &[u8], start: usize) -> Option<Option<usize>> {
+    let mut tag_end = start + 1;
+
+    while tag_end < bytes.len() && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_') {
+        tag_end += 1;
+    }
+
+    let is_tag = tag_end < bytes.len()
+        && bytes[tag_end] == b'$'
+        && !bytes[start + 1..tag_end].first().is_some_and(|b| b.is_ascii_digit());
+
+    if !is_tag {
+        return None;
+    }
+
+    let tag = &bytes[start..=tag_end];
+    Some(find_from(bytes, tag_end + 1, tag).map(|close| close + tag.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(engine: Engine, sql: &str) -> Vec<String> {
+        split_statements(engine, sql)
+            .into_iter()
+            .map(|r| sql[r].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn splits_simple_statements() {
+        assert_eq!(
+            texts(Engine::Postgres, "select 1; select 2;"),
+            vec!["select 1", "select 2"]
+        );
+    }
+
+    #[test]
+    fn ignores_semicolons_in_strings_and_comments() {
+        let sql = "select ';' -- a;b\n; select \"x;y\" /* ; */ from t";
+        assert_eq!(
+            texts(Engine::Postgres, sql),
+            vec!["select ';' -- a;b", "select \"x;y\" /* ; */ from t"]
+        );
+    }
+
+    #[test]
+    fn handles_dollar_quotes() {
+        let sql = "create function f() returns int as $$ begin; return 1; end $$ language plpgsql; select $1";
+        assert_eq!(texts(Engine::Postgres, sql).len(), 2);
+    }
+
+    #[test]
+    fn handles_brackets_and_backticks() {
+        assert_eq!(texts(Engine::SqlServer, "select [a;b] from t; select 2").len(), 2);
+        assert_eq!(texts(Engine::MySql, "select `a;b` from t; select 'it\\'s;'").len(), 2);
+    }
+
+    #[test]
+    fn drops_comment_only_parts() {
+        assert_eq!(texts(Engine::Postgres, "select 1; -- done\n"), vec!["select 1"]);
+    }
+
+    #[test]
+    fn finds_statement_under_cursor() {
+        let sql = "select 1;\nselect 2;\n\nselect 3";
+        let at = |c| statement_at(Engine::Postgres, sql, c).map(|r| sql[r].to_owned());
+        assert_eq!(at(0).as_deref(), Some("select 1"));
+        assert_eq!(at(9).as_deref(), Some("select 1"));
+        assert_eq!(at(12).as_deref(), Some("select 2"));
+        assert_eq!(at(sql.len()).as_deref(), Some("select 3"));
+    }
+
+    #[test]
+    fn splits_go_batches() {
+        let sql = "select 1\nGO\nselect 2\n  go  \n";
+        let batches: Vec<_> = split_go_batches(sql).into_iter().map(|r| &sql[r]).collect();
+        assert_eq!(batches, vec!["select 1", "select 2"]);
+    }
+
+    #[test]
+    fn counts_lines() {
+        assert_eq!(line_of("a\nb\nc", 4), 3);
+        assert_eq!(char_to_byte("é1", 1), 2);
+        assert_eq!(line_of("é\nx", 1), 1);
+    }
+
+    #[test]
+    fn knows_when_the_cursor_is_quoted() {
+        let inside = |sql: &str| in_quote_or_comment(Engine::Postgres, sql, sql.len());
+        assert!(inside("select 'abc"));
+        assert!(inside("select 1 -- note"));
+        assert!(inside("select 1 /* note"));
+        assert!(inside("select \"na"));
+        assert!(!inside("select 'abc' "));
+        assert!(!inside("select 'abc'"));
+        assert!(!inside("select 1 -- note\nfr"));
+        assert!(!inside("select a$b$ fr"));
+        assert!(in_quote_or_comment(Engine::Postgres, "select 'ab' from", 9));
+        assert!(!in_quote_or_comment(Engine::Postgres, "select 'ab' from", 3));
+    }
+
+    #[test]
+    fn dollar_inside_a_name_is_not_a_quote() {
+        assert_eq!(texts(Engine::Postgres, "select a$b$ from t; select 2").len(), 2);
+    }
+
+    #[test]
+    fn handles_postgres_escape_strings_and_nested_comments() {
+        assert_eq!(
+            texts(Engine::Postgres, "select E'it\\'s;' ; select 2"),
+            vec!["select E'it\\'s;'", "select 2"]
+        );
+        assert_eq!(texts(Engine::Postgres, "select 'a\\'; select 2").len(), 2);
+        assert_eq!(
+            texts(Engine::Postgres, "select 1 /* a /* b; */ c; */ ; select 2").len(),
+            2
+        );
+        assert_eq!(texts(Engine::MySql, "select 1 /* a /* b */; select 2").len(), 2);
+    }
+}

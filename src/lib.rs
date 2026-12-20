@@ -1,0 +1,14 @@
+//! DBFinch is a native Windows database browser for SQL Server, PostgreSQL, and MySQL.
+
+pub mod config;
+pub mod db;
+pub mod editsql;
+pub mod export;
+pub mod guard;
+pub mod history;
+pub mod result;
+pub mod secrets;
+pub mod sqltext;
+pub mod theme;
+pub mod ui;
+pub mod worker;

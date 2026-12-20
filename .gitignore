@@ -1,0 +1,6 @@
+/target
+*.tmp
+/.work-db/
+/PLAN.md
+/HANDOFF.md
+/docs/screenshots/
