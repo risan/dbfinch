@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, Budget, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent, ExecOptions,
-    ObjectKind, ParamStatement, Sink, check_one_row, statement_label,
+    ObjectKind, ParamStatement, Sink, check_one_row, is_unreachable_tcp_error, statement_label,
 };
 use crate::config::{RDS_BUNDLE_PEM, TlsMode};
 use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
@@ -44,7 +44,16 @@ pub enum ValueKind {
 impl Conn {
     pub async fn connect(request: &ConnectRequest) -> DbResult<(Conn, String)> {
         let opts = build_opts(request);
-        let conn = MyConn::new(opts.clone()).await.map_err(to_error)?;
+        let conn = MyConn::new(opts.clone()).await.map_err(|e| {
+            let unreachable = matches!(
+                &e,
+                mysql_async::Error::Io(mysql_async::IoError::Io(io)) if is_unreachable_tcp_error(io.kind())
+            );
+            DbError {
+                unreachable,
+                ..to_error(e)
+            }
+        })?;
         let mut me = Conn {
             conn: Some(conn),
             opts,
@@ -762,6 +771,7 @@ pub(crate) fn to_error(error: mysql_async::Error) -> DbError {
                 message: format!("ERROR {} ({}): {}", server.code, server.state, server.message),
                 line,
                 lost: false,
+                unreachable: false,
             }
         }
         mysql_async::Error::Io(io) => DbError::lost(format!("Connection lost: {io}")),
@@ -772,6 +782,7 @@ pub(crate) fn to_error(error: mysql_async::Error) -> DbError {
                 message: text,
                 line: None,
                 lost,
+                unreachable: false,
             }
         }
         other => DbError::new(other.to_string()),

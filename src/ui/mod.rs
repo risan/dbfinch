@@ -839,6 +839,22 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(8, 8))
             .show(ui, |ui| {
+                let tab = &app.tabs[index];
+                if error.unreachable
+                    && matches!(&tab.session_state, SessionState::Failed(failure) if failure.unreachable)
+                {
+                    let tab_id = tab.id;
+                    let (reconnect, copied_hint) =
+                        connections::connection_failure(ui, &palette, app.connection(&tab.connection), &error);
+                    if copied_hint {
+                        app.toasts.show("Recovery hint copied");
+                    }
+                    if reconnect {
+                        app.reconnect_tab(tab_id);
+                    }
+                    return;
+                }
+
                 connections::error_box(ui, &palette, &error.message);
 
                 if error.lost {

@@ -1,10 +1,13 @@
 //! The connection form (add, edit, duplicate, paste a URL, test) and the
 //! connection picker in the top bar.
 
+use std::net::IpAddr;
+
 use egui::{RichText, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
 use crate::config::{self, Connection, Engine, EnvTag, TlsMode};
+use crate::db::DbError;
 use crate::secrets;
 use crate::theme::{self, Palette};
 use crate::worker::Command;
@@ -320,21 +323,17 @@ pub fn show_form(ui: &mut Ui, app: &mut App, form: &mut ConnectionForm) -> FormR
                 }
 
                 field_label(ui, &palette, "Port check");
-                ui.checkbox(
-                    &mut form.draft.probe_port,
-                    "Show whether the port is open (tunnels, Tailscale)",
-                );
+                ui.checkbox(&mut form.draft.probe_port, "Show whether the port is open");
                 ui.end_row();
 
-                if form.draft.probe_port {
-                    field_label(ui, &palette, "When down");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.draft.probe_hint)
-                            .hint_text("What to do, e.g. the tunnel command")
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
-                }
+                field_label(ui, &palette, "Recovery hint");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.draft.probe_hint)
+                        .hint_text("Optional instructions when the server is unreachable")
+                        .desired_width(380.0),
+                )
+                .on_hover_text("Saved as plain text. Keep passwords and tokens out of this field.");
+                ui.end_row();
             });
 
         if form.draft.engine != old_engine && form.draft.port == old_engine.default_port() {
@@ -489,6 +488,75 @@ pub fn error_box(ui: &mut Ui, palette: &Palette, message: &str) {
                 );
             });
         });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryHint<'a> {
+    Saved(&'a str),
+    Loopback,
+}
+
+fn recovery_hint<'a>(connection: &'a Connection, error: &DbError) -> Option<RecoveryHint<'a>> {
+    if !error.unreachable {
+        return None;
+    }
+
+    if !connection.probe_hint.trim().is_empty() {
+        return Some(RecoveryHint::Saved(&connection.probe_hint));
+    }
+
+    let host = connection.host.trim();
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|unbracketed| unbracketed.strip_suffix(']'))
+        .unwrap_or(host);
+
+    (host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        || ip.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()))
+    .then_some(RecoveryHint::Loopback)
+}
+
+pub fn connection_failure(
+    ui: &mut Ui,
+    palette: &Palette,
+    connection: Option<&Connection>,
+    error: &DbError,
+) -> (bool, bool) {
+    let hint = connection.and_then(|connection| recovery_hint(connection, error));
+
+    egui::ScrollArea::vertical()
+        .id_salt("connection-failure")
+        .max_height((ui.available_height() - 72.0).max(24.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            error_box(ui, palette, &error.message);
+
+            if let Some(hint) = hint {
+                let message = match hint {
+                    RecoveryHint::Saved(text) => text,
+                    RecoveryHint::Loopback => "Check that the local database or tunnel is running, then reconnect.",
+                };
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(message).color(palette.text_muted)).wrap());
+            }
+        });
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let reconnect = widgets::primary_button(ui, palette, "Reconnect").clicked();
+
+        let copied = if let Some(RecoveryHint::Saved(text)) = hint
+            && ui.button("Copy hint").clicked()
+        {
+            ui.ctx().copy_text(text.to_owned());
+            true
+        } else {
+            false
+        };
+
+        (reconnect, copied)
+    })
+    .inner
 }
 
 fn start_test(app: &mut App, form: &mut ConnectionForm) {
@@ -724,4 +792,88 @@ pub fn delete_connection(app: &mut App, id: &str) {
 
     app.save_connections();
     app.toasts.show("Connection deleted");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused_connection() -> DbError {
+        DbError {
+            unreachable: true,
+            ..DbError::new("Connection refused")
+        }
+    }
+
+    #[test]
+    fn saved_hint_is_used_without_a_port_probe() {
+        let connection = Connection {
+            host: "database.example".into(),
+            probe_hint: "  Start the développement tunnel\nthen reconnect.  ".into(),
+            ..Connection::default()
+        };
+        assert_eq!(
+            recovery_hint(&connection, &refused_connection()),
+            Some(RecoveryHint::Saved(&connection.probe_hint))
+        );
+
+        for error in [
+            DbError::new("Password authentication failed"),
+            DbError::new("Timed out connecting to server"),
+            DbError::new("Invalid SQL syntax"),
+            DbError::lost("Connection reset while reading results"),
+        ] {
+            assert_eq!(recovery_hint(&connection, &error), None);
+        }
+    }
+
+    #[test]
+    fn blank_hints_use_the_fallback_only_for_loopback() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.2.3.4",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+        ] {
+            let connection = Connection {
+                host: host.into(),
+                probe_hint: " \t".into(),
+                ..Connection::default()
+            };
+            assert_eq!(
+                recovery_hint(&connection, &refused_connection()),
+                Some(RecoveryHint::Loopback),
+                "{host}"
+            );
+        }
+
+        let connection = Connection {
+            host: "192.0.2.1".into(),
+            ..Connection::default()
+        };
+        assert_eq!(recovery_hint(&connection, &refused_connection()), None);
+    }
+
+    #[test]
+    fn long_hints_fit_in_a_narrow_failure_panel() {
+        let connection = Connection {
+            probe_hint: "é".repeat(4_000),
+            ..Connection::default()
+        };
+        let palette = Palette::for_dark(true);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(180.0, 200.0))),
+            ..Default::default()
+        };
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let panel = ui.max_rect();
+                connection_failure(ui, &palette, Some(&connection), &refused_connection());
+                assert!(panel.contains_rect(ui.min_rect()));
+            });
+        });
+        output.textures_delta.clear();
+    }
 }

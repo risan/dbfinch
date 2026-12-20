@@ -172,6 +172,13 @@ impl WorkerHandle {
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (_, events) = std::sync::mpsc::channel();
+        (Self { commands, events }, receiver)
+    }
 }
 
 #[derive(Clone)]

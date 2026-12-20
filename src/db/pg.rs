@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, TxVerb, check_one_row, mentions_transaction_control,
-    statement_label, transaction_verb,
+    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, TxVerb, check_one_row, is_unreachable_tcp_error,
+    mentions_transaction_control, statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
@@ -69,7 +69,15 @@ impl Conn {
             connector: tls_connector(request)?,
             domain: (!cert_hostname.is_empty()).then(|| cert_hostname.to_owned()),
         };
-        let (client, mut socket) = config.connect(tls.clone()).await.map_err(|e| to_error(e, None))?;
+        let (client, mut socket) = config.connect(tls.clone()).await.map_err(|e| {
+            let unreachable = std::error::Error::source(&e)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .is_some_and(|io| is_unreachable_tcp_error(io.kind()));
+            DbError {
+                unreachable,
+                ..to_error(e, None)
+            }
+        })?;
 
         let (notice_tx, notices) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -740,6 +748,7 @@ pub(crate) fn to_error(error: tokio_postgres::Error, text: Option<&str>) -> DbEr
             message,
             line,
             lost: false,
+            unreachable: false,
         };
     }
 
@@ -764,6 +773,7 @@ pub(crate) fn to_error(error: tokio_postgres::Error, text: Option<&str>) -> DbEr
         message,
         line: None,
         lost: error.is_closed() || io,
+        unreachable: false,
     }
 }
 

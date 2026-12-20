@@ -72,20 +72,22 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             return;
         }
         SessionState::Failed(error) => {
-            let message = error.message.clone();
+            let connection = app.connection(&meta.connection);
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 8.0);
-                    super::connections::error_box(ui, &palette, &message);
-                    ui.add_space(8.0);
+            let (reconnect, copied_hint) = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                    super::connections::connection_failure(ui, &palette, connection, error)
+                })
+                .inner;
 
-                    if widgets::primary_button(ui, &palette, "Reconnect").clicked() {
-                        app.reconnect_meta();
-                    }
-                });
-            });
+            if copied_hint {
+                app.toasts.show("Recovery hint copied");
+            }
+
+            if reconnect {
+                app.reconnect_meta();
+            }
             return;
         }
         SessionState::Ready => {}

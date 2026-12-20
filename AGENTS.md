@@ -35,6 +35,8 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 
 Warn the user before using `scripts\drive.ps1`. It takes foreground focus and sends real keyboard and mouse input to the desktop. Run smoke tests with a disposable `DBFINCH_CONFIG_DIR` (or `-ConfigDir` for `drive.ps1`) and local fixtures. Keep screenshots free of private data. `scripts\measure.ps1` measures startup and idle resource use and can take a screenshot.
 
+Prefer headless tests for automated verification. Temporary Windows desktops can fail to initialize DBFinch with error `0xc0000142`. Measure startup and idle resource use in a normal interactive Windows session and warn the user before launching DBFinch there.
+
 ## Release checklist
 
 1. Check the version, formatting, lint, library tests, and live engine tests. Check the release build in a clean Windows profile, including connection setup, browsing, run and cancel, read-only behavior, edits, and transaction controls. Test migration with disposable legacy settings when migration changes.

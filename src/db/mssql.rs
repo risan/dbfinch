@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use super::mssql_messages::MessageCapture;
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, check_one_row, mentions_transaction_control,
-    statement_label,
+    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, check_one_row, is_unreachable_tcp_error,
+    mentions_transaction_control, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
@@ -626,9 +626,10 @@ async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
         }
     }
 
-    let tcp = TcpStream::connect(config.get_addr())
-        .await
-        .map_err(|e| DbError::new(format!("Cannot reach {}: {e}", connection.address())))?;
+    let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| DbError {
+        unreachable: is_unreachable_tcp_error(e.kind()),
+        ..DbError::new(format!("Cannot reach {}: {e}", connection.address()))
+    })?;
     tcp.set_nodelay(true).map_err(|e| DbError::new(e.to_string()))?;
 
     let mut client = Client::connect(config, tcp.compat_write()).await.map_err(to_error)?;
@@ -859,6 +860,7 @@ pub(crate) fn to_error(error: tiberius::error::Error) -> DbError {
             ),
             line: if token.line() > 0 { Some(token.line()) } else { None },
             lost: false,
+            unreachable: false,
         },
         tiberius::error::Error::Io { kind, message } => DbError::lost(format!("Connection lost ({kind:?}): {message}")),
         other => {
@@ -868,6 +870,7 @@ pub(crate) fn to_error(error: tiberius::error::Error) -> DbError {
                 message: text,
                 line: None,
                 lost,
+                unreachable: false,
             }
         }
     }

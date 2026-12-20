@@ -1385,16 +1385,17 @@ impl App {
         {
             match result {
                 Ok(info) => {
-                    let was_failed = matches!(meta.state, SessionState::Failed(_));
+                    let recovered = reconnect.is_some()
+                        && matches!(meta.state, SessionState::Opening { .. } | SessionState::Failed(_));
                     meta.state = SessionState::Ready;
                     meta.info = Some(info);
 
-                    if reconnect.is_none() || was_failed {
+                    if reconnect.is_none() || recovered {
                         self.worker.send(Command::LoadDatabases { session });
                         self.worker.send(Command::LoadSchemas { session });
                     }
 
-                    if was_failed {
+                    if recovered {
                         self.toasts.show("Reconnected");
                     }
                 }
@@ -1762,6 +1763,48 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
 mod tests {
     use super::*;
     use crate::config::TestDir;
+
+    #[test]
+    fn reconnect_after_initial_failure_loads_sidebar_metadata() {
+        let temp = TestDir::new();
+        let mut app = App::new(&egui::Context::default(), temp.dirs());
+        let (worker, mut commands) = WorkerHandle::for_test();
+        app.worker = worker;
+        let session = app.next_id();
+        app.meta = Some(Meta {
+            session,
+            connection: "test".into(),
+            database: "test".into(),
+            state: SessionState::Opening { since: Instant::now() },
+            info: None,
+        });
+        app.handle_event(Event::Opened {
+            session,
+            result: Err(DbError {
+                unreachable: true,
+                ..DbError::new("Connection refused")
+            }),
+        });
+        assert!(matches!(app.meta.as_ref().unwrap().state, SessionState::Failed(_)));
+
+        app.reconnect_meta();
+        assert!(matches!(app.meta.as_ref().unwrap().state, SessionState::Opening { .. }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Reconnect { session: id }) if id == session));
+        app.handle_event(Event::Reconnected {
+            session,
+            result: Ok(ServerInfo {
+                product: "Test database".into(),
+                elapsed: Duration::ZERO,
+                database: "test".into(),
+            }),
+            lost_transaction: false,
+        });
+
+        assert!(matches!(app.meta.as_ref().unwrap().state, SessionState::Ready));
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadDatabases { session: id }) if id == session));
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadSchemas { session: id }) if id == session));
+        assert!(commands.try_recv().is_err());
+    }
 
     #[test]
     fn restores_and_renders_tabs_with_parked_connections() {

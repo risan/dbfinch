@@ -18,6 +18,8 @@ Get-FileHash .\dbfinch.exe -Algorithm SHA256
 2. Select **Test connection**, then **Save**. Select the saved connection if needed, then expand the schema tree to browse tables, views, and columns. Press **Ctrl+P** to find a table by name.
 3. Press **Ctrl+T** to open a query tab. Use **Ctrl+Enter** to run the selected SQL or the statement under the cursor, **Ctrl+Shift+Enter** to run the whole tab, and **Esc** to cancel a running query.
 
+If a connection depends on a local database or a tunnel, save setup instructions in **Recovery hint** when editing the connection. DBFinch stores hints as plain text, so keep passwords and tokens out of this field. When DBFinch reports that it can't reach the server, the failure panel shows the hint beside **Reconnect**. **Copy hint** copies the full text to the clipboard. For unreachable loopback connections without a saved hint, DBFinch reminds you to check the local database or tunnel.
+
 The SQL editor highlights syntax and offers schema-aware completion with **Ctrl+Space**. Press **Ctrl+H** to search query history. In the results grid, right-click a selection to copy it as TSV, CSV, JSON, or SQL `INSERT` statements.
 
 On writable connections, open a table with a primary key to edit its cells and review changes before applying them. Choose **Manual** transaction mode to use the **Commit** and **Rollback** controls.

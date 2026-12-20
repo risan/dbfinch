@@ -5,6 +5,7 @@ mod mssql_messages;
 pub mod mysql;
 pub mod pg;
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,8 @@ pub struct DbError {
     pub line: Option<u32>,
     /// The connection is gone; offer "Reconnect".
     pub lost: bool,
+    /// A network error prevented opening the connection.
+    pub unreachable: bool,
 }
 
 impl DbError {
@@ -57,6 +60,7 @@ impl DbError {
             message: message.into(),
             line: None,
             lost: false,
+            unreachable: false,
         }
     }
 
@@ -65,6 +69,7 @@ impl DbError {
             message: message.into(),
             line: None,
             lost: true,
+            unreachable: false,
         }
     }
 
@@ -89,6 +94,16 @@ impl DbError {
 
         self
     }
+}
+
+fn is_unreachable_tcp_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+    )
 }
 
 impl std::fmt::Display for DbError {
@@ -682,6 +697,34 @@ pub(crate) fn format_offset_datetime(value: time::OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refused_connection_is_unreachable_for_each_engine() {
+        // Keep a port reserved without listening so each TCP connection is refused.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+
+        for engine in [Engine::SqlServer, Engine::Postgres, Engine::MySql] {
+            let request = ConnectRequest {
+                connection: Connection {
+                    engine,
+                    host: "127.0.0.1".into(),
+                    port,
+                    user: "test".into(),
+                    ..Connection::default()
+                },
+                ca_path: None,
+                password: Some("test".into()),
+                database: None,
+                timeout: Duration::from_secs(5),
+            };
+            match DbClient::connect(&request).await {
+                Err(error) => assert!(error.unreachable, "{}: {error}", engine.label()),
+                Ok(_) => panic!("{} unexpectedly reached a server", engine.label()),
+            }
+        }
+    }
 
     #[test]
     fn formats_dates_and_times() {

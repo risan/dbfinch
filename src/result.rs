@@ -32,45 +32,70 @@ pub struct ColumnMeta {
 #[derive(Clone, Debug, Default)]
 struct ColumnCells {
     text: String,
+    // The high bit marks NULL. Each column stays within the run's byte budget.
     ends: Vec<u32>,
-    nulls: Vec<bool>,
+}
+
+const NULL_FLAG: u32 = 1 << 31;
+const END_MASK: u32 = NULL_FLAG - 1;
+
+fn end_offset(bytes: usize) -> u32 {
+    assert!(
+        bytes <= END_MASK as usize,
+        "result column text exceeds the offset limit"
+    );
+    bytes as u32
 }
 
 impl ColumnCells {
     fn push(&mut self, value: Option<&str>) {
-        if let Some(value) = value {
-            self.text.push_str(value);
-        }
-
-        self.ends.push(self.text.len() as u32);
-        self.nulls.push(value.is_none());
+        let text = value.unwrap_or_default();
+        let end = end_offset(self.text.len() + text.len());
+        self.text.push_str(text);
+        self.ends.push(if value.is_none() { end | NULL_FLAG } else { end });
     }
 
     fn get(&self, row: usize) -> Option<&str> {
-        if *self.nulls.get(row)? {
+        let end = *self.ends.get(row)?;
+        if end & NULL_FLAG != 0 {
             return None;
         }
 
-        let start = if row == 0 { 0 } else { self.ends[row - 1] as usize };
-        let end = self.ends[row] as usize;
-        Some(&self.text[start..end])
+        let start = if row == 0 { 0 } else { self.ends[row - 1] & END_MASK };
+        Some(&self.text[start as usize..end as usize])
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        self.ends.get(row).is_none_or(|end| end & NULL_FLAG != 0)
     }
 
     fn bytes(&self) -> usize {
-        self.text.capacity() + self.ends.capacity() * 4 + self.nulls.capacity()
+        self.text.capacity() + self.ends.capacity() * std::mem::size_of::<u32>()
     }
 
     fn append(&mut self, other: ColumnCells) {
+        if self.ends.is_empty() {
+            *self = other;
+            // The UI budgets allocated capacity after each batch. Release any
+            // growth slack from collecting this first batch before that check.
+            self.shrink();
+            return;
+        }
+
+        end_offset(self.text.len() + other.text.len());
         let base = self.text.len() as u32;
         self.text.push_str(&other.text);
-        self.ends.extend(other.ends.iter().map(|end| end + base));
-        self.nulls.extend(other.nulls);
+        self.ends.extend(
+            other
+                .ends
+                .into_iter()
+                .map(|end| ((end & END_MASK) + base) | (end & NULL_FLAG)),
+        );
     }
 
     fn shrink(&mut self) {
         self.text.shrink_to_fit();
         self.ends.shrink_to_fit();
-        self.nulls.shrink_to_fit();
     }
 }
 
@@ -145,10 +170,7 @@ impl ResultTable {
     }
 
     pub fn is_null(&self, row: usize, col: usize) -> bool {
-        self.cells
-            .get(col)
-            .and_then(|c| c.nulls.get(row).copied())
-            .unwrap_or(true)
+        self.cells.get(col).is_none_or(|column| column.is_null(row))
     }
 
     /// Approximate heap bytes held by the cell data.
@@ -156,7 +178,7 @@ impl ResultTable {
         self.cells.iter().map(ColumnCells::bytes).sum()
     }
 
-    /// Bytes of text pushed so far (cheap; used for the budget while reading).
+    /// Bytes charged while reading. Keep the per-cell charge stable across storage changes.
     pub fn text_bytes(&self) -> usize {
         self.text_bytes + self.rows * self.columns.len() * 5
     }
@@ -255,14 +277,59 @@ mod tests {
     #[test]
     fn appends_batches() {
         let mut table = ResultTable::new(vec![meta("a")]);
-        table.push_row([Some("1")]);
         let mut batch = table.empty_like();
-        batch.push_row([Some("22")]);
+        batch.push_row([Some("日本語")]);
         batch.push_row([None]);
         table.append(batch);
-        assert_eq!(table.row_count(), 3);
-        assert_eq!(table.get(1, 0), Some("22"));
+        let mut batch = table.empty_like();
+        batch.push_row([None]);
+        batch.push_row([Some("")]);
+        batch.push_row([Some("é🚀")]);
+        table.append(batch);
+
+        assert_eq!(table.row_count(), 5);
+        assert_eq!(table.get(0, 0), Some("日本語"));
+        assert_eq!(table.get(1, 0), None);
         assert_eq!(table.get(2, 0), None);
+        assert!(table.is_null(2, 0));
+        assert_eq!(table.get(3, 0), Some(""));
+        assert!(!table.is_null(3, 0));
+        assert_eq!(table.get(4, 0), Some("é🚀"));
+        assert!(table.is_null(5, 0));
+        assert_eq!(table.get(5, 0), None);
+    }
+
+    #[test]
+    fn adopts_first_batch_buffers() {
+        let mut table = ResultTable::new(vec![meta("a")]);
+        let mut batch = table.empty_like();
+        batch.push_row([Some("é🚀")]);
+        batch.shrink();
+        let text = batch.cells[0].text.as_ptr();
+        let ends = batch.cells[0].ends.as_ptr();
+
+        table.append(batch);
+
+        assert_eq!(table.cells[0].text.as_ptr(), text);
+        assert_eq!(table.cells[0].ends.as_ptr(), ends);
+    }
+
+    #[test]
+    fn stores_each_cell_offset_and_null_in_four_bytes() {
+        let mut table = ResultTable::new(vec![meta("a"), meta("b")]);
+        for _ in 0..64 {
+            table.push_row([None, Some("")]);
+        }
+        table.shrink();
+
+        assert_eq!(table.bytes(), 64 * 2 * 4);
+        assert_eq!(table.text_bytes(), 64 * 2 * 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "result column text exceeds the offset limit")]
+    fn rejects_offsets_that_would_overlap_the_null_flag() {
+        end_offset(NULL_FLAG as usize);
     }
 
     #[test]

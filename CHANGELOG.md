@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 (2026-12-21)
+
+- Show saved recovery hints with a copy button when a database endpoint is unreachable. Local connections without a saved hint show a reminder to check the database or tunnel.
+- Reduce idle memory use and the memory needed to hold query results.
+- Load databases and schemas in the sidebar after reconnecting following an initial connection failure.
+
+[Release notes and downloads](https://github.com/risan/dbfinch/releases/tag/v0.1.1)
+
 ## 0.1.0 (2026-12-20)
 
 Initial public release for Windows x64.
