@@ -14,11 +14,11 @@ pub fn split_statements(engine: Engine, sql: &str) -> Vec<Range<usize>> {
     let mut start = 0;
 
     for end in semicolons(engine, sql) {
-        push_trimmed(sql, start..end, &mut ranges);
+        push_trimmed(engine, sql, start..end, &mut ranges);
         start = end + 1;
     }
 
-    push_trimmed(sql, start..sql.len(), &mut ranges);
+    push_trimmed(engine, sql, start..sql.len(), &mut ranges);
     ranges
 }
 
@@ -55,15 +55,32 @@ pub fn split_go_batches(sql: &str) -> Vec<Range<usize>> {
         let trimmed = line.trim();
 
         if trimmed.eq_ignore_ascii_case("go") {
-            push_trimmed(sql, start..offset, &mut batches);
+            push_trimmed(Engine::SqlServer, sql, start..offset, &mut batches);
             start = offset + line.len();
         }
 
         offset += line.len();
     }
 
-    push_trimmed(sql, start..sql.len(), &mut batches);
+    push_trimmed(Engine::SqlServer, sql, start..sql.len(), &mut batches);
     batches
+}
+
+/// Case-insensitive `contains` that does not allocate for ASCII text.
+/// `needle` is already lowercase.
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+
+    haystack.to_lowercase().contains(needle)
 }
 
 /// Converts a byte offset to a 1-based line number.
@@ -77,12 +94,12 @@ pub fn char_to_byte(sql: &str, chars: usize) -> usize {
     sql.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(sql.len())
 }
 
-fn push_trimmed(sql: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+fn push_trimmed(engine: Engine, sql: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     let text = &sql[range.clone()];
     let leading = text.len() - text.trim_start().len();
     let trimmed = text.trim();
 
-    if trimmed.is_empty() || only_comments(trimmed) {
+    if trimmed.is_empty() || strip_leading_comments(engine, trimmed).is_empty() {
         return;
     }
 
@@ -90,25 +107,19 @@ fn push_trimmed(sql: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     out.push(start..start + trimmed.len());
 }
 
-fn only_comments(text: &str) -> bool {
-    let mut rest = text.trim_start();
-
+/// `sql` from its first character that is not space or a comment. MySQL runs
+/// what is inside `/*! … */`, so there that is not a comment.
+pub fn strip_leading_comments(engine: Engine, mut sql: &str) -> &str {
     loop {
-        if rest.is_empty() {
-            return true;
-        }
+        sql = sql.trim_start();
+        let bytes = sql.as_bytes();
+        let comment = matches!(bytes, [b'-', b'-', ..] | [b'/', b'*', ..] | [b'#', ..])
+            && !(engine == Engine::MySql && sql.starts_with("/*!"));
 
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map(|(_, r)| r).unwrap_or("").trim_start();
-            continue;
+        match comment.then(|| quoted_run(engine, bytes, 0)).flatten() {
+            Some(run) => sql = &sql[run.end..],
+            None => return sql,
         }
-
-        if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map(|(_, r)| r).unwrap_or("").trim_start();
-            continue;
-        }
-
-        return false;
     }
 }
 
@@ -175,9 +186,14 @@ fn quoted_run(engine: Engine, bytes: &[u8], i: usize) -> Option<Run> {
     let prev = i.checked_sub(1).map(|p| bytes[p]);
 
     let end = match bytes[i] {
-        b'-' if next == Some(b'-') => find_from(bytes, i, b"\n").map(|p| p + 1),
+        // MySQL wants a space after `--`: `5--3` is a subtraction there.
+        b'-' if next == Some(b'-')
+            && (engine != Engine::MySql || bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace())) =>
+        {
+            find_from(bytes, i, b"\n").map(|p| p + 1)
+        }
         b'#' if engine == Engine::MySql => find_from(bytes, i, b"\n").map(|p| p + 1),
-        b'/' if next == Some(b'*') => skip_block_comment(bytes, i, engine == Engine::Postgres),
+        b'/' if next == Some(b'*') => skip_block_comment(bytes, i, engine != Engine::MySql),
         b'\'' => {
             let escape_string = engine == Engine::Postgres
                 && prev.is_some_and(|b| b.eq_ignore_ascii_case(&b'e'))
@@ -212,7 +228,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
-/// The end of a `/* … */` comment starting at `start`. PostgreSQL nests them.
+/// The end of a `/* … */` comment starting at `start`. All but MySQL nest them.
 fn skip_block_comment(bytes: &[u8], start: usize, nested: bool) -> Option<usize> {
     if !nested {
         return find_from(bytes, start + 2, b"*/").map(|p| p + 2);
@@ -386,6 +402,19 @@ mod tests {
             texts(Engine::Postgres, "select 1 /* a /* b; */ c; */ ; select 2").len(),
             2
         );
+        assert_eq!(
+            texts(Engine::SqlServer, "select 1 /* a /* b; */ c; */ ; /* x /* y */ z */").len(),
+            1
+        );
         assert_eq!(texts(Engine::MySql, "select 1 /* a /* b */; select 2").len(), 2);
+    }
+
+    #[test]
+    fn follows_mysql_comment_rules() {
+        assert_eq!(texts(Engine::MySql, "select 5--3; select 2").len(), 2);
+        assert_eq!(texts(Engine::MySql, "select 5 -- 3; select 2").len(), 1);
+        assert_eq!(texts(Engine::MySql, "# note; é\nselect 1").len(), 1);
+        // The server runs these, so they are statements.
+        assert_eq!(texts(Engine::MySql, "/*!40101 SET NAMES utf8 */; /* note */;").len(), 1);
     }
 }

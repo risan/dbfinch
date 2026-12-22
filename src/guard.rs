@@ -25,6 +25,42 @@ pub fn dialect(engine: Engine) -> Box<dyn Dialect> {
 /// `EXPLAIN ANALYZE` and locking table hints. Quoted, they are only names.
 const DENIED_KEYWORDS: &[&str] = &["INTO", "ANALYZE", "UPDLOCK", "XLOCK", "TABLOCKX", "HOLDLOCK"];
 
+/// T-SQL statement words. SQL Server needs no `;` between statements, so in
+/// `SELECT 1 SHUTDOWN` the parser sees an alias and the server a second
+/// statement. All are reserved there: no query needs one unquoted.
+const TSQL_STATEMENT_WORDS: &[&str] = &[
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "BULK",
+    "CHECKPOINT",
+    "COMMIT",
+    "CREATE",
+    "DBCC",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "GRANT",
+    "INSERT",
+    "KILL",
+    "RECONFIGURE",
+    "RESTORE",
+    "REVERT",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SETUSER",
+    "SHUTDOWN",
+    "TRUNCATE",
+    "UPDATE",
+    "UPDATETEXT",
+    "WAITFOR",
+    "WRITETEXT",
+];
+
 /// Functions that write, take locks, reach other servers, or run statements.
 /// Matched quoted or not: Postgres resolves `"set_config"(…)` like `set_config(…)`.
 const DENIED_FUNCTIONS: &[&str] = &[
@@ -55,31 +91,31 @@ const DENIED_FUNCTION_PREFIXES: &[&str] = &["LO_", "DBLINK_", "PG_ADVISORY_", "P
 
 /// Checks that `sql` only reads. `Err` holds the reason to show the user.
 pub fn check_read_only(engine: Engine, sql: &str) -> Result<(), String> {
-    let batches: Vec<&str> = if engine == Engine::SqlServer {
-        sqltext::split_go_batches(sql).into_iter().map(|r| &sql[r]).collect()
-    } else {
-        vec![sql]
-    };
+    let batches = batches(engine, sql);
 
     if batches.is_empty() {
         return Err("Nothing to run.".into());
     }
 
     for batch in batches {
-        check_batch(engine, batch)?;
+        let statements = Parser::parse_sql(dialect(engine).as_ref(), batch).map_err(|e| {
+            format!("Read-only connection: the statement could not be checked, so it was not run ({e}).")
+        })?;
+        check_statements(engine, batch, &statements)?;
     }
 
     Ok(())
 }
 
-fn check_batch(engine: Engine, sql: &str) -> Result<(), String> {
-    let dialect = dialect(engine);
-    let statements = Parser::parse_sql(dialect.as_ref(), sql)
-        .map_err(|e| format!("Read-only connection: the statement could not be checked, so it was not run ({e})."))?;
-    check_statements(dialect.as_ref(), sql, &statements)
+/// The parts of a script the server receives one by one.
+fn batches(engine: Engine, sql: &str) -> Vec<&str> {
+    match engine {
+        Engine::SqlServer => sqltext::split_go_batches(sql).into_iter().map(|r| &sql[r]).collect(),
+        _ => vec![sql],
+    }
 }
 
-fn check_statements(dialect: &dyn Dialect, sql: &str, statements: &[Statement]) -> Result<(), String> {
+fn check_statements(engine: Engine, sql: &str, statements: &[Statement]) -> Result<(), String> {
     if statements.is_empty() {
         return Err("Nothing to run.".into());
     }
@@ -99,7 +135,7 @@ fn check_statements(dialect: &dyn Dialect, sql: &str, statements: &[Statement]) 
         }
     }
 
-    check_denied_words(dialect, sql)
+    check_denied_words(engine, sql)
 }
 
 fn is_allowed_top_level(statement: &Statement) -> bool {
@@ -173,8 +209,13 @@ impl Visitor for NestedChecker {
     }
 }
 
-fn check_denied_words(dialect: &dyn Dialect, sql: &str) -> Result<(), String> {
-    let tokens = Tokenizer::new(dialect, sql)
+fn check_denied_words(engine: Engine, sql: &str) -> Result<(), String> {
+    // The server runs what is inside these comments; the parser may not see it.
+    if engine == Engine::MySql && (sql.contains("/*!") || sql.contains("/*M!")) {
+        return Err("Read-only connection: executable comments (/*! … */) are not allowed.".into());
+    }
+
+    let tokens = Tokenizer::new(dialect(engine).as_ref(), sql)
         .tokenize()
         .map_err(|e| format!("Read-only connection: the statement could not be checked ({e})."))?;
 
@@ -193,14 +234,13 @@ fn check_denied_words(dialect: &dyn Dialect, sql: &str) -> Result<(), String> {
         let next = words.get(index + 1).map(|(w, _)| w.as_str());
         let called = next == Some("(");
 
-        if !quoted && DENIED_KEYWORDS.contains(&word.as_str()) {
-            return Err(format!("Read-only connection: {word} is not allowed here."));
-        }
-
+        let denied_word = !quoted
+            && (DENIED_KEYWORDS.contains(&word.as_str())
+                || (engine == Engine::SqlServer && TSQL_STATEMENT_WORDS.contains(&word.as_str())));
         let denied_function = DENIED_FUNCTIONS.contains(&word.as_str())
             || (called && DENIED_FUNCTION_PREFIXES.iter().any(|p| word.starts_with(p)));
 
-        if denied_function {
+        if denied_word || denied_function {
             return Err(format!("Read-only connection: {word} is not allowed here."));
         }
 
@@ -252,18 +292,10 @@ pub fn analyze_writes(engine: Engine, sql: &str) -> WriteAnalysis {
         ..Default::default()
     };
 
-    let batches: Vec<&str> = if engine == Engine::SqlServer {
-        sqltext::split_go_batches(sql).into_iter().map(|r| &sql[r]).collect()
-    } else {
-        vec![sql]
-    };
-
-    for batch in batches {
-        let dialect = dialect(engine);
-
-        match Parser::parse_sql(dialect.as_ref(), batch) {
+    for batch in batches(engine, sql) {
+        match Parser::parse_sql(dialect(engine).as_ref(), batch) {
             Ok(statements) => {
-                analysis.writes |= check_statements(dialect.as_ref(), batch, &statements).is_err();
+                analysis.writes |= check_statements(engine, batch, &statements).is_err();
                 analysis.dangers.extend(statements.iter().filter_map(danger_of));
             }
             Err(_) => {
@@ -403,6 +435,41 @@ mod tests {
         ] {
             assert!(!allowed(Engine::SqlServer, sql), "should refuse: {sql}");
         }
+    }
+
+    /// T-SQL needs no `;` between statements, so a reserved word the parser
+    /// takes for an alias starts a second statement on the server.
+    #[test]
+    fn refuses_statements_disguised_as_aliases_sql_server() {
+        for sql in [
+            "SELECT 1 DELETE FROM t",
+            "SELECT 1 delete FROM t WHERE a = 1",
+            "SELECT 1 SHUTDOWN",
+            "SELECT 1 COMMIT",
+            "SELECT a FROM t ROLLBACK",
+            "SELECT a FROM t EXEC (p)",
+            "SELECT 1 CHECKPOINT",
+            "SELECT 1 RECONFIGURE",
+        ] {
+            assert!(!allowed(Engine::SqlServer, sql), "should refuse: {sql}");
+            assert!(analyze_writes(Engine::SqlServer, sql).writes, "is a write: {sql}");
+        }
+
+        assert!(allowed(Engine::SqlServer, "SELECT [delete], a AS [commit] FROM t"));
+    }
+
+    #[test]
+    fn refuses_executable_comments_mysql() {
+        for sql in [
+            "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+            "SELECT 1 /*!50000 ; DELETE FROM t */",
+            "SELECT 1 /*M! ; DELETE FROM t */",
+            "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */",
+        ] {
+            assert!(!allowed(Engine::MySql, sql), "should refuse: {sql}");
+        }
+
+        assert!(allowed(Engine::MySql, "SELECT 1 /* wow! */"));
     }
 
     #[test]

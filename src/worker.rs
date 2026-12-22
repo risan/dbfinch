@@ -3,10 +3,10 @@
 //! after each event, so the UI never polls.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::{
@@ -125,6 +125,8 @@ pub enum Event {
         session: SessionId,
         action: TxAction,
         result: Result<(), DbError>,
+        /// A refused COMMIT can leave the transaction open.
+        in_transaction: bool,
     },
     Databases {
         session: SessionId,
@@ -253,8 +255,8 @@ enum SessionCommand {
 
 async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
     let mut sessions: HashMap<SessionId, SessionHandle> = HashMap::new();
-    let probes: Arc<Mutex<Vec<Probe>>> = Arc::default();
-    tokio::spawn(probe_loop(probes.clone(), outbox.clone()));
+    let (probes, probe_list) = watch::channel(Vec::new());
+    tokio::spawn(probe_loop(probe_list, outbox.clone()));
 
     while let Some(command) = commands.recv().await {
         let forward = |sessions: &HashMap<SessionId, SessionHandle>, session: SessionId, cmd: SessionCommand| {
@@ -345,7 +347,7 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
                 statement,
             } => forward(&sessions, session, SessionCommand::FetchValue { request_id, statement }),
             Command::SetProbes(list) => {
-                *probes.lock().unwrap() = list;
+                let _ = probes.send(list);
             }
         }
     }
@@ -528,12 +530,13 @@ async fn session_task(
                     },
                     Err(error) => Err(error),
                 };
-                session.in_transaction = false;
+                session.in_transaction = session.client.as_ref().is_some_and(DbClient::in_transaction);
                 session.check(&result);
                 outbox.send(Event::TransactionEnded {
                     session: id,
                     action,
                     result,
+                    in_transaction: session.in_transaction,
                 });
             }
             SessionCommand::LoadDatabases => {
@@ -643,32 +646,43 @@ async fn run_batch(
     session.client()?.execute(sql, options, &mut sink, token).await
 }
 
-async fn probe_loop(probes: Arc<Mutex<Vec<Probe>>>, outbox: Outbox) {
-    let mut last: HashMap<String, bool> = HashMap::new();
-    let mut interval = tokio::time::interval(PROBE_EVERY);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+/// Checks the ports now and every few seconds; sleeps while there are none.
+async fn probe_loop(mut probes: watch::Receiver<Vec<Probe>>, outbox: Outbox) {
     loop {
-        interval.tick().await;
-        let list = probes.lock().unwrap().clone();
+        let list = probes.borrow_and_update().clone();
+        // A new list starts afresh: the UI forgot what it knew of edited ones.
+        let mut last: HashMap<&str, bool> = HashMap::new();
 
-        if list.is_empty() {
-            continue;
-        }
+        loop {
+            let checks = list.iter().map(|probe| async move {
+                let connect = tokio::net::TcpStream::connect((probe.host.as_str(), probe.port));
+                let up = matches!(tokio::time::timeout(PROBE_TIMEOUT, connect).await, Ok(Ok(_)));
+                (probe.key.as_str(), up)
+            });
 
-        let checks = list.into_iter().map(|probe| async move {
-            let address = format!("{}:{}", probe.host, probe.port);
-            let up = matches!(
-                tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(address)).await,
-                Ok(Ok(_))
-            );
-            (probe.key, up)
-        });
+            for (key, up) in futures_util::future::join_all(checks).await {
+                if last.insert(key, up) != Some(up) {
+                    outbox.send(Event::Probe {
+                        key: key.to_owned(),
+                        up,
+                    });
+                }
+            }
 
-        for (key, up) in futures_util::future::join_all(checks).await {
-            if last.get(&key) != Some(&up) {
-                last.insert(key.clone(), up);
-                outbox.send(Event::Probe { key, up });
+            let next_check = async {
+                if list.is_empty() {
+                    std::future::pending::<()>().await;
+                }
+
+                tokio::time::sleep(PROBE_EVERY).await;
+            };
+
+            tokio::select! {
+                changed = probes.changed() => match changed {
+                    Ok(()) => break,
+                    Err(_) => return,
+                },
+                () = next_check => {}
             }
         }
     }
@@ -677,6 +691,31 @@ async fn probe_loop(probes: Arc<Mutex<Vec<Probe>>>, outbox: Outbox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_new_probe_list_is_checked_at_once_and_reported_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe = Probe {
+            key: "a".into(),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let repaint = notify.clone();
+        let outbox = Outbox {
+            events,
+            repaint: Arc::new(move || repaint.notify_one()),
+        };
+        let (list, probes) = watch::channel(Vec::new());
+        tokio::spawn(probe_loop(probes, outbox));
+
+        for _ in 0..2 {
+            list.send(vec![probe.clone()]).unwrap();
+            tokio::time::timeout(PROBE_EVERY, notify.notified()).await.unwrap();
+            assert!(matches!(received.try_recv(), Ok(Event::Probe { up: true, .. })));
+        }
+    }
 
     #[tokio::test]
     async fn cancelled_queued_run_preserves_transaction_state() {

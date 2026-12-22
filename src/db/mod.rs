@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Connection, Engine};
 use crate::result::{Capped, ColumnMeta, ResultTable};
+use crate::sqltext::strip_leading_comments;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const APPLICATION_NAME: &str = "DBFinch";
@@ -368,7 +369,7 @@ pub(crate) fn mentions_transaction_control(engine: Engine, sql: &str) -> bool {
             }),
         _ => crate::sqltext::split_statements(engine, sql)
             .into_iter()
-            .any(|range| transaction_verb(&sql[range]).is_some()),
+            .any(|range| transaction_verb(engine, &sql[range]).is_some()),
     }
 }
 
@@ -376,13 +377,13 @@ pub(crate) fn mentions_transaction_control(engine: Engine, sql: &str) -> bool {
 pub(crate) enum TxVerb {
     Begin,
     End,
-    /// SAVEPOINT, RELEASE, ROLLBACK TO, CALL, DO: inside or around a transaction.
+    /// SAVEPOINT, RELEASE, ROLLBACK TO: inside a transaction.
     Other,
 }
 
-/// How a statement changes the transaction state (PostgreSQL, MySQL).
-pub(crate) fn transaction_verb(statement: &str) -> Option<TxVerb> {
-    let mut words = strip_leading_comments(statement)
+/// How a statement changes the transaction state (PostgreSQL).
+pub(crate) fn transaction_verb(engine: Engine, statement: &str) -> Option<TxVerb> {
+    let mut words = strip_leading_comments(engine, statement)
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty());
     let first = words.next()?.to_ascii_uppercase();
@@ -395,7 +396,7 @@ pub(crate) fn transaction_verb(statement: &str) -> Option<TxVerb> {
         "ROLLBACK" if second.as_deref() == Some("TO") => Some(TxVerb::Other),
         "ROLLBACK" => Some(TxVerb::End),
         "PREPARE" if second.as_deref() == Some("TRANSACTION") => Some(TxVerb::End),
-        "SAVEPOINT" | "RELEASE" | "CALL" | "DO" | "XA" => Some(TxVerb::Other),
+        "SAVEPOINT" | "RELEASE" => Some(TxVerb::Other),
         _ => None,
     }
 }
@@ -551,8 +552,8 @@ pub(crate) const BUDGET_SPENT: &str = "Stopped at the 40 MB memory limit: the st
 /// Label for "N rows affected" lines: the verb and the table it changes,
 /// such as "UPDATE dbo.dealers" or "INSERT INTO t"; for other statements the
 /// first words ("CREATE TABLE t", "EXEC proc").
-pub(crate) fn statement_label(sql: &str) -> String {
-    let mut words = strip_leading_comments(sql).split_whitespace().peekable();
+pub(crate) fn statement_label(engine: Engine, sql: &str) -> String {
+    let mut words = strip_leading_comments(engine, sql).split_whitespace().peekable();
     let Some(first) = words.next() else {
         return String::new();
     };
@@ -622,44 +623,6 @@ fn table_name(word: &str) -> String {
     word.split(['(', ';', ',']).next().unwrap_or(word).to_owned()
 }
 
-fn strip_leading_comments(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-
-        if let Some(rest) = sql.strip_prefix("--") {
-            sql = rest.split_once('\n').map(|(_, after)| after).unwrap_or("");
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            sql = after_block_comment(rest);
-        } else {
-            return sql;
-        }
-    }
-}
-
-fn after_block_comment(mut sql: &str) -> &str {
-    let mut depth = 1;
-
-    while let Some(offset) = sql.find(['/', '*']) {
-        sql = &sql[offset..];
-
-        if let Some(rest) = sql.strip_prefix("/*") {
-            depth += 1;
-            sql = rest;
-        } else if let Some(rest) = sql.strip_prefix("*/") {
-            depth -= 1;
-            sql = rest;
-
-            if depth == 0 {
-                return sql;
-            }
-        } else {
-            sql = &sql[1..];
-        }
-    }
-
-    ""
-}
-
 pub(crate) fn format_date(date: time::Date) -> String {
     format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
 }
@@ -705,7 +668,8 @@ mod tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = socket.local_addr().unwrap().port();
 
-        for engine in [Engine::SqlServer, Engine::Postgres, Engine::MySql] {
+        // Windows retries a refused connection for 2 s: check all at once.
+        futures_util::future::join_all(Engine::ALL.map(async |engine| {
             let request = ConnectRequest {
                 connection: Connection {
                     engine,
@@ -723,7 +687,8 @@ mod tests {
                 Err(error) => assert!(error.unreachable, "{}: {error}", engine.label()),
                 Ok(_) => panic!("{} unexpectedly reached a server", engine.label()),
             }
-        }
+        }))
+        .await;
     }
 
     #[test]
@@ -756,10 +721,16 @@ mod tests {
             Engine::Postgres,
             "select case when a then 1 end from t"
         ));
-        assert_eq!(transaction_verb("rollback to savepoint x"), Some(TxVerb::Other));
-        assert_eq!(transaction_verb("START TRANSACTION READ ONLY"), Some(TxVerb::Begin));
-        assert_eq!(transaction_verb("rollback"), Some(TxVerb::End));
-        assert_eq!(transaction_verb("starting"), None);
+        assert_eq!(
+            transaction_verb(Engine::Postgres, "rollback to savepoint x"),
+            Some(TxVerb::Other)
+        );
+        assert_eq!(
+            transaction_verb(Engine::Postgres, "START TRANSACTION READ ONLY"),
+            Some(TxVerb::Begin)
+        );
+        assert_eq!(transaction_verb(Engine::Postgres, "rollback"), Some(TxVerb::End));
+        assert_eq!(transaction_verb(Engine::Postgres, "starting"), None);
     }
 
     #[test]
@@ -779,28 +750,18 @@ mod tests {
 
     #[test]
     fn labels_statements() {
+        let label = |sql: &str| statement_label(Engine::SqlServer, sql);
+        assert_eq!(label("UPDATE   dbo.dealers\n SET a = 1"), "UPDATE dbo.dealers");
+        assert_eq!(label("update top (5) t set a = 1"), "UPDATE t");
+        assert_eq!(label("insert into t(a, b) values (1, 2)"), "INSERT INTO t");
+        assert_eq!(label("INSERT IGNORE INTO people VALUES (1)"), "INSERT INTO people");
+        assert_eq!(label("DELETE FROM [dbo].[x] WHERE id = 1"), "DELETE FROM [dbo].[x]");
+        assert_eq!(label("delete dbo.x where id = 1"), "DELETE FROM dbo.x");
+        assert_eq!(label("MERGE INTO x USING y ON 1 = 1"), "MERGE INTO x");
+        assert_eq!(label("-- note\nCREATE TABLE t (a int)"), "CREATE TABLE t");
+        assert_eq!(label("EXEC proc @a = 1"), "EXEC proc");
         assert_eq!(
-            statement_label("UPDATE   dbo.dealers\n SET a = 1"),
-            "UPDATE dbo.dealers"
-        );
-        assert_eq!(statement_label("update top (5) t set a = 1"), "UPDATE t");
-        assert_eq!(statement_label("insert into t(a, b) values (1, 2)"), "INSERT INTO t");
-        assert_eq!(
-            statement_label("INSERT IGNORE INTO people VALUES (1)"),
-            "INSERT INTO people"
-        );
-        assert_eq!(
-            statement_label("DELETE FROM [dbo].[x] WHERE id = 1"),
-            "DELETE FROM [dbo].[x]"
-        );
-        assert_eq!(statement_label("delete dbo.x where id = 1"), "DELETE FROM dbo.x");
-        assert_eq!(statement_label("MERGE INTO x USING y ON 1 = 1"), "MERGE INTO x");
-        assert_eq!(statement_label("-- note\nCREATE TABLE t (a int)"), "CREATE TABLE t");
-        assert_eq!(statement_label("EXEC proc @a = 1"), "EXEC proc");
-        assert_eq!(
-            statement_label(&format!("UPDATE {} SET a = 1", "x".repeat(50)))
-                .chars()
-                .count(),
+            label(&format!("UPDATE {} SET a = 1", "x".repeat(50))).chars().count(),
             41
         );
     }

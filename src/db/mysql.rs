@@ -119,13 +119,15 @@ impl Conn {
     }
 
     pub async fn commit(&mut self) -> DbResult<()> {
+        self.simple("COMMIT").await?;
         self.in_transaction = false;
-        self.simple("COMMIT").await
+        Ok(())
     }
 
     pub async fn rollback(&mut self) -> DbResult<()> {
+        self.simple("ROLLBACK").await?;
         self.in_transaction = false;
-        self.simple("ROLLBACK").await
+        Ok(())
     }
 
     pub async fn simple(&mut self, sql: &str) -> DbResult<()> {
@@ -237,7 +239,7 @@ impl Conn {
                 if columns.is_empty() {
                     let label = ranges
                         .get(statement_index)
-                        .map(|r| statement_label(&sql[r.clone()]))
+                        .map(|r| statement_label(crate::config::Engine::MySql, &sql[r.clone()]))
                         .unwrap_or_else(|| "Statement".into());
                     let rows = result.affected_rows();
 
@@ -567,7 +569,7 @@ fn build_opts(request: &ConnectRequest) -> Opts {
     let connection = &request.connection;
     let database = request.database();
     let mut builder = OptsBuilder::default()
-        .ip_or_hostname(connection.host.clone())
+        .ip_or_hostname(connection.host_name().to_owned())
         .tcp_port(connection.port)
         .user(Some(connection.user.clone()))
         .pass(request.password.clone())

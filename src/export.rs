@@ -9,49 +9,53 @@ pub struct Selection<'a> {
     pub rows: Vec<Vec<Option<&'a str>>>,
 }
 
-fn quote_delimited(value: &str, delimiter: char) -> String {
-    if value.contains(delimiter) || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+fn push_cell(out: &mut String, value: &str, delimiter: char) {
+    if value.contains([delimiter, '"', '\n', '\r']) {
+        out.push('"');
+        out.push_str(&value.replace('"', "\"\""));
+        out.push('"');
     } else {
-        value.to_owned()
+        out.push_str(value);
     }
 }
 
-/// Tab-separated values, no header, NULL as empty.
-pub fn to_tsv(selection: &Selection) -> String {
-    selection
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|cell| quote_delimited(cell.unwrap_or(""), '\t'))
-                .collect::<Vec<_>>()
-                .join("\t")
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n")
+fn push_line<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>, delimiter: char) {
+    for (index, cell) in cells.enumerate() {
+        if index > 0 {
+            out.push(delimiter);
+        }
+
+        push_cell(out, cell, delimiter);
+    }
+}
+
+/// NULL is written as an empty cell.
+fn delimited(selection: &Selection, delimiter: char, header: bool) -> String {
+    let mut out = String::new();
+
+    if header {
+        push_line(&mut out, selection.columns.iter().map(|c| c.name.as_str()), delimiter);
+    }
+
+    for (index, row) in selection.rows.iter().enumerate() {
+        if header || index > 0 {
+            out.push_str("\r\n");
+        }
+
+        push_line(&mut out, row.iter().map(|cell| cell.unwrap_or("")), delimiter);
+    }
+
+    out
+}
+
+/// Tab-separated values, which paste into Excel.
+pub fn to_tsv(selection: &Selection, header: bool) -> String {
+    delimited(selection, '\t', header)
 }
 
 /// Comma-separated values with a header row.
 pub fn to_csv(selection: &Selection) -> String {
-    let header = selection
-        .columns
-        .iter()
-        .map(|c| quote_delimited(&c.name, ','))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut lines = vec![header];
-
-    for row in &selection.rows {
-        lines.push(
-            row.iter()
-                .map(|cell| quote_delimited(cell.unwrap_or(""), ','))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-
-    lines.join("\r\n")
+    delimited(selection, ',', true)
 }
 
 fn json_value(kind: ColKind, value: Option<&str>) -> serde_json::Value {
@@ -135,6 +139,26 @@ pub fn to_json(selection: &Selection) -> String {
     serde_json::to_string_pretty(&rows).unwrap_or_default()
 }
 
+/// `column = value` for a cell as shown, or its opposite. `None` when the
+/// cell holds only a preview of its value.
+pub fn cell_condition(engine: Engine, column: &ColumnMeta, value: Option<&str>, matches: bool) -> Option<String> {
+    let name = engine.quote_ident(&column.name);
+
+    match value {
+        None => Some(format!("{name} IS {}NULL", if matches { "" } else { "NOT " })),
+        Some(value) if is_cut(value) || matches!(column.kind, ColKind::Binary | ColKind::Json) => None,
+        Some(value) => {
+            let literal = sql_literal(engine, column.kind, Some(value));
+            Some(if matches {
+                format!("{name} = {literal}")
+            } else {
+                // `<>` alone would also hide the rows where it is NULL.
+                format!("({name} <> {literal} OR {name} IS NULL)")
+            })
+        }
+    }
+}
+
 fn sql_literal(engine: Engine, kind: ColKind, value: Option<&str>) -> String {
     let Some(value) = value else {
         return "NULL".to_owned();
@@ -153,12 +177,13 @@ fn sql_literal(engine: Engine, kind: ColKind, value: Option<&str>) -> String {
                 .strip_prefix("0x")
                 .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
 
-            if hex.is_some() {
-                return value.to_owned();
-            }
-
-            // The grid holds only a preview of long binary values.
-            return format!("NULL /* binary value not copied: {value} */");
+            return match (hex, engine) {
+                (Some(hex), Engine::Postgres) => format!("'\\x{hex}'"),
+                (Some(""), Engine::MySql) => "''".to_owned(),
+                (Some(_), _) => value.to_owned(),
+                // The grid holds only a preview of long binary values.
+                (None, _) => format!("NULL /* binary value not copied: {value} */"),
+            };
         }
         _ => {}
     }
@@ -184,22 +209,67 @@ fn sql_literal(engine: Engine, kind: ColKind, value: Option<&str>) -> String {
 
 /// The table a result came from, when the SQL is one plain single-table SELECT.
 pub fn source_table(engine: Engine, sql: &str) -> Option<String> {
+    single_table(engine, sql, |_| true).map(|name| name.to_string())
+}
+
+/// True when each result row is one row of `table` under its own column names,
+/// so a cell edit can go back to it. The text of a table tab can be changed to
+/// read another table, group rows, or rename a column to look like the key.
+pub fn shows_rows_of(engine: Engine, sql: &str, schema: &str, table: &str) -> bool {
+    use sqlparser::ast::{Expr, GroupByExpr, SelectItem};
+
+    let plain = |select: &sqlparser::ast::Select| {
+        select.distinct.is_none()
+            && matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty())
+            && select.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::Wildcard(_)
+                        | SelectItem::QualifiedWildcard(..)
+                        | SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                )
+            })
+    };
+    let Some(name) = single_table(engine, sql, plain) else {
+        return false;
+    };
+    let mut parts = name
+        .0
+        .iter()
+        .rev()
+        .map(|part| part.as_ident().map(|i| i.value.as_str()));
+
+    parts.next().flatten() == Some(table) && parts.next().is_none_or(|part| part == Some(schema))
+        // A third part names another database.
+        && parts.next().is_none()
+}
+
+fn single_table(
+    engine: Engine,
+    sql: &str,
+    accept: impl Fn(&sqlparser::ast::Select) -> bool,
+) -> Option<sqlparser::ast::ObjectName> {
     use sqlparser::ast::{SetExpr, Statement, TableFactor};
 
-    let statements = sqlparser::parser::Parser::parse_sql(&*crate::guard::dialect(engine), sql).ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
+    let mut statements = sqlparser::parser::Parser::parse_sql(&*crate::guard::dialect(engine), sql).ok()?;
+    let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
         return None;
     };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return None;
-    };
-    let [from] = select.from.as_slice() else {
+    let SetExpr::Select(mut select) = *query.body else {
         return None;
     };
 
-    match &from.relation {
-        TableFactor::Table { name, .. } if from.joins.is_empty() => Some(name.to_string()),
-        _ => None,
+    // A CTE can take the table's name.
+    if query.with.is_some() || select.from.len() != 1 || !accept(&select) {
+        return None;
+    }
+
+    match select.from.remove(0) {
+        from if !from.joins.is_empty() => None,
+        from => match from.relation {
+            TableFactor::Table { name, .. } => Some(name),
+            _ => None,
+        },
     }
 }
 
@@ -270,7 +340,9 @@ mod tests {
     #[test]
     fn tsv_quotes_tabs_and_quotes() {
         let columns = columns();
-        assert_eq!(to_tsv(&selection(&columns)), "1\t\"a\tb \"\"q\"\"\"\r\n2\t");
+        let selection = selection(&columns);
+        assert_eq!(to_tsv(&selection, false), "1\t\"a\tb \"\"q\"\"\"\r\n2\t");
+        assert!(to_tsv(&selection, true).starts_with("id\tname\r\n1\t"));
     }
 
     #[test]
@@ -356,6 +428,8 @@ mod tests {
         assert_eq!(sql_literal(Engine::Postgres, number.kind, Some("inf")), "'inf'");
         assert_eq!(sql_literal(Engine::Postgres, number.kind, Some("1.5")), "1.5");
         assert_eq!(sql_literal(Engine::SqlServer, binary.kind, Some("0xDEAD")), "0xDEAD");
+        assert_eq!(sql_literal(Engine::Postgres, binary.kind, Some("0xDEAD")), "'\\xDEAD'");
+        assert_eq!(sql_literal(Engine::MySql, binary.kind, Some("0x")), "''");
         let preview = crate::result::binary_preview(&[0u8; 40]);
         assert!(sql_literal(Engine::SqlServer, binary.kind, Some(&preview)).starts_with("NULL /*"));
         let long = "x".repeat(crate::result::CELL_CUT_BYTES + 10);
@@ -363,6 +437,20 @@ mod tests {
         let literal = sql_literal(Engine::Postgres, text.kind, Some(&cut));
         assert!(literal.ends_with("' /* cut at 4 KB */"));
         assert!(!literal.contains(CUT_MARK));
+    }
+
+    #[test]
+    fn cells_become_filter_conditions() {
+        let [id, name] = &columns()[..] else { unreachable!() };
+        let condition = |column, value, matches| cell_condition(Engine::Postgres, column, value, matches);
+        assert_eq!(condition(id, Some("7"), true).unwrap(), "\"id\" = 7");
+        assert_eq!(
+            condition(name, Some("O'B"), false).unwrap(),
+            "(\"name\" <> 'O''B' OR \"name\" IS NULL)"
+        );
+        assert_eq!(condition(name, None, true).unwrap(), "\"name\" IS NULL");
+        let long = "x".repeat(crate::result::CELL_CUT_BYTES + 1);
+        assert!(condition(name, Some(&crate::result::cut_long(&long)), true).is_none());
     }
 
     #[test]
@@ -392,6 +480,28 @@ mod tests {
         );
         assert!(source_table(Engine::Postgres, "select * from a join b on a.id = b.id").is_none());
         assert!(source_table(Engine::Postgres, "select 1; select 2").is_none());
+    }
+
+    #[test]
+    fn edits_only_go_back_to_the_table_that_was_read() {
+        let shows = |sql: &str| shows_rows_of(Engine::Postgres, sql, "public", "users");
+        assert!(shows("SELECT * FROM \"public\".\"users\" LIMIT 100"));
+        assert!(shows("SELECT id, u.name FROM users u WHERE id > 5 ORDER BY id"));
+
+        for sql in [
+            "SELECT * FROM public.orders",
+            "SELECT * FROM archive.users",
+            "SELECT * FROM other_db.public.users",
+            "SELECT manager_id AS id, name FROM users",
+            "SELECT DISTINCT id FROM users",
+            "SELECT id FROM users GROUP BY id",
+            "SELECT * FROM users JOIN orders ON true",
+            "SELECT * FROM users UNION ALL SELECT * FROM users",
+            "WITH users AS (SELECT * FROM orders) SELECT * FROM users",
+            "SELECT * FROM users; SELECT * FROM orders",
+        ] {
+            assert!(!shows(sql), "{sql}");
+        }
     }
 
     #[test]

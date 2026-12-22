@@ -17,12 +17,15 @@ use super::{
     mentions_transaction_control, statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
-use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
+use crate::result::{Capped, ColKind, ColumnMeta, cut_long, hex_preview};
 use crate::sqltext;
 
 /// How long to wait for a stopped query's last messages before giving up on
 /// the connection.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// SQLSTATE of any command sent to a failed transaction that is still open.
+const FAILED_TRANSACTION: &str = "25P02";
 
 pub struct Conn {
     client: Client,
@@ -42,7 +45,7 @@ impl Conn {
         let connection = &request.connection;
         let mut config = tokio_postgres::Config::new();
         config
-            .host(&connection.host)
+            .host(connection.host_name())
             .port(connection.port)
             .user(&connection.user)
             .application_name(APPLICATION_NAME)
@@ -137,13 +140,31 @@ impl Conn {
     }
 
     pub async fn commit(&mut self) -> DbResult<()> {
+        self.refuse_failed_commit().await?;
+        self.simple("COMMIT").await?;
         self.in_transaction = false;
-        self.simple("COMMIT").await
+        Ok(())
     }
 
     pub async fn rollback(&mut self) -> DbResult<()> {
+        self.simple("ROLLBACK").await?;
         self.in_transaction = false;
-        self.simple("ROLLBACK").await
+        Ok(())
+    }
+
+    /// The server answers COMMIT on a failed transaction by rolling back,
+    /// without an error. Say so instead of reporting a commit.
+    async fn refuse_failed_commit(&mut self) -> DbResult<()> {
+        match self.scalar("SELECT 1").await {
+            Err(error) if error.message.contains(FAILED_TRANSACTION) => {
+                self.rollback().await?;
+                Err(DbError::new(
+                    "An earlier error had already failed this transaction, so it was rolled back. Nothing was committed.",
+                ))
+            }
+            Err(error) if error.lost => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub async fn simple(&mut self, sql: &str) -> DbResult<()> {
@@ -211,8 +232,7 @@ impl Conn {
         match self.scalar("SELECT now() <> statement_timestamp()").await {
             Ok(value) => self.in_transaction = value.as_deref() == Some("t"),
             Err(error) => {
-                // 25P02: a failed transaction block is still open.
-                if error.message.contains("25P02") {
+                if error.message.contains(FAILED_TRANSACTION) {
                     self.in_transaction = true;
                 }
             }
@@ -240,7 +260,7 @@ impl Conn {
 
             let text = &sql[range.clone()];
             let first_line = sqltext::line_of(sql, range.start);
-            let verb = transaction_verb(text);
+            let verb = transaction_verb(Engine::Postgres, text);
 
             // Inside the user's transaction a failed or stopped statement
             // aborts the whole transaction; a savepoint keeps the rest of it.
@@ -268,7 +288,11 @@ impl Conn {
                 savepoint_open = false;
             }
 
-            let ended = self.run_one(text, &mut budget, sink, cancel).await;
+            let ended = if user_transaction && verb == Some(TxVerb::End) {
+                self.run_transaction_end(text, &mut budget, sink, cancel).await
+            } else {
+                self.run_one(text, &mut budget, sink, cancel).await
+            };
             self.forward_notices(sink);
 
             let lost = ended.as_ref().is_err_and(|e| e.lost) || self.client.is_closed();
@@ -323,6 +347,22 @@ impl Conn {
         }
 
         outcome
+    }
+
+    async fn run_transaction_end(
+        &mut self,
+        text: &str,
+        budget: &mut Budget,
+        sink: &mut Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> DbResult<Ended> {
+        let first = sqltext::strip_leading_comments(Engine::Postgres, text).get(..3);
+
+        if first.is_some_and(|w| w.eq_ignore_ascii_case("com") || w.eq_ignore_ascii_case("end")) {
+            self.refuse_failed_commit().await?;
+        }
+
+        self.run_one(text, budget, sink, cancel).await
     }
 
     async fn run_one(
@@ -413,7 +453,7 @@ impl Conn {
                 Some(Ok(SimpleQueryMessage::CommandComplete(count))) => match collector.take() {
                     Some(done) => budget.finish(done, sink, None),
                     None => sink(ExecEvent::Affected {
-                        statement: statement_label(text),
+                        statement: statement_label(Engine::Postgres, text),
                         rows: count,
                     }),
                 },
@@ -710,12 +750,7 @@ pub fn cell_text(value: &str, kind: ColKind) -> Cow<'_, str> {
             other => Cow::Borrowed(other),
         },
         ColKind::Binary => match value.strip_prefix("\\x") {
-            Some(hex) => {
-                let bytes: Vec<u8> = (0..hex.len() / 2)
-                    .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-                    .collect();
-                Cow::Owned(binary_preview(&bytes))
-            }
+            Some(hex) => Cow::Owned(hex_preview(hex)),
             None => cut_long(value),
         },
         _ => cut_long(value),

@@ -14,6 +14,9 @@ pub const RDS_BUNDLE_FILE: &str = "rds-global-bundle.pem";
 pub const RDS_BUNDLE_PEM: &str = include_str!("../assets/rds-global-bundle.pem");
 pub const DEFAULT_ROW_CAP: usize = 1_000;
 pub const MAX_ROW_CAP: usize = 50_000;
+pub const DEFAULT_TABLE_ROWS: usize = 100;
+/// Text sizes offered in Settings, in percent.
+pub const TEXT_SCALES: [u16; 5] = [90, 100, 110, 125, 150];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Engine {
@@ -177,8 +180,17 @@ impl Connection {
         Some(PathBuf::from(ca))
     }
 
+    /// The host to connect to: an IPv6 address without its URL brackets.
+    pub fn host_name(&self) -> &str {
+        let host = self.host.trim();
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+    }
+
     pub fn address(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        match self.host_name() {
+            host if host.contains(':') => format!("[{host}]:{}", self.port),
+            host => format!("{host}:{}", self.port),
+        }
     }
 }
 
@@ -206,7 +218,7 @@ pub struct ParsedUrl {
     pub tls_mode: TlsMode,
 }
 
-/// Parses `postgres://…`, `postgresql://…` and `mysql://…` URLs.
+/// Parses `postgres://…`, `mysql://…` and `sqlserver://…` URLs.
 pub fn parse_connection_url(text: &str) -> Result<ParsedUrl, String> {
     let url = url::Url::parse(text.trim()).map_err(|e| format!("Not a valid URL: {e}"))?;
     let engine = match url.scheme() {
@@ -214,7 +226,9 @@ pub fn parse_connection_url(text: &str) -> Result<ParsedUrl, String> {
         "mysql" | "mariadb" => Engine::MySql,
         "sqlserver" | "mssql" => Engine::SqlServer,
         other => {
-            return Err(format!("Unknown URL scheme \"{other}\". Use postgres:// or mysql://."));
+            return Err(format!(
+                "Unknown URL scheme \"{other}\". Use postgres://, mysql:// or sqlserver://."
+            ));
         }
     };
 
@@ -260,6 +274,10 @@ pub enum ThemeChoice {
 pub struct Settings {
     pub theme: ThemeChoice,
     pub row_cap: usize,
+    /// Rows a table tab asks for.
+    pub table_rows: usize,
+    /// Size of all text and controls, in percent.
+    pub text_scale: u16,
     pub last_connection: Option<String>,
     pub last_database: Option<String>,
 }
@@ -269,6 +287,8 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::System,
             row_cap: DEFAULT_ROW_CAP,
+            table_rows: DEFAULT_TABLE_ROWS,
+            text_scale: 100,
             last_connection: None,
             last_database: None,
         }
@@ -439,9 +459,17 @@ fn move_legacy_file(source: &Path, destination: &Path) -> io::Result<()> {
 
 fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_default(),
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|_| {
+            keep_unreadable_copy(path);
+            T::default()
+        }),
         Err(_) => T::default(),
     }
+}
+
+/// The app saves over a file it cannot parse: keep the user's text beside it.
+fn keep_unreadable_copy(path: &Path) {
+    let _ = fs::copy(path, path.with_extension("toml.bak"));
 }
 
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -493,9 +521,13 @@ fn read_connections(path: &Path) -> Result<Option<ConnectionsFile>, String> {
         Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
     };
 
-    toml::from_str(&text)
-        .map(Some)
-        .map_err(|_| format!("Could not parse {} as connection settings.", path.display()))
+    toml::from_str(&text).map(Some).map_err(|_| {
+        keep_unreadable_copy(path);
+        format!(
+            "Could not parse {} as connection settings. A copy was kept as .bak.",
+            path.display()
+        )
+    })
 }
 
 pub fn save_connections(dirs: &AppDirs, connections: &[Connection]) -> Result<(), String> {
@@ -508,6 +540,8 @@ pub fn save_connections(dirs: &AppDirs, connections: &[Connection]) -> Result<()
 pub fn load_settings(dirs: &AppDirs) -> Settings {
     let mut settings: Settings = read_toml(&dirs.settings_file());
     settings.row_cap = settings.row_cap.clamp(1, MAX_ROW_CAP);
+    settings.table_rows = settings.table_rows.clamp(1, MAX_ROW_CAP);
+    settings.text_scale = settings.text_scale.clamp(50, 300);
     settings
 }
 
@@ -571,6 +605,42 @@ mod tests {
         assert_eq!(parsed.engine, Engine::MySql);
         assert_eq!(parsed.port, 3307);
         assert_eq!(parsed.tls_mode, TlsMode::Off);
+    }
+
+    #[test]
+    fn ipv6_hosts_connect_without_brackets_and_show_with_them() {
+        let host = parse_connection_url("postgres://u@[::1]:5433/db").unwrap().host;
+
+        // Both the pasted form and a bare address, as saved by hand.
+        for host in [host.as_str(), "::1"] {
+            let connection = Connection {
+                host: host.into(),
+                port: 5433,
+                ..Default::default()
+            };
+            assert_eq!(connection.host_name(), "::1");
+            assert_eq!(connection.address(), "[::1]:5433");
+        }
+    }
+
+    #[test]
+    fn keeps_a_copy_of_files_it_cannot_parse() {
+        let temp = TestDir::new();
+        let dirs = temp.dirs();
+        fs::write(dirs.state_file(), "tabs = [ my unsaved work").unwrap();
+        fs::write(dirs.connections_file(), "not toml").unwrap();
+        assert_eq!(load_state(&dirs), SavedState::default());
+        assert!(load_connections(&dirs).is_err());
+        save_state(&dirs, &SavedState::default()).unwrap();
+        save_connections(&dirs, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(dirs.root.join("state.toml.bak")).unwrap(),
+            "tabs = [ my unsaved work"
+        );
+        assert_eq!(
+            fs::read_to_string(dirs.root.join("connections.toml.bak")).unwrap(),
+            "not toml"
+        );
     }
 
     #[test]

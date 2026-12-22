@@ -15,6 +15,47 @@ pub struct EditTarget {
     pub column_types: Vec<(String, String)>,
 }
 
+/// The rows a table tab shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableView {
+    pub limit: usize,
+    /// SQL conditions, all of which must hold.
+    pub filters: Vec<String>,
+    /// Column, and whether the order is descending.
+    pub sort: Option<(String, bool)>,
+}
+
+impl TableView {
+    /// The query for these rows of a table (its quoted name).
+    pub fn select(&self, engine: Engine, table: &str) -> String {
+        let limit = self.limit;
+        let mut sql = match engine {
+            Engine::SqlServer => format!("SELECT TOP ({limit}) * FROM {table}"),
+            _ => format!("SELECT * FROM {table}"),
+        };
+
+        if !self.filters.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&self.filters.join(" AND "));
+        }
+
+        if let Some((column, descending)) = &self.sort {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&engine.quote_ident(column));
+
+            if *descending {
+                sql.push_str(" DESC");
+            }
+        }
+
+        if engine != Engine::SqlServer {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        sql
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowEdit {
     Update {
@@ -78,12 +119,13 @@ impl<'a> Builder<'a> {
     }
 
     fn key_condition(&mut self, key: &[Option<String>]) -> String {
-        let columns = self.target.key_columns.clone();
-        columns
+        let target = self.target;
+        target
+            .key_columns
             .iter()
             .zip(key)
             .map(|(column, value)| {
-                let name = self.target.engine.quote_ident(column);
+                let name = target.engine.quote_ident(column);
 
                 match value {
                     Some(value) => format!("{name} = {}", self.bind(column, Some(value.clone()))),
@@ -203,6 +245,26 @@ mod tests {
                 ("note".into(), "text".into()),
             ],
         }
+    }
+
+    #[test]
+    fn table_views_filter_and_sort() {
+        let mut view = TableView {
+            limit: 5,
+            ..Default::default()
+        };
+        assert_eq!(view.select(Engine::MySql, "`t`"), "SELECT * FROM `t` LIMIT 5");
+        view.filters = vec!["[a] = 1".into(), "[b] IS NULL".into()];
+        view.sort = Some(("a]b".into(), true));
+        assert_eq!(
+            view.select(Engine::SqlServer, "[dbo].[t]"),
+            "SELECT TOP (5) * FROM [dbo].[t] WHERE [a] = 1 AND [b] IS NULL ORDER BY [a]]b] DESC"
+        );
+        view.filters.clear();
+        assert_eq!(
+            view.select(Engine::Postgres, "t"),
+            "SELECT * FROM t ORDER BY \"a]b\" DESC LIMIT 5"
+        );
     }
 
     #[test]

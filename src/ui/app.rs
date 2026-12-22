@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, APP_NAME, AppDirs, Connection, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
+use crate::config::{self, APP_NAME, AppDirs, Connection, Engine, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
 use crate::db::{ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, ServerInfo};
-use crate::editsql::EditTarget;
+use crate::editsql::{EditTarget, TableView};
 use crate::guard;
 use crate::history::History;
-use crate::result::{BYTE_BUDGET, Capped, ColKind, ColumnMeta, ResultTable};
+use crate::result::{BYTE_BUDGET, Capped, ColKind, ResultTable};
 use crate::secrets;
 use crate::sqltext;
 use crate::theme::Palette;
@@ -33,7 +33,6 @@ pub enum TabKind {
 }
 
 pub struct ResultView {
-    pub columns: Vec<ColumnMeta>,
     pub table: ResultTable,
     pub capped: Option<Capped>,
 }
@@ -88,9 +87,14 @@ pub struct Tab {
     pub grid: GridState,
     pub edit: Option<TableEdit>,
     pub edit_note: Option<String>,
+    pub view: TableView,
+    /// The query made from `view`; filters are offered while it is unchanged.
+    pub view_sql: String,
     /// The full value fetched for the side panel: (row, col, text).
     pub full_value: Option<(usize, usize, String)>,
     pub show_value_panel: bool,
+    /// The value panel's last text and how it is shown (indented JSON).
+    pub shown_value: (String, String),
     pub close_after_transaction: bool,
 }
 
@@ -102,6 +106,16 @@ impl Tab {
     /// Still opening its session: no query has reached the server yet.
     pub fn is_connecting(&self) -> bool {
         self.running.as_ref().is_some_and(|r| r.run_id == 0)
+    }
+
+    /// The table tab still runs the query made from its view.
+    pub fn view_unchanged(&self) -> bool {
+        !self.view_sql.is_empty() && self.editor.text == self.view_sql && self.last_sql == self.view_sql
+    }
+
+    /// Cell edits not sent to the server yet.
+    pub fn pending_edits(&self) -> usize {
+        self.edit.as_ref().map_or(0, TableEdit::pending)
     }
 
     pub fn result_bytes(&self) -> usize {
@@ -125,6 +139,7 @@ pub struct SchemaNode {
 #[derive(Default)]
 pub struct SchemaCache {
     pub databases: Vec<String>,
+    pub databases_error: Option<String>,
     pub schemas: Vec<SchemaNode>,
     pub loaded: bool,
     pub error: Option<String>,
@@ -136,6 +151,19 @@ impl SchemaCache {
     pub fn schema_mut(&mut self, name: &str) -> Option<&mut SchemaNode> {
         self.completion = None;
         self.schemas.iter_mut().find(|s| s.name == name)
+    }
+
+    /// The node for a schema, also before the schema list has arrived.
+    fn schema_or_new(&mut self, name: &str) -> &mut SchemaNode {
+        self.completion = None;
+        let index = self.schemas.iter().position(|s| s.name == name).unwrap_or_else(|| {
+            self.schemas.push(SchemaNode {
+                name: name.to_owned(),
+                ..Default::default()
+            });
+            self.schemas.len() - 1
+        });
+        &mut self.schemas[index]
     }
 
     pub fn columns_of(&self, schema: &str, table: &str) -> Option<&[ColumnInfo]> {
@@ -188,6 +216,8 @@ fn by_table(columns: Vec<ColumnInfo>) -> HashMap<String, Vec<ColumnInfo>> {
 
     map
 }
+
+const LOADING_COLUMNS: &str = "Loading columns…";
 
 /// Tree sessions kept open after switching away, so switching back is instant.
 const PARKED_METAS: usize = 3;
@@ -358,6 +388,7 @@ impl App {
             ThemeChoice::Dark => egui::ThemePreference::Dark,
         };
         ctx.set_theme(preference);
+        ctx.set_zoom_factor(f32::from(self.settings.text_scale) / 100.0);
     }
 
     pub fn save_settings(&self) {
@@ -372,6 +403,11 @@ impl App {
         self.update_probes();
     }
 
+    pub fn add_connection(&mut self) {
+        let form = super::connections::ConnectionForm::new_connection();
+        self.dialogs.push(Dialog::Connection(Box::new(form)));
+    }
+
     pub fn update_probes(&self) {
         let probes = self
             .connections
@@ -379,7 +415,7 @@ impl App {
             .filter(|c| c.probe_port && !c.host.is_empty())
             .map(|c| Probe {
                 key: c.id.clone(),
-                host: c.host.clone(),
+                host: c.host_name().to_owned(),
                 port: c.port,
             })
             .collect();
@@ -628,18 +664,23 @@ impl App {
     }
 
     pub fn load_schema(&mut self, schema: &str) {
-        let Some(session) = self.meta.as_ref().map(|m| m.session) else {
+        if let Some(session) = self.meta.as_ref().map(|m| m.session) {
+            self.load_schema_in(session, schema);
+        }
+    }
+
+    fn load_schema_in(&mut self, session: SessionId, schema: &str) {
+        let Some(cache) = self.cache_of_session(session) else {
             return;
         };
+        let node = cache.schema_or_new(schema);
 
-        if let Some(node) = self.cache_mut().and_then(|c| c.schema_mut(schema)) {
-            if node.objects.is_some() || node.loading {
-                return;
-            }
-
-            node.loading = true;
+        if node.loading || (node.objects.is_some() && node.columns.is_some()) {
+            return;
         }
 
+        node.loading = true;
+        node.error = None;
         self.worker.send(Command::LoadObjects {
             session,
             schema: schema.to_owned(),
@@ -648,6 +689,32 @@ impl App {
             session,
             schema: schema.to_owned(),
         });
+    }
+
+    /// Loads the columns a table tab needs for editing through the tree
+    /// session of its own connection and database, which may not be the
+    /// current one. Without such a session, activating the tab opens it.
+    fn load_columns_for(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        let TabKind::Table { schema, .. } = &tab.kind else {
+            return;
+        };
+
+        if tab.results.is_empty() || tab.edit.is_some() || tab.edit_note.as_deref() != Some(LOADING_COLUMNS) {
+            return;
+        }
+
+        let session = self
+            .meta
+            .iter()
+            .chain(&self.parked)
+            .find(|m| m.connection == tab.connection && m.database == tab.database)
+            .map(|m| m.session);
+
+        if let Some(session) = session {
+            let schema = schema.clone();
+            self.load_schema_in(session, &schema);
+        }
     }
 
     pub fn reconnect_meta(&mut self) {
@@ -663,15 +730,12 @@ impl App {
         let id = self.next_id();
         let connection = self.current.clone().unwrap_or_default();
         let database = self.current_database().unwrap_or_default();
-        let number = self.tabs.iter().filter(|t| t.kind == TabKind::Query).count() + 1;
-        self.tabs.push(new_tab(
-            id,
-            format!("query {number}"),
-            TabKind::Query,
-            connection,
-            database,
-            sql,
-        ));
+        let title = (1..)
+            .map(|n| format!("query {n}"))
+            .find(|title| self.tabs.iter().all(|t| t.title != *title))
+            .unwrap_or_default();
+        self.tabs
+            .push(new_tab(id, title, TabKind::Query, connection, database, sql));
         self.active = self.tabs.len() - 1;
         self.touch_active();
         self.save_state();
@@ -688,6 +752,14 @@ impl App {
             return;
         }
 
+        if tab.pending_edits() > 0 && !force {
+            self.dialogs.push(Dialog::DiscardEdits {
+                tab: tab.id,
+                count: tab.pending_edits(),
+            });
+            return;
+        }
+
         let tab = self.tabs.remove(index);
 
         if let Some(session) = tab.session {
@@ -697,12 +769,33 @@ impl App {
         self.apply_runs.retain(|_, id| *id != tab.id);
         self.value_requests.retain(|_, (id, _, _)| *id != tab.id);
 
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
+        if index < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
         }
 
-        self.touch_active();
+        // The tree follows the tab that is shown now.
+        self.activate(self.active);
         self.save_state();
+    }
+
+    /// Closes the other tabs, except those with work that would be lost.
+    pub fn close_other_tabs(&mut self, id: u64) {
+        let others: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != id && !t.in_transaction && !t.is_running() && t.pending_edits() == 0)
+            .map(|t| t.id)
+            .collect();
+
+        for other in others {
+            if let Some(index) = self.tab_index(other) {
+                self.close_tab(index, true);
+            }
+        }
+
+        if let Some(index) = self.tab_index(id) {
+            self.activate(index);
+        }
     }
 
     pub fn tab_index(&self, id: u64) -> Option<usize> {
@@ -733,6 +826,8 @@ impl App {
             self.remember(&connection, &database);
             self.open_meta(&conn, database);
         }
+
+        self.load_columns_for(index);
     }
 
     fn touch_active(&mut self) {
@@ -777,9 +872,11 @@ impl App {
         }
 
         let id = self.next_id();
-        let sql = self.select_sql(schema, table, 100);
-        self.tabs
-            .push(new_tab(id, table.to_owned(), kind, connection, database, sql.clone()));
+        let sql = self.select_sql(schema, table, self.settings.table_rows);
+        let mut tab = new_tab(id, table.to_owned(), kind, connection, database, sql.clone());
+        tab.view.limit = self.settings.table_rows;
+        tab.view_sql.clone_from(&sql);
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.touch_active();
         self.run_sql(sql, 1, false);
@@ -787,33 +884,49 @@ impl App {
     }
 
     pub fn select_sql(&self, schema: &str, table: &str, limit: usize) -> String {
-        let Some(connection) = self.current_connection() else {
-            return String::new();
-        };
-        let engine = connection.engine;
-        let name = if engine == config::Engine::MySql {
-            engine.quote_ident(table)
-        } else {
-            format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
-        };
-
-        match engine {
-            config::Engine::SqlServer => format!("SELECT TOP ({limit}) * FROM {name}"),
-            _ => format!("SELECT * FROM {name} LIMIT {limit}"),
-        }
+        self.current_connection().map_or_else(String::new, |c| {
+            let view = TableView {
+                limit,
+                ..Default::default()
+            };
+            view.select(c.engine, &qualified_name(c.engine, schema, table))
+        })
     }
 
-    pub fn qualified_name(&self, schema: &str, table: &str) -> String {
-        let Some(connection) = self.current_connection() else {
-            return table.to_owned();
+    /// Runs a table tab again with changed filters or order.
+    pub fn change_table_view(&mut self, index: usize, change: impl FnOnce(&mut TableView)) {
+        let tab = &self.tabs[index];
+        let TabKind::Table { schema, table } = &tab.kind else {
+            return;
         };
-        let engine = connection.engine;
+        let Some(engine) = self.connection(&tab.connection).map(|c| c.engine) else {
+            return;
+        };
 
-        if engine == config::Engine::MySql {
-            engine.quote_ident(table)
-        } else {
-            format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+        let name = qualified_name(engine, schema, table);
+
+        if tab.is_running() || self.refuse_with_pending_edits(index) {
+            return;
         }
+
+        let tab = &mut self.tabs[index];
+        change(&mut tab.view);
+        let sql = tab.view.select(engine, &name);
+        tab.editor.set_text(sql.clone());
+        tab.view_sql.clone_from(&sql);
+        self.active = index;
+        self.run_sql(sql, 1, false);
+    }
+
+    /// A new run replaces the rows that pending edits belong to.
+    fn refuse_with_pending_edits(&mut self, index: usize) -> bool {
+        let pending = self.tabs[index].pending_edits() > 0;
+
+        if pending {
+            self.toasts.show("Apply or revert your changes first");
+        }
+
+        pending
     }
 
     // ----- Running -----
@@ -866,9 +979,20 @@ impl App {
         let Some(connection) = self.connection(&tab.connection).cloned() else {
             return;
         };
-        let tab_id = tab.id;
+        let (tab_id, in_transaction) = (tab.id, tab.in_transaction);
+
+        if self.refuse_with_pending_edits(self.active) {
+            return;
+        }
 
         if connection.read_only {
+            // The connection became read-only while this transaction was open:
+            // a read-only run cannot start inside it.
+            if in_transaction {
+                self.toasts.show("Commit or roll back the open transaction first");
+                return;
+            }
+
             if let Err(reason) = guard::check_read_only(connection.engine, &sql) {
                 let tab = self.active_tab_mut().unwrap();
                 tab.error = Some(DbError::new(reason));
@@ -938,19 +1062,17 @@ impl App {
 
     fn send_run(&mut self, index: usize, sql: String, first_line: u32) {
         let run_id = self.next_id();
-        let row_cap = self.settings.row_cap;
+        // A table tab's own query names its limit; do not cut it shorter.
+        let row_cap = match self.tabs[index].kind {
+            TabKind::Table { .. } => self.settings.row_cap.max(self.tabs[index].view.limit),
+            TabKind::Query => self.settings.row_cap,
+        };
         let connection = self.connection(&self.tabs[index].connection);
         let read_only = connection.is_none_or(|c| c.read_only);
         let engine = connection.map(|c| c.engine);
         let tab = &mut self.tabs[index];
         let Some(session) = tab.session else {
             return;
-        };
-
-        let row_cap = match tab.kind {
-            // A table tab shows the first 100 rows.
-            TabKind::Table { .. } => 100,
-            TabKind::Query => row_cap,
         };
 
         tab.results.clear();
@@ -962,6 +1084,9 @@ impl App {
         tab.evicted = false;
         tab.grid.reset();
         tab.full_value = None;
+        // Edits address rows by position: they do not survive new rows.
+        tab.edit = None;
+        tab.edit_note = None;
         tab.run_first_line = first_line;
         tab.last_sql.clone_from(&sql);
         tab.source_table = match &tab.kind {
@@ -1065,6 +1190,7 @@ impl App {
             .cache_for(&connection_id, &database)
             .and_then(|c| c.columns_of(&schema, &table))
             .map(<[ColumnInfo]>::to_vec);
+        let reads_table = crate::export::shows_rows_of(connection.engine, &self.tabs[index].last_sql, &schema, &table);
         let is_view = self
             .cache_for(&connection_id, &database)
             .and_then(|c| c.schemas.iter().find(|s| s.name == schema))
@@ -1085,8 +1211,13 @@ impl App {
             return;
         }
 
+        if !reads_table {
+            tab.edit_note = Some("Read-only: the query was changed".into());
+            return;
+        }
+
         let Some(columns) = columns else {
-            tab.edit_note = Some("Loading columns…".into());
+            tab.edit_note = Some(LOADING_COLUMNS.into());
             return;
         };
 
@@ -1103,7 +1234,7 @@ impl App {
 
         let key_cols: Option<Vec<usize>> = keys
             .iter()
-            .map(|k| result.columns.iter().position(|c| c.name == k.name))
+            .map(|k| result.table.columns.iter().position(|c| c.name == k.name))
             .collect();
 
         let Some(key_cols) = key_cols else {
@@ -1111,12 +1242,12 @@ impl App {
             return;
         };
 
-        let editable_cols = result.columns.iter().map(|c| c.kind != ColKind::Binary).collect();
+        let editable_cols = result.table.columns.iter().map(|c| c.kind != ColKind::Binary).collect();
         tab.edit_note = None;
         tab.edit = Some(TableEdit {
             target: EditTarget {
                 engine: connection.engine,
-                schema: if connection.engine == config::Engine::MySql {
+                schema: if connection.engine == Engine::MySql {
                     String::new()
                 } else {
                     schema
@@ -1179,7 +1310,7 @@ impl App {
             .iter()
             .map(|c| result.table.get(row, *c).map(str::to_owned))
             .collect();
-        let column = result.columns[col].name.clone();
+        let column = result.table.columns[col].name.clone();
         let statement = crate::editsql::fetch_value_statement(&edit.target, &column, &key);
         let request_id = self.next_id();
         self.value_requests.insert(request_id, (tab_id, row, col));
@@ -1227,6 +1358,7 @@ impl App {
                 session,
                 action,
                 result,
+                in_transaction,
             } => {
                 let toast = match (&result, action) {
                     (Ok(()), TxAction::Commit) => "Committed".to_owned(),
@@ -1238,7 +1370,7 @@ impl App {
 
                 if let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) {
                     let tab = &mut self.tabs[index];
-                    tab.in_transaction = false;
+                    tab.in_transaction = in_transaction;
 
                     match result {
                         Ok(()) if tab.close_after_transaction => close = Some(index),
@@ -1257,10 +1389,14 @@ impl App {
                 self.toasts.show(toast);
             }
             Event::Databases { session, result } => {
-                if let Ok(databases) = result
-                    && let Some(cache) = self.cache_of_session(session)
-                {
-                    cache.databases = databases;
+                if let Some(cache) = self.cache_of_session(session) {
+                    match result {
+                        Ok(databases) => {
+                            cache.databases = databases;
+                            cache.databases_error = None;
+                        }
+                        Err(error) => cache.databases_error = Some(error.message),
+                    }
                 }
             }
             Event::Schemas { session, result } => self.on_schemas(session, result),
@@ -1283,28 +1419,39 @@ impl App {
                 schema,
                 result,
             } => {
-                let Some(cache) = self.cache_of_session(session) else {
+                let Some(meta) = self.meta.iter().chain(&self.parked).find(|m| m.session == session) else {
                     return;
                 };
+                let (connection, database) = (meta.connection.clone(), meta.database.clone());
+                let Some(node) = self.cache_of_session(session).and_then(|c| c.schema_mut(&schema)) else {
+                    return;
+                };
+                let failed = result.is_err();
 
-                if let Some(node) = cache.schema_mut(&schema)
-                    && let Ok(columns) = result
-                {
-                    node.columns = Some(by_table(columns));
+                match result {
+                    Ok(columns) => node.columns = Some(by_table(columns)),
+                    Err(error) => node.error = Some(error.message),
                 }
 
-                // Table tabs waiting for columns can now offer editing.
-                let waiting: Vec<usize> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| {
-                        matches!(&t.kind, TabKind::Table { schema: s, .. } if *s == schema)
-                            && t.edit.is_none()
-                            && !t.results.is_empty()
+                // Table tabs waiting for these columns can now offer editing.
+                let waiting: Vec<usize> = (0..self.tabs.len())
+                    .filter(|index| {
+                        let tab = &self.tabs[*index];
+                        matches!(&tab.kind, TabKind::Table { schema: s, .. } if *s == schema)
+                            && tab.connection == connection
+                            && tab.database == database
+                            && tab.edit_note.as_deref() == Some(LOADING_COLUMNS)
+                            && !tab.results.is_empty()
                     })
-                    .map(|(i, _)| i)
                     .collect();
+
+                if failed {
+                    for index in waiting {
+                        self.tabs[index].edit_note = Some("Read-only: the columns could not be loaded".into());
+                    }
+
+                    return;
+                }
 
                 for index in waiting {
                     self.prepare_table_edit(index);
@@ -1506,8 +1653,7 @@ impl App {
 
         match event {
             ExecEvent::ResultStarted { columns } => tab.results.push(ResultView {
-                table: ResultTable::new(columns.clone()),
-                columns,
+                table: ResultTable::new(columns),
                 capped: None,
             }),
             ExecEvent::Rows(batch) => {
@@ -1581,10 +1727,6 @@ impl App {
                 affected,
             });
 
-            if tab.results.is_empty() && !tab.messages.is_empty() {
-                tab.active_result = 0;
-            }
-
             match result {
                 Ok(()) => {
                     if tab.results.is_empty() && tab.messages.is_empty() {
@@ -1594,10 +1736,6 @@ impl App {
                 Err(error) if error.is_cancelled() => {
                     tab.messages
                         .push("Cancelled. The query was stopped on the server.".into());
-
-                    if tab.results.is_empty() {
-                        tab.active_result = 0;
-                    }
                 }
                 Err(error) => {
                     tab.editor.error_line = error.line.map(|line| line + tab.run_first_line - 1);
@@ -1622,16 +1760,7 @@ impl App {
         if matches!(self.tabs[index].kind, TabKind::Table { .. }) && ok {
             self.prepare_table_edit(index);
 
-            if self.tabs[index].edit.is_none()
-                && self.tabs[index].edit_note.as_deref() == Some("Loading columns…")
-                && let TabKind::Table { schema, .. } = self.tabs[index].kind.clone()
-            {
-                if let Some(node) = self.cache_mut().and_then(|c| c.schema_mut(&schema)) {
-                    node.expanded = true;
-                }
-
-                self.load_schema(&schema);
-            }
+            self.load_columns_for(index);
         }
     }
 
@@ -1649,7 +1778,7 @@ impl App {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(i, t)| *i != self.active && t.result_bytes() > 0 && !t.is_running())
+                .filter(|(i, t)| *i != self.active && t.result_bytes() > 0 && !t.is_running() && t.pending_edits() == 0)
                 .min_by_key(|(_, t)| t.last_viewed)
                 .map(|(i, _)| i);
 
@@ -1683,7 +1812,13 @@ impl App {
                     database: Some(t.database.clone()).filter(|d| !d.is_empty()),
                 })
                 .collect(),
-            active_tab: self.active,
+            // Counted among the tabs that are saved.
+            active_tab: self
+                .tabs
+                .iter()
+                .take(self.active)
+                .filter(|t| t.kind == TabKind::Query)
+                .count(),
         };
         let _ = config::save_state(&self.dirs, &state);
     }
@@ -1726,6 +1861,14 @@ impl App {
     }
 }
 
+pub fn qualified_name(engine: Engine, schema: &str, table: &str) -> String {
+    match engine {
+        // The tree shows one database, which the tab is connected to.
+        Engine::MySql => engine.quote_ident(table),
+        _ => format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table)),
+    }
+}
+
 fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: String, sql: String) -> Tab {
     Tab {
         id,
@@ -1753,8 +1896,11 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
         grid: GridState::default(),
         edit: None,
         edit_note: None,
+        view: TableView::default(),
+        view_sql: String::new(),
         full_value: None,
         show_value_panel: false,
+        shown_value: Default::default(),
         close_after_transaction: false,
     }
 }
@@ -1804,6 +1950,172 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Command::LoadDatabases { session: id }) if id == session));
         assert!(matches!(commands.try_recv(), Ok(Command::LoadSchemas { session: id }) if id == session));
         assert!(commands.try_recv().is_err());
+    }
+
+    /// An app with one writable connection and a loaded `public.users` tab.
+    fn app_with_table(temp: &TestDir) -> (App, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, temp.dirs());
+        let (worker, commands) = WorkerHandle::for_test();
+        app.worker = worker;
+        let connection = Connection {
+            name: "Test".into(),
+            engine: Engine::Postgres,
+            read_only: false,
+            ..Connection::default()
+        };
+        let id = connection.id.clone();
+        app.connections = vec![connection];
+        app.current = Some(id.clone());
+        app.meta = Some(Meta {
+            session: app.next_id(),
+            connection: id.clone(),
+            database: "db".into(),
+            state: SessionState::Ready,
+            info: None,
+        });
+        let column = |name: &str, primary_key: bool| ColumnInfo {
+            table: "users".into(),
+            name: name.into(),
+            type_name: "text".into(),
+            nullable: !primary_key,
+            primary_key,
+        };
+        let columns = by_table(vec![column("id", true), column("name", false)]);
+        app.caches.insert(
+            (id, "db".into()),
+            SchemaCache {
+                loaded: true,
+                schemas: vec![SchemaNode {
+                    name: "public".into(),
+                    objects: Some(Vec::new()),
+                    columns: Some(columns),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        app.tabs.clear();
+        app.open_table("public", "users");
+        finish_run(&mut app);
+        (app, commands)
+    }
+
+    /// Answers the active tab's run with one row.
+    fn finish_run(app: &mut App) {
+        let session = app.active_tab().unwrap().session.unwrap();
+        app.on_opened(
+            session,
+            Ok(ServerInfo {
+                product: "Test database".into(),
+                elapsed: Duration::ZERO,
+                database: "db".into(),
+            }),
+            None,
+        );
+        // Opening the session starts the run that waited for it.
+        let run_id = app.active_tab().unwrap().running.as_ref().unwrap().run_id;
+        let columns = ["id", "name"].map(|name| crate::result::ColumnMeta {
+            name: name.into(),
+            type_name: "text".into(),
+            kind: ColKind::Text,
+        });
+        let mut rows = ResultTable::new(columns.to_vec());
+        rows.push_row([Some("1"), Some("Zoë")]);
+        app.on_exec(
+            session,
+            run_id,
+            ExecEvent::ResultStarted {
+                columns: columns.to_vec(),
+            },
+        );
+        app.on_exec(session, run_id, ExecEvent::Rows(rows));
+        app.on_finished(session, run_id, Ok(()), Duration::ZERO, false);
+    }
+
+    fn change_name(app: &mut App) {
+        let tab = app.active_tab_mut().unwrap();
+        let table = &tab.results[0].table;
+        tab.edit.as_mut().unwrap().set(table, 0, 1, Some("Bob".into()));
+    }
+
+    #[test]
+    fn pending_edits_are_never_lost_or_moved_to_other_rows() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        change_name(&mut app);
+
+        // Neither a run nor a new order replaces the rows under the edits.
+        let sql = app.active_tab().unwrap().view_sql.clone();
+        app.run_sql(sql.clone(), 1, false);
+        app.change_table_view(0, |view| view.sort = Some(("name".into(), true)));
+        let tab = app.active_tab().unwrap();
+        assert!(!tab.is_running());
+        assert_eq!((tab.pending_edits(), &tab.view_sql), (1, &sql));
+
+        // Closing asks first.
+        app.close_tab(0, false);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(matches!(app.dialogs.pop(), Some(Dialog::DiscardEdits { count: 1, .. })));
+
+        // After Revert, a run starts without the old edit state.
+        app.active_tab_mut().unwrap().edit.as_mut().unwrap().clear();
+        app.change_table_view(0, |view| view.sort = Some(("name".into(), true)));
+        assert!(app.active_tab().unwrap().is_running());
+        assert!(app.active_tab().unwrap().edit.is_none());
+        finish_run(&mut app);
+        let tab = app.active_tab().unwrap();
+        assert!(tab.edit.is_some() && tab.view_unchanged());
+        assert!(tab.view_sql.ends_with("ORDER BY \"name\" DESC LIMIT 100"));
+    }
+
+    #[test]
+    fn a_table_tab_that_reads_something_else_is_not_editable() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        assert!(app.active_tab().unwrap().edit.is_some());
+
+        app.run_sql("SELECT * FROM public.customers".into(), 1, false);
+        finish_run(&mut app);
+        let tab = app.active_tab().unwrap();
+        assert!(tab.edit.is_none());
+        assert!(tab.edit_note.as_deref().unwrap().contains("query was changed"));
+    }
+
+    #[test]
+    fn closing_and_saving_tabs_keeps_the_active_one() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        app.new_query_tab("SELECT 1".into());
+        app.new_query_tab("SELECT 2".into());
+        // The table tab is not saved, so the third tab is the second saved one.
+        app.save_state();
+        assert_eq!(config::load_state(&app.dirs).active_tab, 1);
+
+        app.close_tab(0, false);
+        assert_eq!(app.active_tab().unwrap().editor.text, "SELECT 2");
+        app.close_tab(0, false);
+        app.new_query_tab(String::new());
+        let titles: Vec<&str> = app.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["query 2", "query 1"]);
+    }
+
+    #[test]
+    fn a_refused_commit_leaves_the_transaction_open() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let session = app.active_tab().unwrap().session.unwrap();
+        app.active_tab_mut().unwrap().in_transaction = true;
+
+        for still_open in [true, false] {
+            app.handle_event(Event::TransactionEnded {
+                session,
+                action: TxAction::Commit,
+                result: Err(DbError::new("refused")),
+                in_transaction: still_open,
+            });
+            assert_eq!(app.active_tab().unwrap().in_transaction, still_open);
+        }
     }
 
     #[test]

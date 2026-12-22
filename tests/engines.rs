@@ -79,7 +79,7 @@ const MYSQL_DIALECT: Dialect = Dialect {
     typed_begin: "START TRANSACTION",
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn sql_server() {
     let Some(base) = request(MSSQL) else {
         return;
@@ -104,7 +104,7 @@ async fn sql_server() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn postgres() {
     let Some(base) = request(PG) else {
         return;
@@ -116,11 +116,12 @@ async fn postgres() {
 
     exercise(&PG_DIALECT, &base).await;
     postgres_read_only(&base).await;
+    postgres_failed_commit(&base).await;
 
     run(&mut admin, "DROP SCHEMA IF EXISTS jbdb_scratch CASCADE").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn mysql() {
     let Some(base) = request(MYSQL) else {
         return;
@@ -362,6 +363,7 @@ async fn exercise(dialect: &Dialect, request: &dbfinch::db::ConnectRequest) {
 
     // Edits applied in one transaction.
     edits(dialect, &mut client, &mut other).await;
+    copied_inserts_run(dialect, &mut client).await;
 
     client.close().await;
     other.close().await;
@@ -701,7 +703,127 @@ async fn sql_server_extras(request: &dbfinch::db::ConnectRequest) {
         Some("12345678901234567890123456789012345678")
     );
     assert_eq!(numbers.cell(0, 0, 1).as_deref(), Some("-0.005"));
+
+    // A temp table outlives the statement that creates it, across runs too.
+    let temp = run(
+        &mut client,
+        "CREATE TABLE #kept (a int); INSERT INTO #kept VALUES (7); SELECT a FROM #kept",
+    )
+    .await;
+    assert_eq!(temp.cell(0, 0, 0).as_deref(), Some("7"));
+    assert_eq!(
+        scalar(&mut client, "SELECT a FROM #kept").await.as_deref(),
+        Some("7"),
+        "temp table kept between runs"
+    );
+    let ddl = run(&mut client, "ALTER TABLE #kept ADD b int; DROP TABLE #kept").await;
+    assert_eq!(ddl.affected.len(), 2, "{:?}", ddl.affected);
+
+    // `datetime` ticks are 1/300 s; the text must round-trip to the same tick.
+    for text in [
+        "2026-01-02 03:04:05.003",
+        "2026-01-02 23:59:59.997",
+        "2026-01-02 03:04:05.01",
+    ] {
+        assert_eq!(
+            scalar(&mut client, &format!("SELECT CAST('{text}' AS datetime)"))
+                .await
+                .as_deref(),
+            Some(text)
+        );
+    }
+
     client.close().await;
+}
+
+/// COMMIT on a transaction the server already aborted rolls back: that is a
+/// failure to report, not a success.
+async fn postgres_failed_commit(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    client.begin().await.expect("begin");
+    run(
+        &mut client,
+        "INSERT INTO jbdb_scratch.people (id, name) VALUES (40, 'Lost')",
+    )
+    .await;
+    // The first error is undone on its own; the second aborts the transaction.
+    for (sql, usable) in [
+        ("DO $$ BEGIN RAISE EXCEPTION 'stop'; END $$", true),
+        ("ROLLBACK TO SAVEPOINT missing", false),
+    ] {
+        let failed = run_with(&mut client, sql, ExecOptions::default(), &CancellationToken::new()).await;
+        assert!(failed.1.is_err(), "{sql}");
+        let next = run_with(
+            &mut client,
+            "SELECT 1",
+            ExecOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(next.1.is_ok(), usable, "after {sql}");
+    }
+
+    assert!(client.in_transaction(), "the aborted transaction is still open");
+    let error = client.commit().await.expect_err("nothing was committed");
+    assert!(error.message.contains("rolled back"), "{}", error.message);
+    assert!(!client.in_transaction());
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM jbdb_scratch.people WHERE id = 40")
+            .await
+            .as_deref(),
+        Some("0")
+    );
+    client.close().await;
+}
+
+/// "Copy as INSERT" text runs on the engine it was copied from.
+async fn copied_inserts_run(dialect: &Dialect, client: &mut DbClient) {
+    use dbfinch::export::{Selection, to_insert};
+
+    let prefix = dialect.prefix;
+    let (binary, flag) = match dialect.engine {
+        Engine::SqlServer => ("varbinary(20)", "bit"),
+        Engine::Postgres => ("bytea", "boolean"),
+        Engine::MySql => ("varbinary(20)", "boolean"),
+    };
+    run(
+        client,
+        &format!("CREATE TABLE {prefix}copies (id int, note varchar(40), raw {binary}, flag {flag})"),
+    )
+    .await;
+    let columns: Vec<_> = run(client, &format!("SELECT * FROM {prefix}copies")).await.results[0]
+        .columns
+        .clone();
+    let flag_text = if dialect.engine == Engine::Postgres {
+        "true"
+    } else {
+        "1"
+    };
+    let rows = vec![
+        vec![Some("1"), Some("O'Brien \\ x"), Some("0xDEAD"), Some(flag_text)],
+        vec![Some("2"), Some(""), Some("0x"), None],
+    ];
+    let sql = to_insert(
+        &Selection {
+            columns: columns.iter().collect(),
+            rows: rows.clone(),
+        },
+        dialect.engine,
+        &format!("{prefix}copies"),
+    );
+    run(client, &sql).await;
+    let back = run(client, &format!("SELECT * FROM {prefix}copies ORDER BY id")).await;
+
+    for (r, row) in rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            assert_eq!(
+                back.results[0].table.get(r, c),
+                *cell,
+                "{:?} {r},{c}: {sql}",
+                dialect.engine
+            );
+        }
+    }
 }
 
 async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
