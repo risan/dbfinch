@@ -25,6 +25,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/editsql.rs` |
 | Theme and shared controls | `src/theme.rs`, `src/ui/widgets.rs`, `src/ui/titlebar.rs` |
+| Logo and homepage | `assets/logo.svg`, `site/` |
 
 - The worker owns database clients and serializes commands per session. Keep database work off the UI thread. Match results to their session and run IDs, and check transaction state after cancellation, timeouts, and reconnects. An interrupted write may have reached the server. Reconnecting must never replay it automatically.
 - Keep the client read-only guard in `src/guard.rs` fail-closed and preserve the server-side read-only handling for PostgreSQL and MySQL. Database permissions are the enforcement boundary. Keep table edits parameterized and scoped by primary key, with the existing affected-row checks.
@@ -36,6 +37,10 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 Warn the user before using `scripts\drive.ps1`. It takes foreground focus and sends real keyboard and mouse input to the desktop. Run smoke tests with a disposable `DBFINCH_CONFIG_DIR` (or `-ConfigDir` for `drive.ps1`) and local fixtures. Keep screenshots free of private data. `scripts\measure.ps1` measures startup and idle resource use and can take a screenshot.
 
 Prefer headless tests for automated verification. Temporary Windows desktops can fail to initialize DBFinch with error `0xc0000142`. Measure startup and idle resource use in a normal interactive Windows session and warn the user before launching DBFinch there.
+
+## Homepage
+
+`site/public` is a static page with no build step, served at https://dbfinch.risanb.com by an assets-only Cloudflare Worker (`site/cloudflare.config.ts`). From `site`, run `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. If the `cf` profile can reach more than one account, put `CLOUDFLARE_ACCOUNT_ID` for the account that holds the domain in `site/.env`, which Git ignores. Screenshots must show invented data only, and the copy must match what the latest release does.
 
 ## Release checklist
 
