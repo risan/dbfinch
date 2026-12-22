@@ -40,7 +40,7 @@ Prefer headless tests for automated verification. Temporary Windows desktops can
 
 ## Homepage
 
-`site/public` is a static page with no build step, served at https://dbfinch.risanb.com by an assets-only Cloudflare Worker (`site/cloudflare.config.ts`). From `site`, run `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. If the `cf` profile can reach more than one account, put `CLOUDFLARE_ACCOUNT_ID` for the account that holds the domain in `site/.env`, which Git ignores. Screenshots must show invented data only, and the copy must match what the latest release does.
+`site/public` is a static page with no build step, served at https://dbfinch.risanb.com by an assets-only Cloudflare Worker (`site/cloudflare.config.ts`). From `site`, run `npm ci`, then `npm run check` for a dry run and `npm run deploy` to publish. If the `cf` profile can reach more than one account, put `CLOUDFLARE_ACCOUNT_ID` for the account that holds the domain in `site/.env`, which Git ignores. `demo.js` plays four scenes on a drawing of the app, so update its wording and colors when the app changes. `finch.js` holds the hand-drawn bird. Show invented data only, and keep the copy true for the latest release.
 
 ## Release checklist
 

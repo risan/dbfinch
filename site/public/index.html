@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DBFinch: a free SQL client for Windows</title>
-<meta name="description" content="DBFinch is a small, fast SQL client for Windows. Browse tables, run queries and edit rows in SQL Server, PostgreSQL and MySQL. Free, open source, one file.">
+<title>DBFinch: a small, free SQL client for Windows</title>
+<meta name="description" content="DBFinch is a small, free SQL client for Windows. Open tables, run queries and change rows in SQL Server, PostgreSQL and MySQL. One file, nothing to install.">
 <link rel="canonical" href="https://dbfinch.risanb.com/">
-<meta name="theme-color" content="#ffc42e">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101a2b" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="preload" href="/fonts/gabarito.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ysabeau.woff2" as="font" type="font/woff2" crossorigin>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="DBFinch">
 <meta property="og:url" content="https://dbfinch.risanb.com/">
-<meta property="og:title" content="DBFinch: a free SQL client for Windows">
-<meta property="og:description" content="Browse tables, run queries and edit rows in SQL Server, PostgreSQL and MySQL. Small, fast and open source.">
+<meta property="og:title" content="DBFinch: a small, free SQL client for Windows">
+<meta property="og:description" content="Open tables, run queries and change rows in SQL Server, PostgreSQL and MySQL. One file, nothing to install.">
 <meta property="og:image" content="https://dbfinch.risanb.com/img/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The DBFinch logo, a finch carrying a database, next to the app running a query">
+<meta property="og:image:alt" content="A goldfinch perched on the DBFinch window">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
@@ -30,9 +30,11 @@
   "name": "DBFinch",
   "url": "https://dbfinch.risanb.com/",
   "image": "https://dbfinch.risanb.com/img/og.png",
-  "description": "A small, fast SQL client for Windows. Browse tables, run queries and edit rows in SQL Server, PostgreSQL and MySQL.",
+  "screenshot": "https://dbfinch.risanb.com/img/screenshot.webp",
+  "description": "A small, free SQL client for Windows. Open tables, run queries and change rows in SQL Server, PostgreSQL and MySQL.",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "Windows 10, Windows 11",
+  "operatingSystem": "Windows",
+  "softwareVersion": "0.2.0",
   "downloadUrl": "https://github.com/risan/dbfinch/releases/latest/download/dbfinch.exe",
   "license": "https://github.com/risan/dbfinch/blob/main/LICENSE",
   "sameAs": "https://github.com/risan/dbfinch",
@@ -40,113 +42,63 @@
 }
 </script>
 <link rel="stylesheet" href="/site.css">
-<script src="/site.js" defer></script>
+<script src="/finch.js" defer></script>
+<script src="/demo.js" defer></script>
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
+<header class="page">
+  <a class="brand" href="/"><img src="/favicon.svg" width="28" height="28" alt="">DBFinch</a>
+  <a href="https://github.com/risan/dbfinch">Source on GitHub</a>
+</header>
 
-<div class="hero">
-  <header class="wrap bar">
-    <a class="brand" href="/" aria-label="DBFinch home"><img src="/favicon.svg" width="36" height="36" alt="">DBFinch</a>
-    <nav aria-label="Main">
-      <a href="#start">Get started</a>
-      <a href="#questions">Questions</a>
-      <a href="https://github.com/risan/dbfinch">GitHub</a>
-    </nav>
-  </header>
+<main>
+  <section class="page intro">
+    <h1>A small SQL client for Windows</h1>
+    <p>Connect to SQL Server, PostgreSQL or MySQL. Open tables, run queries, change rows. It’s one 15 MB file, and it’s free.</p>
+    <p class="get">
+      <a class="button" href="https://github.com/risan/dbfinch/releases/latest/download/dbfinch.exe">Download for Windows</a>
+      <a href="#first">Windows may warn you. Here’s why.</a>
+    </p>
+  </section>
 
-  <main id="main" class="wrap intro">
-    <h1>The small, quick SQL client for Windows</h1>
-    <div class="pitch">
-      <p>Open SQL Server, PostgreSQL and MySQL in one tidy window. Browse tables, run queries and fix a row, then get on with your day.</p>
-      <p class="actions">
-        <a class="button" href="https://github.com/risan/dbfinch/releases/latest/download/dbfinch.exe">Download for Windows</a>
-        <span>Free and open source.<br>One 15 MB file, no installer.</span>
-      </p>
+  <section class="page show" aria-label="What it does">
+    <div class="stage">
+      <div id="finch" aria-hidden="true"></div>
+      <div id="app" aria-hidden="true"><noscript><img src="/img/screenshot.webp" width="2480" height="1440" alt=""></noscript></div>
     </div>
-  </main>
-</div>
+    <ol class="scenes">
+      <li><button type="button" data-scene="0"><h2>Open a table</h2></button><p>Click it in the list. Click a column to sort by it.</p></li>
+      <li><button type="button" data-scene="1"><h2>Run a query</h2></button><p>Names complete as you type. <kbd data-key="run">Ctrl</kbd> <kbd data-key="run">Enter</kbd> runs it, <kbd>Esc</kbd> stops it.</p></li>
+      <li><button type="button" data-scene="2"><h2>Change a row</h2></button><p>Double-click a cell and type. You see the SQL before anything is sent.</p></li>
+      <li><button type="button" data-scene="3"><h2>Leave production alone</h2></button><p>Connections marked Prod get a red line and start out read-only.</p></li>
+    </ol>
+    <p class="playback"><button type="button" id="playback" hidden>Pause</button></p>
+  </section>
 
-<div class="stage">
-  <figure class="wrap window">
-    <button class="finch" type="button" aria-label="Say hello to the finch">
-      <svg viewBox="40 80 450 400" aria-hidden="true">
-        <path d="M226 410v62m-22 0h48M288 406v66m-22 0h48" fill="none" stroke="#ff7a33" stroke-width="13" stroke-linecap="round"/>
-        <path fill="#ff7a33" d="M396 136 472 180q8 6-1 10l-71 26z"/>
-        <path fill="#14233b" d="M66 402c-10 6-18-5-11-14l113-142C182 150 232 92 308 92c62 0 104 42 104 98 0 26-6 46-6 74 0 90-64 154-154 154-38 0-70-10-96-28-10-7-20-10-32-6z"/>
-        <ellipse class="eye" cx="340" cy="168" rx="17" ry="17" fill="#fff"/>
-        <g fill="#fff"><ellipse cx="258" cy="254" rx="74" ry="25"/><path d="M184 276a74 25 0 0 0 148 0v28a74 25 0 0 1-148 0z"/><path d="M184 328a74 25 0 0 0 148 0v28a74 25 0 0 1-148 0z"/></g>
-      </svg>
-      <span class="tweet" role="status"></span>
-    </button>
-    <div class="frame">
-      <div class="title"><img src="/favicon.svg" width="16" height="16" alt="">DBFinch<svg viewBox="0 0 92 12" width="92" height="12" aria-hidden="true"><path d="M1 6h10M41 1h10v10H41zM81 1l10 10M91 1 81 11" fill="none" stroke="currentColor"/></svg></div>
-      <picture>
-        <source media="(max-width: 640px)" type="image/webp" srcset="/img/hero-small.webp" width="1200" height="1280">
-        <img src="/img/hero.webp" width="2480" height="1440" fetchpriority="high" alt="DBFinch showing a schema tree on the left, a SQL query with colored syntax at the top, and 200 result rows in a grid below">
-      </picture>
-    </div>
-  </figure>
-</div>
-
-<section class="wrap split">
-  <div>
-    <h2>See the SQL before it runs</h2>
-    <p>Double-click a cell and type. Add a row, delete another. Nothing reaches the server until you press Apply and read exactly what will be sent.</p>
-    <p>It all runs in one transaction, so either every change lands or none does.</p>
+  <div class="page notes">
+    <section>
+      <h2>Good to know</h2>
+      <dl>
+        <div><dt>Price</dt><dd>Free, at work too. The code is open, under the MIT license.</dd></div>
+        <div><dt>Passwords</dt><dd>Kept in Windows Credential Manager.</dd></div>
+        <div><dt>Privacy</dt><dd>No account and no tracking.</dd></div>
+        <div><dt>Memory</dt><dd>About 45 MB when idle.</dd></div>
+        <div><dt>Works on</dt><dd>64-bit Windows. There is no Mac or Linux version.</dd></div>
+      </dl>
+    </section>
+    <section id="first">
+      <h2>The first time you open it</h2>
+      <p>Windows may say it protected your PC. It does that for new apps without a paid signing certificate, and DBFinch doesn’t have one yet. Choose <b>More info</b>, then <b>Run anyway</b>.</p>
+      <p>If you’d rather check first, compare the file with its <a href="https://github.com/risan/dbfinch/releases/latest/download/SHA256SUMS.txt">published checksum</a>, or <a href="https://github.com/risan/dbfinch#build-from-source">build it yourself</a>.</p>
+      <p>If Windows says VCRUNTIME140.dll is missing, install <a href="https://aka.ms/vc14/vc_redist.x64.exe">this Microsoft runtime</a> and open DBFinch again.</p>
+    </section>
   </div>
-  <img src="/img/apply.webp" width="1324" height="836" loading="lazy" alt="A dialog titled Apply 3 changes, listing two UPDATE statements and one DELETE with their values, and Cancel and Apply buttons">
-</section>
+</main>
 
-<section class="prod">
-  <div class="wrap split flip">
-    <div>
-      <h2>Production gets a red stripe and a lock</h2>
-      <p>Tag a connection as Prod and the window turns red along the top. It starts read-only, and you have to type its name to change that.</p>
-      <p>Even then, every write asks first. So does an UPDATE or DELETE without a WHERE, on any connection.</p>
-    </div>
-    <img src="/img/prod.webp" width="1720" height="720" loading="lazy" alt="A read-only production connection refusing to run DELETE FROM shop.customers">
-  </div>
-</section>
-
-<section class="wrap keys">
-  <h2>Keep your hands on the keyboard</h2>
-  <dl>
-    <div><dt><kbd>Ctrl</kbd><kbd>Enter</kbd></dt><dd>Run the statement under the cursor</dd></div>
-    <div><dt><kbd>Ctrl</kbd><kbd>P</kbd></dt><dd>Jump to any table by name</dd></div>
-    <div><dt><kbd>Ctrl</kbd><kbd>Space</kbd></dt><dd>Complete tables, columns and keywords</dd></div>
-    <div><dt><kbd>Ctrl</kbd><kbd>H</kbd></dt><dd>Find that query from last week</dd></div>
-    <div><dt><kbd>Ctrl</kbd><kbd>C</kbd></dt><dd>Copy cells, ready to paste in Excel</dd></div>
-    <div><dt><kbd>Esc</kbd></dt><dd>Stop a slow query on the server</dd></div>
-  </dl>
-</section>
-
-<section id="start" class="wrap start">
-  <h2>Running in a minute</h2>
-  <ol>
-    <li><h3>Download it</h3><p><a href="https://github.com/risan/dbfinch/releases/latest/download/dbfinch.exe">Get dbfinch.exe</a> and open it. Put it anywhere you like.</p></li>
-    <li><h3>Add a connection</h3><p>Type the server details, or paste a <code>postgres://</code> or <code>mysql://</code> URL and press Fill.</p></li>
-    <li><h3>Look around</h3><p>Click a table to see its rows, or press Ctrl+T and start writing SQL.</p></li>
-  </ol>
-</section>
-
-<section id="questions" class="wrap questions">
-  <h2>Questions people ask</h2>
-  <div>
-    <details open><summary>Is it really free?</summary><p>Yes. DBFinch is open source under the MIT license, for work and for home. There is no paid version and no account.</p></details>
-    <details><summary>Windows says it protected my PC. Is that normal?</summary><p>The file is not code signed yet, so Windows may show that message the first time. Choose More info, then Run anyway. To check the file first, compare its SHA-256 hash with <a href="https://github.com/risan/dbfinch/releases/latest/download/SHA256SUMS.txt">the published one</a>, or <a href="https://github.com/risan/dbfinch#build-from-source">build it yourself</a>.</p></details>
-    <details><summary>Where do my passwords go?</summary><p>Into Windows Credential Manager. Connections, settings and query history stay in a folder on your PC. DBFinch talks to the databases you add and sends no usage data.</p></details>
-    <details><summary>Does it work on Mac or Linux?</summary><p>No. It is built for 64-bit Windows only.</p></details>
-    <details><summary>It says VCRUNTIME140.dll is missing</summary><p>Install the <a href="https://aka.ms/vc14/vc_redist.x64.exe">Visual C++ runtime from Microsoft</a>, then open DBFinch again. Most PCs already have it.</p></details>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <p class="last">Ready when you are.</p>
-    <a class="button" href="https://github.com/risan/dbfinch/releases/latest/download/dbfinch.exe">Download for Windows</a>
-    <p class="links"><a href="https://github.com/risan/dbfinch">Source code</a> <a href="https://github.com/risan/dbfinch/releases">Release notes</a> <a href="https://github.com/risan/dbfinch/issues">Report a problem</a></p>
-  </div>
+<footer class="page">
+  <a href="https://github.com/risan/dbfinch#readme">Read the guide</a>
+  <a href="https://github.com/risan/dbfinch/releases">What’s new</a>
+  <a href="https://github.com/risan/dbfinch/issues">Report a problem</a>
 </footer>
 </body>
 </html>
