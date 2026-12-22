@@ -10,6 +10,7 @@ pub mod tree;
 pub mod widgets;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, RichText, Sense, Stroke, Ui, Vec2};
@@ -19,6 +20,7 @@ use crate::config::EnvTag;
 use crate::export;
 use crate::result::{Capped, is_cut};
 use crate::theme::{self, Palette};
+use crate::update::State as UpdateState;
 use crate::worker::TxAction;
 
 pub use app::App;
@@ -30,6 +32,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events();
+        self.follow_update(&ctx);
 
         let dark = ui.visuals().dark_mode;
 
@@ -131,12 +134,34 @@ impl eframe::App for App {
 }
 
 impl App {
+    pub fn has_unsaved_work(&self) -> bool {
+        self.tabs.iter().any(|t| t.in_transaction || t.pending_edits() > 0)
+    }
+
+    /// Restarts by itself only if the user is still waiting for it and nothing is
+    /// open that a restart would break. Otherwise the top bar offers it.
+    fn follow_update(&mut self, ctx: &egui::Context) {
+        if self.updater.poll()
+            && matches!(self.dialogs.last(), Some(Dialog::Update))
+            && !self.has_unsaved_work()
+            && !self.tabs.iter().any(|t| t.is_running())
+        {
+            self.restart(ctx);
+        }
+    }
+
+    /// Closes the window like the user would, so unsaved work is still asked about.
+    pub fn restart(&self, ctx: &egui::Context) {
+        self.updater.restart.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn guard_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
         }
 
-        if self.tabs.iter().any(|t| t.in_transaction || t.pending_edits() > 0) {
+        if self.has_unsaved_work() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 
             if !matches!(self.dialogs.last(), Some(Dialog::Quit)) {
@@ -283,6 +308,22 @@ fn top_bar(ui: &mut Ui, app: &mut App) {
 
             if widgets::icon_button(ui, icon::MAGNIFYING_GLASS, "Go to table (Ctrl+P)").clicked() {
                 app.open_go_to_table();
+            }
+
+            let update = match &app.updater.state {
+                UpdateState::Available(release) | UpdateState::Failed(release, _) => {
+                    Some(format!("{} is available", release.version))
+                }
+                UpdateState::Downloading(_) => Some(format!("Updating, {}%", app.updater.percent())),
+                UpdateState::Installed(_) => Some("Restart to update".to_owned()),
+                _ => None,
+            };
+
+            if let Some(text) = update {
+                if ui.button(RichText::new(text).color(palette.accent)).clicked() {
+                    app.dialogs.push(Dialog::Update);
+                }
+                ui.add_space(4.0);
             }
 
             if let Some(info) = app.meta.as_ref().and_then(|m| m.info.as_ref()) {

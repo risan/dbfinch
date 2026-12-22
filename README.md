@@ -25,6 +25,8 @@
 
 You need 64-bit Windows and a database your PC can reach.
 
+When a new version is out, a button appears at the top of the window. Press it to update and restart. Versions before 0.3.0 don't have this, so download those one last time.
+
 <details>
 <summary>Windows shows a warning, or the app does not open</summary>
 
@@ -59,6 +61,7 @@ You need 64-bit Windows and a database your PC can reach.
 
 - **Passwords** are kept in Windows Credential Manager. Connections, settings, history and open tabs are kept in `%APPDATA%\dbfinch` as plain text, so keep secrets out of saved SQL.
 - **Read-only** limits what DBFinch will run. For a hard guarantee, connect with a database account that can only read.
+- **Updates** are checked once a day by asking GitHub, and nothing else is sent. DBFinch installs one only when you say so, and only if it is signed with the DBFinch key. Turn the check off in **Settings**.
 - **Encryption** is on and certificates are checked by default. You can add your own CA certificate under **Advanced**.
 - **Recovery hint**, also under **Advanced**, is a note to yourself, such as how to start a tunnel. DBFinch shows it when the server can't be reached.
 - **Manual** mode gives you **Commit** and **Rollback** buttons. If a SQL Server query can't be confirmed as stopped, DBFinch may drop the connection, which rolls back the open transaction.

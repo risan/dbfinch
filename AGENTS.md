@@ -24,6 +24,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Sessions, cancellation, and transactions | `src/worker.rs`, `src/db/mod.rs`, `src/db/{mssql,pg,mysql}.rs` |
 | Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/editsql.rs` |
+| Updates | `src/update.rs`, `src/main.rs` (restart) |
 | Theme and shared controls | `src/theme.rs`, `src/ui/widgets.rs`, `src/ui/titlebar.rs` |
 | Logo and homepage | `assets/logo.svg`, `site/` |
 
@@ -31,6 +32,8 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 - Keep the client read-only guard in `src/guard.rs` fail-closed and preserve the server-side read-only handling for PostgreSQL and MySQL. Database permissions are the enforcement boundary. Keep table edits parameterized and scoped by primary key, with the existing affected-row checks.
 - Keep row and byte budgets in the streaming path and keep the grid virtualized. Preserve NULL, empty text, and truncated previews as distinct states. SQL text ranges use UTF-8 byte offsets and egui editor cursors use character indices. Exercise non-ASCII text when changing editor or result handling.
 - Store passwords in Windows Credential Manager. Keep legacy config and credential migration compatible and preserve existing destination data if both old and new settings are present.
+
+- Installed copies trust only `PUBLIC_KEY` in `src/update.rs`. Changing it, the asset names, the `v1.2.3` tag format or the `dbfinch 1.2.3` signed comment cuts them off from updates. Never install a program whose signature has not been checked against its version.
 
 ## Desktop verification
 
@@ -74,3 +77,10 @@ Prefer headless tests for automated verification. Temporary Windows desktops can
    ```
 
 4. Inspect `target\distribution\release\dbfinch.exe` for local paths and verify that exact binary in a clean Windows profile before attaching it to a release. Keep the tag, package version, and release notes aligned.
+5. Sign that binary with `rsign` (`cargo install rsign2 --locked`). The secret key is the maintainer's: keep it outside the repository and never print it. The script fails if the key does not match the one in the app.
+
+   ```powershell
+   .\scripts\sign.ps1 -Key "$HOME\.dbfinch-signing\dbfinch.key"
+   ```
+
+6. Publish `dbfinch.exe`, `dbfinch.exe.minisig` and `SHA256SUMS.txt` in one `gh release create v<version>` call. The latest release must always have all three, because installed copies read the signature file to learn about updates. Then update from the previous release with **Check now**.

@@ -1,10 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use dbfinch::config::{APP_ID, APP_NAME, AppDirs};
 use dbfinch::theme::{self, Palette};
 use dbfinch::ui::App;
 
 fn main() -> eframe::Result {
+    let restart = Arc::new(AtomicBool::new(false));
+    let result = run(restart.clone());
+
+    // Only now are the open tabs and settings saved for the new program to read.
+    if restart.load(Ordering::Relaxed)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+
+    result
+}
+
+fn run(restart: Arc<AtomicBool>) -> eframe::Result {
     let dirs = AppDirs::from_env();
     let migration_error = dirs.migrate_legacy().err();
     dirs.ensure();
@@ -30,6 +47,8 @@ fn main() -> eframe::Result {
             theme::apply(&cc.egui_ctx, &Palette::dark());
             theme::apply(&cc.egui_ctx, &Palette::light());
             let mut app = App::new(&cc.egui_ctx, dirs);
+            app.updater.restart = restart;
+            app.updater.start(app.settings.check_updates);
             if let Some(error) = migration_error {
                 app.toasts.show(format!("Could not move some legacy settings: {error}"));
             }

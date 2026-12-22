@@ -278,6 +278,8 @@ pub struct Settings {
     pub table_rows: usize,
     /// Size of all text and controls, in percent.
     pub text_scale: u16,
+    /// Look for a new version of the app once a day.
+    pub check_updates: bool,
     pub last_connection: Option<String>,
     pub last_database: Option<String>,
 }
@@ -289,6 +291,7 @@ impl Default for Settings {
             row_cap: DEFAULT_ROW_CAP,
             table_rows: DEFAULT_TABLE_ROWS,
             text_scale: 100,
+            check_updates: true,
             last_connection: None,
             last_database: None,
         }
@@ -309,6 +312,14 @@ pub struct SavedTab {
 pub struct SavedState {
     pub tabs: Vec<SavedTab>,
     pub active_tab: usize,
+}
+
+/// When the app last asked for a new version, and the signature file it got.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateCheck {
+    pub at: u64,
+    pub signature: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -407,6 +418,10 @@ impl AppDirs {
 
     pub fn state_file(&self) -> PathBuf {
         self.root.join("state.toml")
+    }
+
+    fn update_file(&self) -> PathBuf {
+        self.root.join("update.toml")
     }
 
     pub fn history_file(&self, connection_id: &str) -> PathBuf {
@@ -555,6 +570,14 @@ pub fn load_state(dirs: &AppDirs) -> SavedState {
 
 pub fn save_state(dirs: &AppDirs, state: &SavedState) -> Result<(), String> {
     write_toml(&dirs.state_file(), state)
+}
+
+pub fn load_update_check(dirs: &AppDirs) -> UpdateCheck {
+    read_toml(&dirs.update_file())
+}
+
+pub fn save_update_check(dirs: &AppDirs, check: &UpdateCheck) -> Result<(), String> {
+    write_toml(&dirs.update_file(), check)
 }
 
 #[cfg(test)]

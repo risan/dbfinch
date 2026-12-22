@@ -1,6 +1,6 @@
 [package]
 name = "dbfinch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A Windows desktop database browser for SQL Server, PostgreSQL and MySQL"
 license = "MIT"
@@ -46,6 +46,8 @@ raw-window-handle = "0.6"
 url = "2"
 percent-encoding = "2"
 rfd = { version = "0.18", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "win-system-proxy"] }
+minisign-verify = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
