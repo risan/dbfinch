@@ -23,7 +23,7 @@ use crate::worker::TxAction;
 
 pub use app::App;
 use app::{SessionState, TabKind, TxMode};
-use dialogs::Dialog;
+use dialogs::{Dialog, SettingsPage};
 use editor::RunRequest;
 
 impl eframe::App for App {
@@ -136,7 +136,7 @@ impl App {
             return;
         }
 
-        if self.tabs.iter().any(|t| t.in_transaction) {
+        if self.tabs.iter().any(|t| t.in_transaction || t.pending_edits() > 0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 
             if !matches!(self.dialogs.last(), Some(Dialog::Quit)) {
@@ -151,18 +151,22 @@ impl App {
         }
 
         let shortcut = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
-        let (new_tab, close_tab, go_to, history, next, refresh, settings, escape) = ctx.input_mut(|i| {
-            (
-                i.consume_shortcut(&shortcut(Key::T)),
-                i.consume_shortcut(&shortcut(Key::W)),
-                i.consume_shortcut(&shortcut(Key::P)),
-                i.consume_shortcut(&shortcut(Key::H)),
-                i.consume_shortcut(&shortcut(Key::Tab)),
-                i.consume_key(Modifiers::NONE, Key::F5),
-                i.consume_shortcut(&shortcut(Key::Comma)),
-                i.key_pressed(Key::Escape),
-            )
-        });
+        let previous = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab);
+        let (previous, new_tab, close_tab, go_to, history, next, refresh, settings, help, escape) =
+            ctx.input_mut(|i| {
+                (
+                    i.consume_shortcut(&previous),
+                    i.consume_shortcut(&shortcut(Key::T)),
+                    i.consume_shortcut(&shortcut(Key::W)),
+                    i.consume_shortcut(&shortcut(Key::P)),
+                    i.consume_shortcut(&shortcut(Key::H)),
+                    i.consume_shortcut(&shortcut(Key::Tab)),
+                    i.consume_key(Modifiers::NONE, Key::F5),
+                    i.consume_shortcut(&shortcut(Key::Comma)),
+                    i.consume_key(Modifiers::NONE, Key::F1),
+                    i.key_pressed(Key::Escape),
+                )
+            });
 
         if new_tab {
             self.new_query_tab(String::new());
@@ -183,8 +187,14 @@ impl App {
             });
         }
 
-        if next && !self.tabs.is_empty() {
-            self.activate((self.active + 1) % self.tabs.len());
+        let count = self.tabs.len();
+
+        if next && count > 0 {
+            self.activate((self.active + 1) % count);
+        }
+
+        if previous && count > 0 {
+            self.activate((self.active + count - 1) % count);
         }
 
         if refresh {
@@ -192,7 +202,11 @@ impl App {
         }
 
         if settings {
-            self.dialogs.push(Dialog::Settings);
+            self.dialogs.push(Dialog::Settings(SettingsPage::General));
+        }
+
+        if help {
+            self.dialogs.push(Dialog::Settings(SettingsPage::Shortcuts));
         }
 
         let completion_open = self.active_tab().is_some_and(|t| t.editor.completion_open());
@@ -248,18 +262,16 @@ fn top_bar(ui: &mut Ui, app: &mut App) {
             if let Some(up) = app.probes.get(&connection.id).copied() {
                 ui.add_space(8.0);
                 connections::port_dot(ui, &palette, up, &connection);
-                let text = if up { "port open" } else { "port closed" };
-                let label = ui.label(RichText::new(text).color(palette.text_muted));
 
-                if !up && !connection.probe_hint.is_empty() {
-                    label.on_hover_text(&connection.probe_hint);
+                if !up {
+                    widgets::muted(ui, &palette, "port closed").on_hover_text(&connection.probe_hint);
                 }
             }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::icon_button(ui, icon::GEAR_SIX, "Settings and shortcuts (Ctrl+,)").clicked() {
-                app.dialogs.push(Dialog::Settings);
+                app.dialogs.push(Dialog::Settings(SettingsPage::General));
             }
 
             if widgets::icon_button(ui, icon::CLOCK_COUNTER_CLOCKWISE, "Query history (Ctrl+H)").clicked() {
@@ -296,7 +308,10 @@ fn database_picker(ui: &mut Ui, app: &mut App) {
         .height(420.0)
         .show_ui(ui, |ui| {
             if databases.is_empty() {
-                widgets::muted(ui, &app.palette, "Loading…");
+                match app.cache().and_then(|c| c.databases_error.as_deref()) {
+                    Some(error) => ui.label(RichText::new(error).color(app.palette.error)),
+                    None => widgets::muted(ui, &app.palette, "Loading…"),
+                };
             }
 
             for database in databases {
@@ -398,10 +413,6 @@ fn status_bar(ui: &mut Ui, app: &mut App) {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if read_only {
-                widgets::badge(ui, "READ-ONLY", palette.text_muted, palette.raised);
-            }
-
             if let Some(connection) = app.connection(&tab.connection) {
                 widgets::muted(ui, &palette, format!("{} / {}", connection.name, tab.database));
             }
@@ -450,6 +461,20 @@ fn center(ui: &mut Ui, app: &mut App) {
         )
         .show(ui, |ui| tab_bar(ui, app));
 
+    if app.connections.is_empty() && app.tabs.iter().all(|t| t.editor.text.trim().is_empty()) {
+        if widgets::empty_state(
+            ui,
+            &palette,
+            icon::PLUGS_CONNECTED,
+            "Connect to SQL Server, PostgreSQL or MySQL to get started.",
+            Some("Add connection"),
+        ) {
+            app.add_connection();
+        }
+
+        return;
+    }
+
     if app.tabs.is_empty() {
         let text = if app.current.is_some() {
             "No tab open"
@@ -478,9 +503,14 @@ fn center(ui: &mut Ui, app: &mut App) {
         )
         .show(ui, |ui| toolbar(ui, app, index));
 
-    egui::Panel::bottom("results")
+    // A table tab is about its rows: its one-line query needs little room.
+    let (panel, share) = match app.tabs[index].kind {
+        TabKind::Query => ("results", 0.55),
+        TabKind::Table { .. } => ("table-rows", 0.85),
+    };
+    egui::Panel::bottom(panel)
         .resizable(true)
-        .default_size((ui.available_height() * 0.55).max(320.0))
+        .default_size((ui.available_height() * share).max(320.0))
         .size_range(120.0..=2000.0)
         .frame(
             egui::Frame::new()
@@ -515,6 +545,8 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
     let mut activate = None;
     let mut close = None;
+    let mut close_others = None;
+    let mut rename = None;
 
     egui::ScrollArea::horizontal()
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -527,9 +559,32 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
                         .connection(&tab.connection)
                         .map(|c| connections::connection_color(&palette, c))
                         .unwrap_or(palette.text_faint);
-                    let (clicked, closed) = tab_chip(ui, &palette, tab, index == app.active, color);
+                    let (response, closed) = tab_chip(ui, &palette, tab, index == app.active, color);
+                    response.context_menu(|ui| {
+                        if tab.kind == TabKind::Query && ui.button("Rename…").clicked() {
+                            rename = Some(Dialog::RenameTab {
+                                tab: tab.id,
+                                title: tab.title.clone(),
+                                focus: true,
+                            });
+                            ui.close();
+                        }
 
-                    if clicked {
+                        if ui.add(egui::Button::new("Close").shortcut_text("Ctrl+W")).clicked() {
+                            close = Some(index);
+                            ui.close();
+                        }
+
+                        if ui
+                            .add_enabled(app.tabs.len() > 1, egui::Button::new("Close other tabs"))
+                            .clicked()
+                        {
+                            close_others = Some(tab.id);
+                            ui.close();
+                        }
+                    });
+
+                    if response.clicked() {
                         activate = Some(index);
                     }
 
@@ -544,7 +599,11 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
             });
         });
 
-    if let Some(index) = close {
+    app.dialogs.extend(rename);
+
+    if let Some(id) = close_others {
+        app.close_other_tabs(id);
+    } else if let Some(index) = close {
         app.close_tab(index, false);
     } else if activate == Some(usize::MAX) {
         app.new_query_tab(String::new());
@@ -553,7 +612,7 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
     }
 }
 
-fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color: Color32) -> (bool, bool) {
+fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color: Color32) -> (egui::Response, bool) {
     let glyph = match tab.kind {
         TabKind::Query => "",
         TabKind::Table { .. } => icon::TABLE,
@@ -638,14 +697,15 @@ fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color:
         TabKind::Table { schema, table } => format!("{schema}.{table}"),
     });
 
-    let middle = response.middle_clicked();
-    (response.clicked(), close.clicked() || middle)
+    let closed = close.clicked() || response.middle_clicked();
+    (response, closed)
 }
 
 fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
     let palette = app.palette;
-    let connection = app.connection(&app.tabs[index].connection).cloned();
-    let read_only = connection.as_ref().is_none_or(|c| c.read_only);
+    let connection = app.connection(&app.tabs[index].connection);
+    let connected = connection.is_some();
+    let read_only = connection.is_none_or(|c| c.read_only);
     let tab_id = app.tabs[index].id;
 
     ui.horizontal_centered(|ui| {
@@ -673,7 +733,7 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
                 .min_size(Vec2::new(0.0, 26.0));
 
             if ui
-                .add_enabled(connection.is_some(), run)
+                .add_enabled(connected, run)
                 .on_hover_text("Run the selection, or the statement under the cursor (Ctrl+Enter)")
                 .clicked()
             {
@@ -692,7 +752,7 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
             }
         }
 
-        if connection.is_none() {
+        if !connected {
             widgets::muted(ui, &palette, "No connection: pick one on the left or in the top bar.");
         }
 
@@ -741,11 +801,6 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if read_only && connection.is_some() {
-                widgets::badge(ui, "READ-ONLY", palette.text_muted, palette.raised)
-                    .on_hover_text("Only plain reads run on this connection");
-            }
-
             if let SessionState::Failed(_) = app.tabs[index].session_state
                 && widgets::tool_button(ui, icon::PLUGS_CONNECTED, "Reconnect", "Open the connection again").clicked()
             {
@@ -877,8 +932,10 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
     // Result tabs.
     let mut selected = tab.active_result;
     let mut toggle_value = false;
+    let mut show_more = None;
 
     if result_count > 0 || has_messages {
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.style_mut().spacing.item_spacing.x = 2.0;
@@ -917,15 +974,41 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                     && let Some(capped) = result.capped
                 {
                     let text = match capped {
-                        Capped::RowCap(n) => format!("Stopped at {} rows (row cap)", format_number(n)),
+                        Capped::RowCap(n) => format!("Stopped at {} rows (row limit)", format_number(n)),
                         Capped::ByteBudget => "Stopped at the 40 MB limit".to_owned(),
                     };
                     ui.label(RichText::new(text).color(palette.env_color(EnvTag::Staging)))
-                        .on_hover_text("The query was stopped so it holds no locks. Raise the row cap in Settings.");
+                        .on_hover_text("The query was stopped so it holds no locks. Raise the row limit in Settings.");
+                } else if selected == 0
+                    && tab.view_unchanged()
+                    && !tab.is_running()
+                    && tab
+                        .results
+                        .first()
+                        .is_some_and(|r| r.table.row_count() == tab.view.limit)
+                {
+                    let more = (tab.view.limit * 10).min(crate::config::MAX_ROW_CAP);
+
+                    if more > tab.view.limit && ui.button(format!("Show {}", format_number(more))).clicked() {
+                        show_more = Some(more);
+                    }
+
+                    ui.add_space(6.0);
+
+                    widgets::muted(ui, &palette, format!("First {} rows", format_number(tab.view.limit)));
                 }
             });
         });
         widgets::hairline(ui, &palette);
+    }
+
+    if let Some(limit) = show_more {
+        app.change_table_view(index, |view| view.limit = limit);
+        return;
+    }
+
+    if filter_bar(ui, app, index) {
+        return;
     }
 
     let tab = &mut app.tabs[index];
@@ -988,7 +1071,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         .map(|c| c.engine)
         .unwrap_or(crate::config::Engine::Postgres);
     let table_name = match &app.tabs[index].kind {
-        TabKind::Table { schema, table } => app.qualified_name(schema, table),
+        TabKind::Table { schema, table } => app::qualified_name(engine, schema, table),
         TabKind::Query => app.tabs[index]
             .source_table
             .clone()
@@ -999,7 +1082,9 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
     let editable = result_index == 0;
     let id = egui::Id::unique(("grid", tab.id, result_index));
     let result = &tab.results[result_index];
+    let view = (editable && !tab.is_running() && tab.view_unchanged()).then_some(&tab.view);
     let mut input = grid::GridInput {
+        view,
         table: &result.table,
         edit: if editable { tab.edit.as_mut() } else { None },
         engine,
@@ -1013,8 +1098,70 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
             grid::GridAction::Toast(text) => app.toasts.show(text),
             grid::GridAction::LoadFullValue(row, col) => app.request_full_value(tab_id, row, col),
             grid::GridAction::ShowValue => app.tabs[index].show_value_panel = true,
+            grid::GridAction::Sort(sort) => app.change_table_view(index, |view| view.sort = sort),
+            grid::GridAction::Filter(filter) => app.change_table_view(index, |view| {
+                if !view.filters.contains(&filter) {
+                    view.filters.push(filter);
+                }
+            }),
+            grid::GridAction::SaveCsv => save_csv(app, index),
         }
     }
+}
+
+/// The filters of a table tab, each with a button that drops it. True when
+/// one was dropped.
+fn filter_bar(ui: &mut Ui, app: &mut App, index: usize) -> bool {
+    let tab = &app.tabs[index];
+
+    if tab.view.filters.is_empty() || !tab.view_unchanged() {
+        return false;
+    }
+
+    let mut drop = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(icon::FUNNEL).color(app.palette.accent));
+
+        for (position, filter) in tab.view.filters.iter().enumerate() {
+            let text = RichText::new(format!("{filter}  {}", icon::X)).font(theme::mono());
+
+            if ui.button(text).on_hover_text("Remove this filter").clicked() {
+                drop = Some(position);
+            }
+        }
+    });
+    widgets::hairline(ui, &app.palette);
+
+    if let Some(position) = drop {
+        app.change_table_view(index, |view| {
+            view.filters.remove(position);
+        });
+    }
+
+    drop.is_some()
+}
+
+fn save_csv(app: &mut App, index: usize) {
+    let tab = &app.tabs[index];
+    let Some(result) = tab.results.get(tab.active_result) else {
+        return;
+    };
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("CSV", &["csv"])
+        .set_file_name(format!("{}.csv", tab.title))
+        .save_file()
+    else {
+        return;
+    };
+
+    // Excel reads a file as UTF-8 only when it starts with this mark.
+    let text = format!("\u{feff}{}\r\n", export::to_csv(&grid::all_rows(&result.table)));
+    let rows = format_number(result.table.row_count());
+    app.toasts.show(match std::fs::write(&path, text) {
+        Ok(()) => format!("Saved {rows} rows"),
+        Err(error) => format!("Could not save the file: {error}"),
+    });
 }
 
 fn messages(ui: &mut Ui, palette: &Palette, messages: &[String]) {
@@ -1049,7 +1196,7 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
         )
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            let tab = &app.tabs[index];
+            let tab = &mut app.tabs[index];
             let Some(result) = tab.results.get(tab.active_result) else {
                 return;
             };
@@ -1058,7 +1205,7 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
                 return;
             };
 
-            let Some(column) = result.columns.get(col) else {
+            let Some(column) = result.table.columns.get(col) else {
                 return;
             };
 
@@ -1089,16 +1236,17 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
             };
 
             let cut = full.is_none() && is_cut(value);
-            // Re-indenting runs every frame: only for values of a readable size.
-            let shown = if value.len() <= 64 * 1024 {
-                export::pretty_json(value).unwrap_or_else(|| value.to_owned())
-            } else {
-                value.to_owned()
-            };
+
+            if tab.shown_value.0 != value {
+                let pretty = export::pretty_json(value).unwrap_or_else(|| value.to_owned());
+                tab.shown_value = (value.to_owned(), pretty);
+            }
+
+            let shown = tab.shown_value.1.as_str();
 
             ui.horizontal(|ui| {
                 if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
-                    ui.ctx().copy_text(shown.clone());
+                    ui.ctx().copy_text(shown.to_owned());
                     app.toasts.show("Copied");
                 }
 

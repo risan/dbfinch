@@ -31,6 +31,7 @@ pub struct ConnectionForm {
     pub unlock_open: bool,
     pub unlock_text: String,
     pub show_password: bool,
+    advanced_open: bool,
 }
 
 impl ConnectionForm {
@@ -66,7 +67,10 @@ impl ConnectionForm {
     }
 
     fn from(draft: Connection, is_new: bool, has_saved_password: bool) -> Self {
+        let plain = Connection::default();
         Self {
+            // Settings that differ from the usual ones must not be hidden.
+            advanced_open: draft.tls != plain.tls || draft.probe_port || !draft.probe_hint.is_empty(),
             original: draft.clone(),
             draft,
             is_new,
@@ -90,9 +94,17 @@ impl ConnectionForm {
     /// The name to type to unlock: the saved one, so renaming cannot skip it.
     fn unlock_name(&self) -> &str {
         if self.is_new || self.original.name.is_empty() {
-            &self.draft.name
+            self.name()
         } else {
             &self.original.name
+        }
+    }
+
+    /// The name to save: the host when none was typed.
+    fn name(&self) -> &str {
+        match self.draft.name.trim() {
+            "" => self.draft.host.trim(),
+            name => name,
         }
     }
 
@@ -112,8 +124,14 @@ impl ConnectionForm {
                 self.draft.tls.mode = parsed.tls_mode;
 
                 if self.draft.name.trim().is_empty() {
-                    self.draft.name = parsed.host.split('.').next().unwrap_or(&parsed.host).to_owned();
+                    let short = match parsed.host.parse::<IpAddr>() {
+                        Ok(_) => None,
+                        Err(_) => parsed.host.split('.').next(),
+                    };
+                    self.draft.name = short.unwrap_or(&parsed.host).to_owned();
                 }
+
+                self.advanced_open |= self.draft.tls != Connection::default().tls;
 
                 if let Some(password) = parsed.password {
                     self.password = password;
@@ -135,6 +153,8 @@ pub enum FormResult {
     Cancel,
     Saved(String),
 }
+
+const FIELD_WIDTH: f32 = 380.0;
 
 fn field_label(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.label(RichText::new(text).color(palette.text_muted));
@@ -198,143 +218,33 @@ pub fn show_form(ui: &mut Ui, app: &mut App, form: &mut ConnectionForm) -> FormR
     };
     let max_height = (ui.ctx().content_rect().height() - 220.0 - message_room).max(160.0);
     egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-        egui::Grid::new("connection-form")
-            .num_columns(2)
-            .spacing(Vec2::new(12.0, 8.0))
-            .min_col_width(110.0)
-            .show(ui, |ui| {
-                field_label(ui, &palette, "Name");
-                ui.add(egui::TextEdit::singleline(&mut form.draft.name).desired_width(380.0));
-                ui.end_row();
+        let grid = |id: &str| {
+            egui::Grid::new(id.to_owned())
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 8.0))
+                .min_col_width(110.0)
+        };
 
-                field_label(ui, &palette, "Engine");
-                ui.horizontal(|ui| {
-                    for engine in Engine::ALL {
-                        ui.selectable_value(&mut form.draft.engine, engine, engine.label());
-                    }
-                });
-                ui.end_row();
+        grid("connection-server").show(ui, |ui| server_fields(ui, &palette, form));
 
-                field_label(ui, &palette, "Host and port");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut form.draft.host).desired_width(290.0));
-                    ui.add(egui::DragValue::new(&mut form.draft.port).range(1..=65535).speed(0.0));
-                });
-                ui.end_row();
+        ui.add_space(10.0);
+        widgets::section_label(ui, &palette, "SAFETY");
+        grid("connection-safety").show(ui, |ui| safety_fields(ui, &palette, form));
 
-                field_label(ui, &palette, "Database");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.draft.database)
-                        .hint_text("default")
-                        .desired_width(380.0),
-                );
-                ui.end_row();
-
-                field_label(ui, &palette, "User");
-                ui.add(egui::TextEdit::singleline(&mut form.draft.user).desired_width(380.0));
-                ui.end_row();
-
-                field_label(ui, &palette, "Password");
-                ui.horizontal(|ui| {
-                    let hint = if form.has_saved_password && !form.password_edited {
-                        "Saved in Credential Manager"
-                    } else {
-                        ""
-                    };
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut form.password)
-                            .password(!form.show_password)
-                            .hint_text(hint)
-                            .desired_width(310.0),
-                    );
-
-                    if response.changed() {
-                        form.password_edited = true;
-                    }
-
-                    let eye = if form.show_password { icon::EYE_SLASH } else { icon::EYE };
-
-                    if widgets::icon_button(ui, eye, "Show or hide the password").clicked() {
-                        form.show_password = !form.show_password;
-                    }
-
-                    if form.has_saved_password
-                        && widgets::icon_button(ui, icon::TRASH, "Forget the saved password").clicked()
-                    {
-                        form.password.clear();
-                        form.password_edited = true;
-                        form.has_saved_password = false;
-                    }
-                });
-                ui.end_row();
-
-                field_label(ui, &palette, "Environment");
-                ui.horizontal(|ui| {
-                    for env in EnvTag::ALL {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        widgets::dot(ui, palette.env_color(env), 8.0);
-
-                        if ui.selectable_label(form.draft.env == env, env.label()).clicked() {
-                            form.draft.env = env;
-                        }
-
-                        ui.add_space(8.0);
-                    }
-                });
-                ui.end_row();
-
-                field_label(ui, &palette, "Read-only");
-                read_only_row(ui, &palette, form);
-                ui.end_row();
-
-                field_label(ui, &palette, "TLS");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut form.draft.tls.mode, TlsMode::Verify, "Encrypt and verify");
-                    ui.selectable_value(&mut form.draft.tls.mode, TlsMode::Off, "Off");
-                });
-                ui.end_row();
-
-                if form.draft.tls.mode == TlsMode::Verify {
-                    field_label(ui, &palette, "CA file");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.draft.tls.ca_file)
-                            .hint_text("System store. \"rds\" = Amazon RDS bundle, or a .pem path")
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
-
-                    field_label(ui, &palette, "Cert host name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.draft.tls.cert_hostname)
-                            .hint_text("When connecting through a tunnel: the server's real host name")
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
-
-                    field_label(ui, &palette, "");
-                    let local = form.draft.env == EnvTag::Local;
-                    ui.add_enabled(
-                        local,
-                        egui::Checkbox::new(&mut form.draft.tls.trust_server_cert, "Trust server certificate"),
-                    )
-                    .on_hover_text("Skips certificate checks. Allowed only on connections tagged Local.")
-                    .on_disabled_hover_text("Allowed only on connections tagged Local.");
-                    ui.end_row();
-                }
-
-                field_label(ui, &palette, "Port check");
-                ui.checkbox(&mut form.draft.probe_port, "Show whether the port is open");
-                ui.end_row();
-
-                field_label(ui, &palette, "Recovery hint");
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.draft.probe_hint)
-                        .hint_text("Optional instructions when the server is unreachable")
-                        .desired_width(380.0),
-                )
-                .on_hover_text("Saved as plain text. Keep passwords and tokens out of this field.");
-                ui.end_row();
+        ui.add_space(10.0);
+        let heading = RichText::new("ADVANCED")
+            .font(theme::medium(11.5))
+            .color(palette.text_muted);
+        let advanced = egui::CollapsingHeader::new(heading)
+            .id_salt("connection-advanced")
+            .open(Some(form.advanced_open))
+            .show_unindented(ui, |ui| {
+                grid("connection-advanced-fields").show(ui, |ui| advanced_fields(ui, &palette, form));
             });
+
+        if advanced.header_response.clicked() {
+            form.advanced_open = !form.advanced_open;
+        }
 
         if form.draft.engine != old_engine && form.draft.port == old_engine.default_port() {
             form.draft.port = form.draft.engine.default_port();
@@ -382,6 +292,13 @@ pub fn show_form(ui: &mut Ui, app: &mut App, form: &mut ConnectionForm) -> FormR
                 );
             }
             Some(Err(error)) => {
+                let message = error.message.to_lowercase();
+
+                // Its fix is in the section that starts closed.
+                if ["certificate", "tls", "ssl"].iter().any(|word| message.contains(word)) {
+                    form.advanced_open = true;
+                }
+
                 error_box(ui, &palette, &error.message);
             }
         }
@@ -422,6 +339,152 @@ pub fn show_form(ui: &mut Ui, app: &mut App, form: &mut ConnectionForm) -> FormR
     });
 
     result
+}
+
+fn server_fields(ui: &mut Ui, palette: &Palette, form: &mut ConnectionForm) {
+    field_label(ui, palette, "Name");
+    let hint = match form.name() {
+        "" => "How it shows in the list".to_owned(),
+        host => host.to_owned(),
+    };
+    ui.add(
+        egui::TextEdit::singleline(&mut form.draft.name)
+            .hint_text(hint)
+            .desired_width(FIELD_WIDTH),
+    );
+    ui.end_row();
+
+    field_label(ui, palette, "Database type");
+    ui.horizontal(|ui| {
+        for engine in Engine::ALL {
+            ui.selectable_value(&mut form.draft.engine, engine, engine.label());
+        }
+    });
+    ui.end_row();
+
+    field_label(ui, palette, "Host and port");
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut form.draft.host).desired_width(290.0));
+        ui.add(egui::DragValue::new(&mut form.draft.port).range(1..=65535).speed(0.0));
+    });
+    ui.end_row();
+
+    field_label(ui, palette, "User");
+    ui.add(egui::TextEdit::singleline(&mut form.draft.user).desired_width(FIELD_WIDTH));
+    ui.end_row();
+
+    field_label(ui, palette, "Password");
+    ui.horizontal(|ui| {
+        let hint = if form.has_saved_password && !form.password_edited {
+            "Saved in Credential Manager"
+        } else {
+            ""
+        };
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut form.password)
+                .password(!form.show_password)
+                .hint_text(hint)
+                .desired_width(310.0),
+        );
+
+        if response.changed() {
+            form.password_edited = true;
+        }
+
+        let eye = if form.show_password { icon::EYE_SLASH } else { icon::EYE };
+
+        if widgets::icon_button(ui, eye, "Show or hide the password").clicked() {
+            form.show_password = !form.show_password;
+        }
+
+        if form.has_saved_password && widgets::icon_button(ui, icon::TRASH, "Forget the saved password").clicked() {
+            form.password.clear();
+            form.password_edited = true;
+            form.has_saved_password = false;
+        }
+    });
+    ui.end_row();
+
+    field_label(ui, palette, "Database");
+    ui.add(
+        egui::TextEdit::singleline(&mut form.draft.database)
+            .hint_text("Optional: the user's default")
+            .desired_width(FIELD_WIDTH),
+    );
+    ui.end_row();
+}
+
+fn safety_fields(ui: &mut Ui, palette: &Palette, form: &mut ConnectionForm) {
+    field_label(ui, palette, "Environment");
+    ui.horizontal(|ui| {
+        for env in EnvTag::ALL {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            widgets::dot(ui, palette.env_color(env), 8.0);
+
+            if ui.selectable_label(form.draft.env == env, env.label()).clicked() {
+                form.draft.env = env;
+            }
+
+            ui.add_space(8.0);
+        }
+    })
+    .response
+    .on_hover_text("Colors the window. On Prod every write asks first.");
+    ui.end_row();
+
+    field_label(ui, palette, "Read-only");
+    read_only_row(ui, palette, form);
+    ui.end_row();
+}
+
+fn advanced_fields(ui: &mut Ui, palette: &Palette, form: &mut ConnectionForm) {
+    field_label(ui, palette, "Encryption (TLS)");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut form.draft.tls.mode, TlsMode::Verify, "Encrypt and verify");
+        ui.selectable_value(&mut form.draft.tls.mode, TlsMode::Off, "Off");
+    });
+    ui.end_row();
+
+    if form.draft.tls.mode == TlsMode::Verify {
+        let local = form.draft.env == EnvTag::Local;
+        field_label(ui, palette, "");
+        ui.add_enabled(
+            local,
+            egui::Checkbox::new(&mut form.draft.tls.trust_server_cert, "Trust server certificate"),
+        )
+        .on_hover_text("Skips certificate checks. Allowed only on connections tagged Local.")
+        .on_disabled_hover_text("Allowed only on connections tagged Local.");
+        ui.end_row();
+
+        field_label(ui, palette, "CA file");
+        ui.add(
+            egui::TextEdit::singleline(&mut form.draft.tls.ca_file)
+                .hint_text("Windows store. Or a .pem path, or \"rds\" for Amazon RDS")
+                .desired_width(FIELD_WIDTH),
+        );
+        ui.end_row();
+
+        field_label(ui, palette, "Certificate host");
+        ui.add(
+            egui::TextEdit::singleline(&mut form.draft.tls.cert_hostname)
+                .hint_text("Through a tunnel: the server's real host name")
+                .desired_width(FIELD_WIDTH),
+        );
+        ui.end_row();
+    }
+
+    field_label(ui, palette, "Port check");
+    ui.checkbox(&mut form.draft.probe_port, "Show whether the port is open");
+    ui.end_row();
+
+    field_label(ui, palette, "Recovery hint");
+    ui.add(
+        egui::TextEdit::singleline(&mut form.draft.probe_hint)
+            .hint_text("What to do when the server cannot be reached")
+            .desired_width(FIELD_WIDTH),
+    )
+    .on_hover_text("Saved as plain text. Keep passwords and tokens out of this field.");
+    ui.end_row();
 }
 
 fn read_only_row(ui: &mut Ui, palette: &Palette, form: &mut ConnectionForm) {
@@ -505,14 +568,10 @@ fn recovery_hint<'a>(connection: &'a Connection, error: &DbError) -> Option<Reco
         return Some(RecoveryHint::Saved(&connection.probe_hint));
     }
 
-    let host = connection.host.trim();
-    let ip = host
-        .strip_prefix('[')
-        .and_then(|unbracketed| unbracketed.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = connection.host_name();
 
     (host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-        || ip.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()))
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()))
     .then_some(RecoveryHint::Loopback)
 }
 
@@ -589,7 +648,7 @@ fn start_test(app: &mut App, form: &mut ConnectionForm) {
 }
 
 fn save(app: &mut App, form: &mut ConnectionForm) -> Result<String, String> {
-    form.draft.name = form.draft.name.trim().to_owned();
+    form.draft.name = form.name().to_owned();
     form.draft.host = form.draft.host.trim().to_owned();
     form.draft.validate()?;
 
@@ -666,8 +725,7 @@ pub fn picker(ui: &mut Ui, app: &mut App) {
             ui.separator();
 
             if ui.button(format!("{}  Add connection…", icon::PLUS)).clicked() {
-                app.dialogs
-                    .push(Dialog::Connection(Box::new(ConnectionForm::new_connection())));
+                app.add_connection();
                 ui.close();
             }
         });

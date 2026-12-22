@@ -230,23 +230,33 @@ pub fn is_cut(text: &str) -> bool {
     text.len() > CELL_CUT_BYTES && text.ends_with(CUT_MARK)
 }
 
+const PREVIEW_BYTES: usize = 32;
+
 /// `0x` plus the first 32 bytes in hex.
 pub fn binary_preview(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
-    let shown = bytes.len().min(32);
-    let mut out = String::with_capacity(2 + shown * 2 + 16);
-    out.push_str("0x");
+    let mut hex = String::with_capacity(PREVIEW_BYTES * 2);
 
-    for byte in &bytes[..shown] {
-        let _ = write!(out, "{byte:02X}");
+    for byte in &bytes[..bytes.len().min(PREVIEW_BYTES)] {
+        let _ = write!(hex, "{byte:02X}");
     }
 
-    if bytes.len() > shown {
-        let _ = write!(out, "… ({} bytes)", bytes.len());
-    }
+    preview(&hex, bytes.len())
+}
 
-    out
+/// `binary_preview` for bytes already written as hex; reads only what it shows.
+pub fn hex_preview(hex: &str) -> String {
+    let shown = hex.get(..PREVIEW_BYTES * 2).unwrap_or(hex);
+    preview(&shown.to_ascii_uppercase(), hex.len() / 2)
+}
+
+fn preview(hex: &str, bytes: usize) -> String {
+    if bytes > PREVIEW_BYTES {
+        format!("0x{hex}… ({bytes} bytes)")
+    } else {
+        format!("0x{hex}")
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +360,8 @@ mod tests {
         let preview = binary_preview(&long);
         assert!(preview.starts_with(&format!("0x{}", "00".repeat(32))));
         assert!(preview.ends_with("(40 bytes)"));
+        assert_eq!(hex_preview("dead"), "0xDEAD");
+        assert_eq!(hex_preview(&"00".repeat(40)), preview);
     }
 
     #[test]

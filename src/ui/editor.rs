@@ -202,6 +202,13 @@ impl EditorState {
         }
     }
 
+    pub fn set_text(&mut self, text: String) {
+        *self = Self {
+            focus_next_frame: false,
+            ..Self::new(text)
+        };
+    }
+
     /// Byte range of the selection, or `None` when nothing is selected.
     pub fn selection_bytes(&self) -> Option<std::ops::Range<usize>> {
         let (a, b) = self.cursor;
@@ -280,7 +287,16 @@ pub fn show(
         });
     }
 
-    let mut changed = accept.is_some_and(|index| accept_completion(ui.ctx(), id, state, index));
+    let comment =
+        has_focus && ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash)));
+
+    if comment {
+        let cursor = toggle_comment(&mut state.text, state.cursor);
+        set_cursor(ui.ctx(), id, state, cursor);
+    }
+
+    let mut changed = comment;
+    changed |= accept.is_some_and(|index| accept_completion(ui.ctx(), id, state, index));
 
     let gutter_width = gutter_width(&state.text);
     let font = theme::mono();
@@ -700,6 +716,73 @@ fn update_completion(state: &mut EditorState, source: &CompletionSource, engine:
     });
 }
 
+/// Comments out the lines the selection touches, or brings them back when
+/// all are comments. Takes and returns the selection as char indexes.
+fn toggle_comment(text: &mut String, cursor: (usize, usize)) -> (usize, usize) {
+    let bytes = |c: usize| char_to_byte(text, c);
+    let (from, to) = (bytes(cursor.0.min(cursor.1)), bytes(cursor.0.max(cursor.1)));
+    let start = text[..from].rfind('\n').map_or(0, |i| i + 1);
+    // A selection that ends at the start of a line does not touch that line.
+    let last = if to > from && text[..to].ends_with('\n') {
+        to - 1
+    } else {
+        to
+    };
+    let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+
+    let is_comment = |line: &str| line.trim_start().starts_with("--");
+    let remove = text[start..end]
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .all(is_comment)
+        && text[start..end].lines().any(is_comment);
+    let (mut a, mut b) = cursor;
+    let mut at = text[..start].chars().count();
+    let mut out = String::with_capacity(end - start + 16);
+
+    for (index, line) in text[start..end].split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+
+        let indent = line.len() - line.trim_start().len();
+        let mark = at + line[..indent].chars().count();
+        let body = &line[indent..];
+        out.push_str(&line[..indent]);
+
+        if remove {
+            let kept = body
+                .strip_prefix("--")
+                .map_or(body, |b| b.strip_prefix(' ').unwrap_or(b));
+            let cut = body.len() - kept.len();
+            out.push_str(kept);
+
+            for c in [&mut a, &mut b] {
+                *c -= c.saturating_sub(mark).min(cut);
+            }
+
+            at += line.chars().count() - cut + 1;
+        } else if body.trim().is_empty() && start != end {
+            out.push_str(body);
+            at += line.chars().count() + 1;
+        } else {
+            out.push_str("-- ");
+            out.push_str(body);
+
+            for c in [&mut a, &mut b] {
+                if *c >= mark {
+                    *c += 3;
+                }
+            }
+
+            at += line.chars().count() + 4;
+        }
+    }
+
+    text.replace_range(start..end, &out);
+    (a, b)
+}
+
 /// Tables named in the editor text, by their lowercased name.
 fn tables_in_text<'a>(source: &'a CompletionSource, text: &str) -> Vec<&'a str> {
     let words: std::collections::HashSet<std::borrow::Cow<str>> = text
@@ -844,18 +927,23 @@ fn accept_completion(ctx: &egui::Context, id: egui::Id, state: &mut EditorState,
 
     state.text.replace_range(start..end, &replacement);
     let new_cursor = completion.start + replacement.chars().count();
-    state.cursor = (new_cursor, new_cursor);
-
-    if let Some(mut edit_state) = egui::TextEdit::load_state(ctx, id) {
-        edit_state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor))));
-        edit_state.store(ctx, id);
-    }
+    set_cursor(ctx, id, state, (new_cursor, new_cursor));
 
     // A mouse pick takes focus from the text box; give it back.
     ctx.memory_mut(|m| m.request_focus(id));
     true
+}
+
+/// Moves the selection, in the text box too: (cursor, other end).
+fn set_cursor(ctx: &egui::Context, id: egui::Id, state: &mut EditorState, cursor: (usize, usize)) {
+    state.cursor = cursor;
+
+    if let Some(mut edit_state) = egui::TextEdit::load_state(ctx, id) {
+        let mut range = CCursorRange::one(CCursor::new(cursor.0));
+        range.secondary = CCursor::new(cursor.1);
+        edit_state.cursor.set_char_range(Some(range));
+        edit_state.store(ctx, id);
+    }
 }
 
 fn draw_completion(
@@ -900,6 +988,26 @@ fn draw_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggles_comments_on_the_selected_lines() {
+        let original = "é1\n  select 2\n\nselect 3";
+        let mut text = original.to_owned();
+        // From inside line 2 to inside line 4.
+        let cursor = toggle_comment(&mut text, (8, 20));
+        assert_eq!(text, "é1\n  -- select 2\n\n-- select 3");
+        assert_eq!(cursor, (11, 26));
+        assert_eq!(toggle_comment(&mut text, cursor), (8, 20));
+        assert_eq!(text, original);
+
+        // A selection of whole lines leaves the next line alone.
+        let mut text = "a\nb".to_owned();
+        toggle_comment(&mut text, (0, 2));
+        assert_eq!(text, "-- a\nb");
+        // A cursor before the mark stays put.
+        assert_eq!(toggle_comment(&mut text, (0, 0)), (0, 0));
+        assert_eq!(text, "a\nb");
+    }
 
     #[test]
     fn keywords_are_sorted_for_binary_search() {

@@ -4,15 +4,15 @@ use egui::{RichText, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
 use crate::db::{ColumnInfo, ObjectKind};
+use crate::sqltext::contains_ignore_case;
 use crate::theme;
 
 use super::app::{App, SessionState};
-use super::connections::ConnectionForm;
-use super::dialogs::Dialog;
 use super::widgets;
 
 enum TreeAction {
     ToggleSchema(String),
+    LoadSchema(String),
     ToggleTable(String, String),
     Open(String, String),
     SelectTop(String, String),
@@ -23,17 +23,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
 
     if app.connections.is_empty() {
-        if widgets::empty_state(
-            ui,
-            &palette,
-            icon::DATABASE,
-            "No connections yet",
-            Some("Add connection"),
-        ) {
-            app.dialogs
-                .push(Dialog::Connection(Box::new(ConnectionForm::new_connection())));
-        }
-
+        widgets::empty_state(ui, &palette, icon::DATABASE, "Your tables show here.", None);
         return;
     }
 
@@ -102,6 +92,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             egui::TextEdit::singleline(&mut app.tree_filter)
                 .hint_text("Filter tables")
                 .frame(egui::Frame::NONE)
+                .align(egui::Align2::LEFT_CENTER)
+                .min_size(Vec2::new(0.0, 26.0))
                 .desired_width(ui.available_width() - 40.0),
         );
 
@@ -197,6 +189,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             if let Some(error) = &schema.error {
                 ui.horizontal(|ui| {
                     ui.add_space(36.0);
+
+                    if ui.link("Retry").on_hover_text(error).clicked() {
+                        actions.push(TreeAction::LoadSchema(schema.name.clone()));
+                    }
+
                     ui.label(RichText::new(error).color(palette.error));
                 });
             }
@@ -268,7 +265,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 });
 
                 if expanded {
-                    if schema.columns.is_none() {
+                    if schema.columns.is_none() && schema.loading {
                         ui.horizontal(|ui| {
                             ui.add_space(56.0);
                             ui.add(egui::Spinner::new().size(12.0));
@@ -299,6 +296,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     app.load_schema(&name);
                 }
             }
+            TreeAction::LoadSchema(name) => app.load_schema(&name),
             TreeAction::ToggleTable(schema, table) => {
                 if let Some(node) = app.cache_mut().and_then(|c| c.schema_mut(&schema))
                     && !node.expanded_tables.remove(&table)
@@ -414,23 +412,6 @@ fn name_matcher<'a>(needle: &str, mut names: impl Iterator<Item = &'a str>) -> f
     }
 }
 
-/// Case-insensitive `contains` that does not allocate for ASCII names.
-/// `needle` is already lowercase.
-fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-
-    if haystack.is_ascii() && needle.is_ascii() {
-        return haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
-    }
-
-    haystack.to_lowercase().contains(needle)
-}
-
 /// The needle is already lowercase.
 fn contains_subsequence(haystack: &str, needle: &str) -> bool {
     if haystack.is_ascii() && needle.is_ascii() {
@@ -517,8 +498,7 @@ fn connection_list(ui: &mut Ui, app: &mut App, max_height: f32) {
             ui.add_space(8.0);
 
             if ui.button(format!("{}  Add connection", icon::PLUS)).clicked() {
-                app.dialogs
-                    .push(Dialog::Connection(Box::new(ConnectionForm::new_connection())));
+                app.add_connection();
             }
         });
     });

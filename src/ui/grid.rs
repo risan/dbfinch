@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use egui::{Align2, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::config::Engine;
-use crate::editsql::{EditTarget, RowEdit};
+use crate::editsql::{EditTarget, RowEdit, TableView};
 use crate::export::{self, Selection};
 use crate::result::{ColumnMeta, ResultTable, is_cut};
 use crate::theme::{self, Palette, ROW_HEIGHT};
@@ -226,6 +226,11 @@ pub enum GridAction {
     LoadFullValue(usize, usize),
     /// Double-click on a cell that cannot be edited: show its value.
     ShowValue,
+    /// Order the table by a column; `true` is descending.
+    Sort(Option<(String, bool)>),
+    /// Show only the rows that match a condition.
+    Filter(String),
+    SaveCsv,
 }
 
 pub struct GridInput<'a> {
@@ -234,6 +239,8 @@ pub struct GridInput<'a> {
     pub engine: Engine,
     /// Name used in "Copy as INSERT".
     pub table_name: String,
+    /// Set when the table can be sorted and filtered on the server.
+    pub view: Option<&'a TableView>,
 }
 
 fn display<'a>(input: &'a GridInput<'_>, row: usize, col: usize) -> Option<&'a str> {
@@ -511,6 +518,45 @@ pub fn show(
                 palette.text_faint,
             );
             painter.vline(right - 0.5, cell.y_range(), Stroke::new(1.0, palette.border));
+
+            // Sorting: an arrow on the sorted column, and on the one pointed at.
+            if let Some(view) = input.view {
+                let button = Rect::from_center_size(pos2(right - 14.0, cell.top() + 12.0), Vec2::splat(18.0));
+                let order = view
+                    .sort
+                    .as_ref()
+                    .filter(|(name, _)| *name == meta.name)
+                    .map(|(_, d)| *d);
+                let pointed = response.hover_pos().is_some_and(|pos| cell.contains(pos));
+
+                if (order.is_some() || pointed) && button.left() > numbers.right() {
+                    let sort = ui
+                        .interact(button, id.with(("sort", col)), Sense::click())
+                        .on_hover_text("Sort by this column");
+                    let (glyph, next) = match order {
+                        None => (egui_phosphor::regular::ARROWS_DOWN_UP, Some((meta.name.clone(), false))),
+                        Some(false) => (egui_phosphor::regular::ARROW_UP, Some((meta.name.clone(), true))),
+                        Some(true) => (egui_phosphor::regular::ARROW_DOWN, None),
+                    };
+                    let fill = if sort.hovered() { palette.pressed } else { palette.panel };
+                    painter.rect_filled(button, 4.0, fill);
+                    painter.text(
+                        button.center(),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::proportional(12.0),
+                        if order.is_some() {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        },
+                    );
+
+                    if sort.clicked() {
+                        actions.push(GridAction::Sort(next));
+                    }
+                }
+            }
         }
 
         // Corner.
@@ -827,6 +873,15 @@ fn selection<'a>(state: &GridState, input: &'a GridInput<'_>) -> Option<Selectio
     Some(Selection { columns, rows })
 }
 
+/// Every row that was read, for saving to a file.
+pub fn all_rows(table: &ResultTable) -> Selection<'_> {
+    let columns: Vec<&ColumnMeta> = table.columns.iter().collect();
+    let rows = (0..table.row_count())
+        .map(|row| (0..columns.len()).map(|col| table.get(row, col)).collect())
+        .collect();
+    Selection { columns, rows }
+}
+
 /// Copy as CSV/JSON/INSERT: the selected cells, or the whole row when only
 /// one cell is selected (a one-column INSERT is rarely what anyone wants).
 fn export_selection<'a>(state: &GridState, input: &'a GridInput<'_>) -> Option<Selection<'a>> {
@@ -860,8 +915,11 @@ fn keyboard(
         return;
     }
 
-    let (copy_pressed, select_all, moves, edit_key, null_key) = ui.input_mut(|i| {
-        let copy = i.consume_key(Modifiers::COMMAND, Key::C) || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+    let (copy_pressed, with_names, select_all, moves, edit_key, null_key) = ui.input_mut(|i| {
+        let with_names = i.modifiers.shift;
+        let copy = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)
+            || i.consume_key(Modifiers::COMMAND, Key::C)
+            || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
         let all = i.consume_key(Modifiers::COMMAND, Key::A);
         let mut moves = Vec::new();
 
@@ -884,7 +942,7 @@ fn keyboard(
 
         let edit = i.consume_key(Modifiers::NONE, Key::F2) || i.consume_key(Modifiers::NONE, Key::Enter);
         let null = i.consume_key(Modifiers::COMMAND, Key::Num0);
-        (copy, all, moves, edit, null)
+        (copy, with_names, all, moves, edit, null)
     });
 
     if select_all {
@@ -910,7 +968,7 @@ fn keyboard(
         let count = selected.rows.len();
         copy(
             ui,
-            export::to_tsv(&selected),
+            export::to_tsv(&selected, with_names),
             &format!("{count} row{}", if count == 1 { "" } else { "s" }),
             actions,
         );
@@ -936,57 +994,66 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
     use egui_phosphor::regular as icon;
 
     let has_selection = state.range().is_some();
+    let mut item = |label: &str, keys: &str| {
+        let button = egui::Button::new(label).shortcut_text(keys);
+        let clicked = ui.add_enabled(has_selection, button).clicked();
 
-    if ui
-        .add_enabled(
-            has_selection,
-            egui::Button::new(format!("{}  Copy", icon::COPY)).shortcut_text("Ctrl+C"),
-        )
-        .clicked()
-    {
-        if let Some(selected) = selection(state, input) {
-            copy(ui, export::to_tsv(&selected), "as TSV", actions);
+        if clicked {
+            ui.close();
         }
 
-        ui.close();
+        clicked
+    };
+    let copied = if item(&format!("{}  Copy", icon::COPY), "Ctrl+C") {
+        selection(state, input).map(|s| (export::to_tsv(&s, false), "cells"))
+    } else if item("     Copy with column names", "Ctrl+Shift+C") {
+        selection(state, input).map(|s| (export::to_tsv(&s, true), "with column names"))
+    } else if item("     Copy as CSV", "") {
+        export_selection(state, input).map(|s| (export::to_csv(&s), "as CSV"))
+    } else if item("     Copy as JSON", "") {
+        export_selection(state, input).map(|s| (export::to_json(&s), "as JSON"))
+    } else if item("     Copy as INSERT", "") {
+        export_selection(state, input).map(|s| (export::to_insert(&s, input.engine, &input.table_name), "as INSERT"))
+    } else {
+        None
+    };
+
+    if let Some((text, what)) = copied {
+        copy(ui, text, what, actions);
     }
 
     if ui
-        .add_enabled(has_selection, egui::Button::new("     Copy as CSV"))
+        .button(format!("{}  Save all rows as CSV…", icon::DOWNLOAD_SIMPLE))
         .clicked()
     {
-        if let Some(selected) = export_selection(state, input) {
-            copy(ui, export::to_csv(&selected), "as CSV", actions);
-        }
-
+        actions.push(GridAction::SaveCsv);
         ui.close();
     }
 
-    if ui
-        .add_enabled(has_selection, egui::Button::new("     Copy as JSON"))
-        .clicked()
+    if input.view.is_some()
+        && let Some((row, col)) = state.cursor
+        && row < input.table.row_count()
     {
-        if let Some(selected) = export_selection(state, input) {
-            copy(ui, export::to_json(&selected), "as JSON", actions);
+        ui.separator();
+        let column = &input.table.columns[col];
+        let value = input.table.get(row, col);
+
+        for (matches, label) in [(true, "Show only rows with"), (false, "Hide rows with")] {
+            let shown = value.map_or("NULL".into(), |v| first_line(v, 24));
+            let glyph = if matches { icon::FUNNEL } else { "    " };
+            let condition = export::cell_condition(input.engine, column, value, matches);
+
+            if ui
+                .add_enabled(
+                    condition.is_some(),
+                    egui::Button::new(format!("{glyph}  {label} {} = {shown}", column.name)),
+                )
+                .clicked()
+            {
+                actions.extend(condition.map(GridAction::Filter));
+                ui.close();
+            }
         }
-
-        ui.close();
-    }
-
-    if ui
-        .add_enabled(has_selection, egui::Button::new("     Copy as INSERT"))
-        .clicked()
-    {
-        if let Some(selected) = export_selection(state, input) {
-            copy(
-                ui,
-                export::to_insert(&selected, input.engine, &input.table_name),
-                "as INSERT",
-                actions,
-            );
-        }
-
-        ui.close();
     }
 
     if let Some((row, col)) = state.cursor

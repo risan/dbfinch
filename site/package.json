@@ -1,0 +1,12 @@
+{
+  "name": "dbfinch-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "cf deploy ./public --profile risan --dry-run",
+    "deploy": "cf deploy ./public --profile risan"
+  },
+  "devDependencies": {
+    "cf": "^1.3.0"
+  }
+}

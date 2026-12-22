@@ -128,13 +128,24 @@ impl Conn {
     }
 
     pub async fn commit(&mut self) -> DbResult<()> {
-        self.in_transaction = false;
-        self.client.commit_transaction().await.map_err(to_error)
+        let result = self.client.commit_transaction().await.map_err(to_error);
+        self.transaction_ended(result).await
     }
 
     pub async fn rollback(&mut self) -> DbResult<()> {
-        self.in_transaction = false;
-        self.client.rollback_transaction().await.map_err(to_error)
+        let result = self.client.rollback_transaction().await.map_err(to_error);
+        self.transaction_ended(result).await
+    }
+
+    /// A refused COMMIT can leave the transaction open.
+    async fn transaction_ended(&mut self, result: DbResult<()>) -> DbResult<()> {
+        match &result {
+            Ok(()) => self.in_transaction = false,
+            Err(error) if error.lost => {}
+            Err(_) => self.sync_transaction_state().await,
+        }
+
+        result
     }
 
     /// After an interrupted read the stream can be out of step; start over.
@@ -196,7 +207,10 @@ impl Conn {
                 let text = &batch[chunk.range.clone()];
                 let first_line = batch_line + sqltext::line_of(batch, chunk.range.start) - 1;
 
-                let outcome = if chunk.returns_rows {
+                let outcome = if chunk.kind == ChunkKind::Counted {
+                    self.execute_counted(text, sink, cancel, may_have_transaction, &run.messages)
+                        .await
+                } else {
                     let server_cap = if chunk.can_limit_rows && may_have_transaction {
                         i32::try_from(run.budget.row_cap.saturating_add(1)).ok()
                     } else {
@@ -204,13 +218,17 @@ impl Conn {
                     };
                     self.stream_query(text, &mut run, sink, cancel, may_have_transaction, server_cap)
                         .await
-                } else {
-                    self.execute_counted(text, sink, cancel, may_have_transaction, &run.messages)
-                        .await
                 };
 
                 run.messages.forward(sink);
                 outcome.map_err(|e| e.with_line_offset(first_line))?;
+
+                if chunk.kind == ChunkKind::Ddl {
+                    sink(ExecEvent::Affected {
+                        statement: statement_label(Engine::SqlServer, text),
+                        rows: 0,
+                    });
+                }
             }
         }
 
@@ -238,7 +256,7 @@ impl Conn {
 
         let result = result.map_err(to_error)?;
         let counts = result.rows_affected();
-        let label = statement_label(text);
+        let label = statement_label(Engine::SqlServer, text);
 
         if counts.is_empty() {
             sink(ExecEvent::Affected {
@@ -592,7 +610,7 @@ impl Conn {
 async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
     let connection = &request.connection;
     let mut config = Config::new();
-    config.host(&connection.host);
+    config.host(connection.host_name());
     config.port(connection.port);
     config.application_name(APPLICATION_NAME);
 
@@ -626,10 +644,12 @@ async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
         }
     }
 
-    let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| DbError {
-        unreachable: is_unreachable_tcp_error(e.kind()),
-        ..DbError::new(format!("Cannot reach {}: {e}", connection.address()))
-    })?;
+    let tcp = TcpStream::connect((connection.host_name(), connection.port))
+        .await
+        .map_err(|e| DbError {
+            unreachable: is_unreachable_tcp_error(e.kind()),
+            ..DbError::new(format!("Cannot reach {}: {e}", connection.address()))
+        })?;
     tcp.set_nodelay(true).map_err(|e| DbError::new(e.to_string()))?;
 
     let mut client = Client::connect(config, tcp.compat_write()).await.map_err(to_error)?;
@@ -647,8 +667,18 @@ async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
 
 struct Chunk {
     range: std::ops::Range<usize>,
-    returns_rows: bool,
+    kind: ChunkKind,
     can_limit_rows: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkKind {
+    Rows,
+    /// Reports the rows it changed.
+    Counted,
+    /// Changes the schema. Sent as a plain batch: under `sp_executesql` a
+    /// `#temp` table would be dropped as soon as the call returns.
+    Ddl,
 }
 
 /// Splits a GO batch into requests. Statements are sent one by one (to get
@@ -658,7 +688,7 @@ fn split_batch(batch: &str) -> Vec<Chunk> {
     let whole = || {
         vec![Chunk {
             range: 0..batch.len(),
-            returns_rows: true,
+            kind: ChunkKind::Rows,
             can_limit_rows: false,
         }]
     };
@@ -685,7 +715,7 @@ fn split_batch(batch: &str) -> Vec<Chunk> {
             && !text.contains("@@");
         chunks.push(Chunk {
             range,
-            returns_rows: parsed.iter().any(returns_rows),
+            kind: parsed.first().map_or(ChunkKind::Rows, chunk_kind),
             can_limit_rows,
         });
     }
@@ -709,14 +739,20 @@ fn is_simple(statement: &Statement) -> bool {
     )
 }
 
-fn returns_rows(statement: &Statement) -> bool {
-    match statement {
+fn chunk_kind(statement: &Statement) -> ChunkKind {
+    let returns_rows = match statement {
         Statement::Query(_) => true,
         Statement::Insert(insert) => insert.returning.is_some() || insert.output.is_some(),
         Statement::Update(update) => update.output.is_some(),
         Statement::Delete(delete) => delete.output.is_some(),
         Statement::Merge(merge) => merge.output.is_some(),
-        _ => false,
+        _ => return ChunkKind::Ddl,
+    };
+
+    if returns_rows {
+        ChunkKind::Rows
+    } else {
+        ChunkKind::Counted
     }
 }
 
@@ -810,10 +846,17 @@ pub fn full_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
         ColumnData::Numeric(v) => v.and_then(|n| owned(numeric_text(n))),
         ColumnData::Xml(v) => v.as_ref().and_then(|x| owned(x.to_string())),
         ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
-            time::PrimitiveDateTime::from_sql(data)
-                .ok()
-                .flatten()
-                .and_then(|dt| owned(super::format_datetime(dt.date(), dt.time())))
+            let value = time::PrimitiveDateTime::from_sql(data).ok().flatten()?;
+            let mut time = value.time();
+
+            // `datetime` counts 1/300 s: show .003 as the server does, not
+            // .003333333, which it would refuse to read back.
+            if matches!(data, ColumnData::DateTime(_)) {
+                let millis = (time.nanosecond() + 500_000) / 1_000_000;
+                time = time.replace_nanosecond(millis * 1_000_000).unwrap_or(time);
+            }
+
+            owned(super::format_datetime(value.date(), time))
         }
         ColumnData::Date(_) => time::Date::from_sql(data)
             .ok()
@@ -918,17 +961,16 @@ mod tests {
     #[test]
     fn splits_simple_batches_by_statement() {
         let chunks = split_batch("SELECT 1; UPDATE t SET a = 1 WHERE b = 2; INSERT INTO t VALUES (1)");
-        assert_eq!(chunks.len(), 3);
-        assert!(chunks[0].returns_rows);
-        assert!(!chunks[1].returns_rows);
-        assert!(!chunks[2].returns_rows);
+        let kinds: Vec<_> = chunks.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [ChunkKind::Rows, ChunkKind::Counted, ChunkKind::Counted]);
+        assert_eq!(split_batch("CREATE TABLE #t (a int)")[0].kind, ChunkKind::Ddl);
     }
 
     #[test]
     fn keeps_variable_batches_whole() {
         let chunks = split_batch("DECLARE @x int = 1; SELECT @x;");
         assert_eq!(chunks.len(), 1);
-        assert!(chunks[0].returns_rows);
+        assert_eq!(chunks[0].kind, ChunkKind::Rows);
     }
 
     #[test]

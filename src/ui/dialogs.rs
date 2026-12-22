@@ -20,6 +20,15 @@ pub enum Dialog {
     CloseTab {
         tab: u64,
     },
+    DiscardEdits {
+        tab: u64,
+        count: usize,
+    },
+    RenameTab {
+        tab: u64,
+        title: String,
+        focus: bool,
+    },
     Quit,
     ConfirmRun {
         tab: u64,
@@ -44,7 +53,14 @@ pub enum Dialog {
         query: String,
         focus: bool,
     },
-    Settings,
+    Settings(SettingsPage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Shortcuts,
+    About,
 }
 
 enum Outcome {
@@ -52,22 +68,45 @@ enum Outcome {
     Close,
 }
 
-pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("Ctrl+Enter", "Run the selection, or the statement under the cursor"),
-    ("Ctrl+Shift+Enter", "Run the whole tab"),
-    ("Esc", "Cancel the running query (or close a popup)"),
-    ("Ctrl+T", "New query tab"),
-    ("Ctrl+W", "Close tab"),
-    ("Ctrl+Tab", "Next tab"),
-    ("Ctrl+P", "Go to table"),
-    ("Ctrl+H", "Query history"),
-    ("Ctrl+Space", "Autocomplete"),
-    ("Ctrl+C", "Copy selected cells as TSV"),
-    ("Ctrl+A", "Select all cells (in the grid)"),
-    ("F2 / Enter", "Edit the selected cell"),
-    ("Ctrl+0", "Set the selected cell to NULL"),
-    ("F5", "Refresh the schema tree"),
-    ("Ctrl+,", "Settings"),
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "RUN",
+        &[
+            ("Ctrl+Enter", "Run the selection, or the statement under the cursor"),
+            ("Ctrl+Shift+Enter", "Run the whole tab"),
+            ("Esc", "Cancel the running query, or close a popup"),
+        ],
+    ),
+    (
+        "WRITE",
+        &[
+            ("Ctrl+Space", "Autocomplete"),
+            ("Ctrl+/", "Comment or uncomment the lines"),
+            ("Ctrl+H", "Query history"),
+        ],
+    ),
+    (
+        "MOVE AROUND",
+        &[
+            ("Ctrl+P", "Go to table"),
+            ("Ctrl+T", "New query tab"),
+            ("Ctrl+W", "Close tab"),
+            ("Ctrl+Tab", "Next tab (with Shift: previous)"),
+            ("F5", "Refresh the schema tree"),
+            ("Ctrl+,", "Settings"),
+            ("F1", "This list"),
+        ],
+    ),
+    (
+        "RESULTS",
+        &[
+            ("Ctrl+A", "Select all cells"),
+            ("Ctrl+C", "Copy the selected cells"),
+            ("Ctrl+Shift+C", "Copy them with column names"),
+            ("F2 / Enter", "Edit the selected cell"),
+            ("Ctrl+0", "Set the selected cell to NULL"),
+        ],
+    ),
 ];
 
 pub fn show(ctx: &egui::Context, app: &mut App) {
@@ -115,6 +154,26 @@ fn title(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
 }
 
+/// The confirm and cancel buttons of a question; `None` until one is clicked.
+fn answer(ui: &mut Ui, palette: &theme::Palette, label: &str, danger: bool) -> Option<bool> {
+    ui.add_space(8.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let confirm = if danger {
+            widgets::danger_button(ui, palette, label)
+        } else {
+            widgets::primary_button(ui, palette, label)
+        };
+        let cancel = widgets::secondary_button(ui, "Cancel");
+
+        if confirm.clicked() {
+            Some(true)
+        } else {
+            cancel.clicked().then_some(false)
+        }
+    })
+    .inner
+}
+
 fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
     let palette = app.palette;
 
@@ -136,21 +195,62 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             ui.label(format!(
                 "\"{name}\" and its saved password will be removed. Its query history stays on disk."
             ));
-            ui.add_space(8.0);
-            let mut outcome = Outcome::Keep;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::danger_button(ui, &palette, "Delete").clicked() {
-                        connections::delete_connection(app, id);
-                        outcome = Outcome::Close;
-                    }
+            match answer(ui, &palette, "Delete", true) {
+                Some(true) => connections::delete_connection(app, id),
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
 
-                    if widgets::secondary_button(ui, "Cancel").clicked() {
-                        outcome = Outcome::Close;
+            Outcome::Close
+        }
+        Dialog::DiscardEdits { tab, count } => {
+            ui.set_width(420.0);
+            title(ui, "Discard your changes?");
+            ui.label(format!(
+                "{count} changed row{} in this tab {} not applied yet.",
+                if *count == 1 { "" } else { "s" },
+                if *count == 1 { "is" } else { "are" }
+            ));
+
+            match answer(ui, &palette, "Discard and close", true) {
+                Some(true) => {
+                    if let Some(index) = app.tab_index(*tab) {
+                        app.close_tab(index, true);
                     }
-                });
-            });
-            outcome
+                }
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::RenameTab {
+            tab,
+            title: name,
+            focus,
+        } => {
+            ui.set_width(360.0);
+            title(ui, "Rename tab");
+            let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+
+            if std::mem::take(focus) {
+                edit.request_focus();
+            }
+
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            match answer(ui, &palette, "Rename", false).or(enter.then_some(true)) {
+                Some(true) if !name.trim().is_empty() => {
+                    if let Some(index) = app.tab_index(*tab) {
+                        app.tabs[index].title = name.trim().to_owned();
+                        app.save_state();
+                    }
+                }
+                Some(false) => {}
+                _ => return Outcome::Keep,
+            }
+
+            Outcome::Close
         }
         Dialog::CloseTab { tab } => {
             ui.set_width(440.0);
@@ -161,21 +261,15 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             let tab = *tab;
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::primary_button(ui, &palette, "Commit and close").clicked() {
+                    let commit = widgets::primary_button(ui, &palette, "Commit and close").clicked();
+                    let roll_back = widgets::secondary_button(ui, "Roll back and close").clicked();
+
+                    if commit || roll_back {
                         if let Some(index) = app.tab_index(tab) {
                             app.tabs[index].close_after_transaction = true;
                         }
 
-                        app.end_transaction(tab, TxAction::Commit);
-                        outcome = Outcome::Close;
-                    }
-
-                    if widgets::secondary_button(ui, "Roll back and close").clicked() {
-                        if let Some(index) = app.tab_index(tab) {
-                            app.tabs[index].close_after_transaction = true;
-                        }
-
-                        app.end_transaction(tab, TxAction::Rollback);
+                        app.end_transaction(tab, if commit { TxAction::Commit } else { TxAction::Rollback });
                         outcome = Outcome::Close;
                     }
 
@@ -188,33 +282,32 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
         }
         Dialog::Quit => {
             ui.set_width(440.0);
-            title(ui, "Quit with uncommitted changes?");
-            let open: Vec<String> = app
-                .tabs
-                .iter()
-                .filter(|t| t.in_transaction)
-                .map(|t| t.title.clone())
-                .collect();
-            ui.label(format!(
-                "These tabs have open transactions: {}. Quitting rolls them back.",
-                open.join(", ")
-            ));
-            ui.add_space(8.0);
-            let mut outcome = Outcome::Keep;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::danger_button(ui, &palette, "Roll back and quit").clicked() {
-                        app.allow_close = true;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        outcome = Outcome::Close;
-                    }
+            title(ui, "Quit and lose changes?");
+            let titles = |lost: fn(&super::app::Tab) -> bool| {
+                let titles: Vec<&str> = app.tabs.iter().filter(|t| lost(t)).map(|t| t.title.as_str()).collect();
+                titles.join(", ")
+            };
+            let open = titles(|t| t.in_transaction);
+            let pending = titles(|t| t.pending_edits() > 0);
 
-                    if widgets::secondary_button(ui, "Cancel").clicked() {
-                        outcome = Outcome::Close;
-                    }
-                });
-            });
-            outcome
+            if !open.is_empty() {
+                ui.label(format!("Not committed, will be rolled back: {open}"));
+            }
+
+            if !pending.is_empty() {
+                ui.label(format!("Edited but not applied: {pending}"));
+            }
+
+            match answer(ui, &palette, "Quit anyway", true) {
+                Some(true) => {
+                    app.allow_close = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
         }
         Dialog::ConfirmRun {
             tab,
@@ -240,27 +333,14 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             }
 
             code_block(ui, app, sql, 220.0);
-            ui.add_space(8.0);
-            let mut outcome = Outcome::Keep;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let run = if *prod || !dangers.is_empty() {
-                        widgets::danger_button(ui, &palette, "Run")
-                    } else {
-                        widgets::primary_button(ui, &palette, "Run")
-                    };
 
-                    if run.clicked() {
-                        app.start_run(*tab, sql.clone(), *first_line);
-                        outcome = Outcome::Close;
-                    }
+            match answer(ui, &palette, "Run", *prod || !dangers.is_empty()) {
+                Some(true) => app.start_run(*tab, sql.clone(), *first_line),
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
 
-                    if widgets::secondary_button(ui, "Cancel").clicked() {
-                        outcome = Outcome::Close;
-                    }
-                });
-            });
-            outcome
+            Outcome::Close
         }
         Dialog::ApplyPreview {
             tab,
@@ -279,31 +359,18 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
                 "Runs in one transaction. If any statement fails, nothing is changed.",
             );
             code_block(ui, app, preview, 320.0);
-            ui.add_space(8.0);
-            let mut outcome = Outcome::Keep;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let apply = if *prod {
-                        widgets::danger_button(ui, &palette, "Apply")
-                    } else {
-                        widgets::primary_button(ui, &palette, "Apply")
-                    };
 
-                    if apply.clicked() {
-                        app.apply_edits(*tab);
-                        outcome = Outcome::Close;
-                    }
+            match answer(ui, &palette, "Apply", *prod) {
+                Some(true) => app.apply_edits(*tab),
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
 
-                    if widgets::secondary_button(ui, "Cancel").clicked() {
-                        outcome = Outcome::Close;
-                    }
-                });
-            });
-            outcome
+            Outcome::Close
         }
         Dialog::GoToTable { query, selected, focus } => go_to_table(ui, app, query, selected, focus),
         Dialog::History { query, focus } => history(ui, app, query, focus),
-        Dialog::Settings => settings(ui, app),
+        Dialog::Settings(page) => settings(ui, app, page),
     }
 }
 
@@ -362,9 +429,7 @@ fn go_to_table(ui: &mut Ui, app: &mut App, query: &mut String, selected: &mut us
         match &schema.objects {
             Some(objects) => {
                 for object in objects {
-                    let name = object.name.to_lowercase();
-
-                    if lower.is_empty() || name.contains(&lower) {
+                    if crate::sqltext::contains_ignore_case(&object.name, &lower) {
                         matches.push((
                             schema.name.clone(),
                             object.name.clone(),
@@ -544,72 +609,161 @@ fn close_button(ui: &mut Ui) -> Outcome {
     outcome
 }
 
-fn settings(ui: &mut Ui, app: &mut App) -> Outcome {
+fn settings(ui: &mut Ui, app: &mut App, page: &mut SettingsPage) -> Outcome {
     let palette = app.palette;
-    ui.set_width(520.0);
-    title(ui, "Settings");
+    ui.set_width(540.0);
+    ui.horizontal(|ui| {
+        for (choice, label) in [
+            (SettingsPage::General, "General"),
+            (SettingsPage::Shortcuts, "Shortcuts"),
+            (SettingsPage::About, "About"),
+        ] {
+            let text = RichText::new(label).font(theme::medium(14.0));
 
-    egui::Grid::new("settings")
-        .num_columns(2)
-        .spacing(Vec2::new(16.0, 10.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new("Theme").color(palette.text_muted));
-            ui.horizontal(|ui| {
-                let before = app.settings.theme;
+            if ui.selectable_label(*page == choice, text).clicked() {
+                *page = choice;
+            }
+        }
+    });
+    widgets::hairline(ui, &palette);
+    ui.add_space(10.0);
 
-                for (choice, label) in [
-                    (ThemeChoice::System, "Follow Windows"),
-                    (ThemeChoice::Light, "Light"),
-                    (ThemeChoice::Dark, "Dark"),
-                ] {
-                    ui.selectable_value(&mut app.settings.theme, choice, label);
-                }
-
-                if app.settings.theme != before {
-                    app.apply_theme_choice(ui.ctx());
-                    app.save_settings();
-                }
-            });
-            ui.end_row();
-
-            ui.label(RichText::new("Row cap").color(palette.text_muted));
-            ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::DragValue::new(&mut app.settings.row_cap)
-                        .range(100..=50_000)
-                        .speed(50.0)
-                        .suffix(" rows"),
-                );
-
-                // Save once the drag ends, not on every step of it.
-                if response.drag_stopped() || (response.changed() && !response.dragged()) {
-                    app.save_settings();
-                }
-
-                widgets::muted(ui, &palette, "Reading stops here, or at 40 MB.");
-            });
-            ui.end_row();
+    // Every page is as tall, so the tabs stay under the pointer. Small
+    // windows and large scaling get a scroll bar.
+    let height = (ui.ctx().content_rect().height() - 180.0).clamp(160.0, 380.0);
+    egui::ScrollArea::vertical()
+        .id_salt(*page as u8)
+        .auto_shrink([false, false])
+        .max_height(height)
+        .show(ui, |ui| match page {
+            SettingsPage::General => general_settings(ui, app),
+            SettingsPage::Shortcuts => shortcut_list(ui, &palette),
+            SettingsPage::About => about(ui, app),
         });
 
-    ui.add_space(12.0);
-    widgets::section_label(ui, &palette, "KEYBOARD SHORTCUTS");
-    // Leave room for the rest of the dialog on small windows and large scaling.
-    let max_height = (ui.ctx().content_rect().height() - 360.0).max(120.0);
-    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-        egui::Grid::new("shortcuts")
+    close_button(ui)
+}
+
+/// One setting: its name, its control, and what it does in plain words.
+fn setting(ui: &mut Ui, palette: &theme::Palette, name: &str, help: &str, control: impl FnOnce(&mut Ui)) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(150.0, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(150.0);
+                ui.label(name);
+            },
+        );
+        control(ui);
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(158.0);
+        ui.set_height(16.0);
+        ui.label(RichText::new(help).size(11.5).color(palette.text_faint));
+    });
+    ui.add_space(10.0);
+}
+
+fn general_settings(ui: &mut Ui, app: &mut App) {
+    let palette = app.palette;
+    let before = app.settings.clone();
+    let mut dragging = false;
+
+    widgets::section_label(ui, &palette, "APPEARANCE");
+    setting(ui, &palette, "Theme", "Colors of the whole window.", |ui| {
+        for (choice, label) in [
+            (ThemeChoice::System, "Follow Windows"),
+            (ThemeChoice::Light, "Light"),
+            (ThemeChoice::Dark, "Dark"),
+        ] {
+            ui.selectable_value(&mut app.settings.theme, choice, label);
+        }
+    });
+    setting(
+        ui,
+        &palette,
+        "Size",
+        "Makes text and buttons smaller or larger.",
+        |ui| {
+            for scale in crate::config::TEXT_SCALES {
+                ui.selectable_value(&mut app.settings.text_scale, scale, format!("{scale}%"));
+            }
+        },
+    );
+
+    ui.add_space(6.0);
+    widgets::section_label(ui, &palette, "ROWS");
+    let mut rows = |ui: &mut Ui, value: &mut usize, least: usize| {
+        let drag = ui.add(
+            egui::DragValue::new(value)
+                .range(least..=crate::config::MAX_ROW_CAP)
+                .speed(20.0)
+                .suffix(" rows"),
+        );
+        dragging |= drag.dragged();
+    };
+    setting(
+        ui,
+        &palette,
+        "Opening a table",
+        "How many rows a table shows at first.",
+        |ui| rows(ui, &mut app.settings.table_rows, 10),
+    );
+    setting(
+        ui,
+        &palette,
+        "Running a query",
+        "Reading stops at this many rows, or at 40 MB, to keep memory low.",
+        |ui| rows(ui, &mut app.settings.row_cap, 100),
+    );
+
+    if app.settings.theme != before.theme || app.settings.text_scale != before.text_scale {
+        app.apply_theme_choice(ui.ctx());
+    }
+
+    // A drag changes the value on every frame; it is saved again on exit.
+    if app.settings != before && !dragging {
+        app.save_settings();
+    }
+}
+
+fn shortcut_list(ui: &mut Ui, palette: &theme::Palette) {
+    for (group, shortcuts) in SHORTCUTS {
+        widgets::section_label(ui, palette, group);
+        egui::Grid::new(group)
             .num_columns(2)
-            .spacing(Vec2::new(16.0, 6.0))
-            .striped(false)
+            .min_col_width(150.0)
+            .spacing(Vec2::new(8.0, 6.0))
             .show(ui, |ui| {
-                for (keys, what) in SHORTCUTS {
-                    ui.label(RichText::new(*keys).font(theme::mono()).color(palette.text));
+                for (keys, what) in *shortcuts {
+                    ui.label(RichText::new(*keys).font(theme::mono()));
                     ui.label(RichText::new(*what).color(palette.text_muted));
                     ui.end_row();
                 }
             });
+        ui.add_space(8.0);
+    }
+}
+
+fn about(ui: &mut Ui, app: &mut App) {
+    let palette = app.palette;
+    ui.label(RichText::new(crate::config::APP_NAME).font(theme::medium(18.0)));
+    widgets::muted(ui, &palette, concat!("Version ", env!("CARGO_PKG_VERSION")));
+    ui.horizontal(|ui| {
+        ui.hyperlink_to("Website", "https://dbfinch.risanb.com");
+        ui.hyperlink_to("Source code", env!("CARGO_PKG_REPOSITORY"));
     });
 
-    ui.add_space(8.0);
-    widgets::muted(ui, &palette, format!("Files: {}", app.dirs.root.display()));
-    close_button(ui)
+    ui.add_space(10.0);
+    widgets::section_label(ui, &palette, "YOUR DATA");
+    ui.label("Passwords are kept in Windows Credential Manager. Everything else is in one folder:");
+    ui.label(RichText::new(app.dirs.root.display().to_string()).font(theme::mono()));
+
+    if ui.button(format!("{}  Open folder", icon::FOLDER_OPEN)).clicked()
+        && let Err(error) = std::process::Command::new("explorer").arg(&app.dirs.root).spawn()
+    {
+        app.toasts.show(format!("Could not open the folder: {error}"));
+    }
 }

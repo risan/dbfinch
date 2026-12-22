@@ -1,10 +1,11 @@
 [package]
 name = "dbfinch"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "A Windows desktop database browser for SQL Server, PostgreSQL and MySQL"
 license = "MIT"
 repository = "https://github.com/risan/dbfinch"
+homepage = "https://dbfinch.risanb.com"
 readme = "README.md"
 keywords = ["sql", "database", "sql-server", "postgresql", "mysql"]
 categories = ["database", "gui"]
@@ -24,13 +25,13 @@ glow = ["eframe/glow"]
 wgpu = ["eframe/wgpu"]
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "persistence", "clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "persistence", "clipboard", "system_fonts"] }
 egui = "0.38"
 egui-phosphor = "0.15"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = "0.3"
-tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls", "time", "rust_decimal", "winauth"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls", "time"] }
 tokio-postgres = "0.7"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
@@ -42,9 +43,9 @@ toml = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 raw-window-handle = "0.6"
-rust_decimal = "1"
 url = "2"
 percent-encoding = "2"
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -59,7 +60,7 @@ windows = { version = "0.101", features = [
 winresource = "0.1"
 
 [dev-dependencies]
-skrifa = "0.49"
+skrifa = "0.50"
 
 [profile.release]
 lto = true

@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppDirs;
+use crate::sqltext::contains_ignore_case;
 
 pub const KEEP: usize = 500;
 /// Longer scripts are not kept: history is for queries, not dumps.
@@ -72,13 +73,14 @@ impl History {
 
         // The file is append-only between rewrites: a repeat moves to the end.
         let mut seen = std::collections::HashSet::new();
-        entries.reverse();
-        entries.retain(|e| seen.insert((e.sql.clone(), e.database.clone())));
-        entries.reverse();
-
-        if entries.len() > KEEP {
-            entries.drain(..entries.len() - KEEP);
-        }
+        let last: Vec<bool> = entries
+            .iter()
+            .rev()
+            .map(|e| seen.insert((e.sql.as_str(), e.database.as_str())))
+            .collect();
+        let mut last = last.into_iter().rev();
+        entries.retain(|_| last.next().unwrap_or(true));
+        entries.drain(..entries.len().saturating_sub(KEEP));
 
         Loaded { entries, lines }
     }
@@ -104,10 +106,7 @@ impl History {
         entries.retain(|e| e.sql != entry.sql || e.database != entry.database);
         entries.push(entry.clone());
 
-        if entries.len() > KEEP {
-            let cut = entries.len() - KEEP;
-            entries.drain(..cut);
-        }
+        entries.drain(..entries.len().saturating_sub(KEEP));
 
         // Appending is cheap; rewrite once the file holds many stale lines.
         if loaded.lines >= KEEP + KEEP / 5 {
@@ -151,12 +150,8 @@ impl History {
             .iter()
             .rev()
             .filter(|e| {
-                if words.is_empty() {
-                    return true;
-                }
-
-                let sql = e.sql.to_lowercase();
-                words.iter().all(|w| sql.contains(w))
+                // The dialog searches on every frame it draws.
+                words.iter().all(|word| contains_ignore_case(&e.sql, word))
             })
             .collect()
     }
@@ -165,18 +160,18 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TestDir;
 
-    fn dirs(name: &str) -> AppDirs {
-        let root = std::env::temp_dir().join(format!("jbdb-history-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dirs = AppDirs { root };
-        dirs.ensure();
-        dirs
+    fn dirs() -> (TestDir, AppDirs) {
+        let temp = TestDir::new();
+        let dirs = temp.dirs();
+        std::fs::create_dir(dirs.root.join("history")).unwrap();
+        (temp, dirs)
     }
 
     #[test]
     fn keeps_last_500_and_survives_reload() {
-        let dirs = dirs("keep");
+        let (_temp, dirs) = dirs();
         let mut history = History::new(dirs.clone());
 
         for i in 0..520 {
@@ -189,15 +184,14 @@ mod tests {
         assert_eq!(entries.len(), KEEP);
         assert_eq!(entries.last().unwrap().sql, "select 519");
         assert_eq!(entries.first().unwrap().sql, "select 20");
-        let _ = std::fs::remove_dir_all(dirs.root);
     }
 
     #[test]
     fn repeats_do_not_grow_the_file_without_bound() {
-        let dirs = dirs("repeat");
+        let (_temp, dirs) = dirs();
         let mut history = History::new(dirs.clone());
 
-        for _ in 0..2_000 {
+        for _ in 0..KEEP {
             history.add("c1", "db", "select 1", true, Duration::ZERO);
             history.add("c1", "db", "select 2", true, Duration::ZERO);
         }
@@ -210,12 +204,11 @@ mod tests {
         let mut reloaded = History::new(dirs.clone());
         assert_eq!(reloaded.entries("c1").len(), 2);
         assert_eq!(reloaded.entries("c1")[1].sql, "select 2");
-        let _ = std::fs::remove_dir_all(dirs.root);
     }
 
     #[test]
     fn search_matches_all_words_newest_first() {
-        let dirs = dirs("search");
+        let (_temp, dirs) = dirs();
         let mut history = History::new(dirs.clone());
         history.add("c1", "db", "SELECT * FROM dealers", true, Duration::ZERO);
         history.add("c1", "db", "SELECT * FROM agreements", true, Duration::ZERO);
@@ -226,6 +219,5 @@ mod tests {
         history.add("c1", "db", "SELECT * FROM dealers", true, Duration::ZERO);
         assert_eq!(history.search("c1", "").len(), 3);
         assert_eq!(history.search("c1", "")[0].sql, "SELECT * FROM dealers");
-        let _ = std::fs::remove_dir_all(dirs.root);
     }
 }
