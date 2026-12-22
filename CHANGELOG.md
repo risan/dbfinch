@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 (2026-12-23)
+
+**New**
+
+- DBFinch can update itself. It asks GitHub for a new version once a day and shows a button when there is one. Press **Update and restart** and it downloads the new version, checks its signature and reopens with your tabs in place.
+- Nothing installs unless you say so. Unsaved edits and open transactions are asked about first.
+- **Settings** has a switch for the daily check and a **Check now** button.
+
+Versions before 0.3.0 can't update themselves, so download this one by hand.
+
+[Release notes and downloads](https://github.com/risan/dbfinch/releases/tag/v0.3.0)
+
 ## 0.2.0 (2026-12-23)
 
 **New**

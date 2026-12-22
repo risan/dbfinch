@@ -1,9 +1,12 @@
 //! Modal dialogs. Only one shows at a time: the last one pushed.
 
+use std::sync::atomic::Ordering;
+
 use egui::{RichText, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
 use crate::config::ThemeChoice;
+use crate::update::{self, State as UpdateState};
 use crate::worker::TxAction;
 
 use super::app::App;
@@ -54,6 +57,7 @@ pub enum Dialog {
         focus: bool,
     },
     Settings(SettingsPage),
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +143,11 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
         && let Some(id) = form.test_id
     {
         app.tests.remove(&id);
+    }
+
+    // Staying open after all: a later, ordinary quit must not start the app again.
+    if !keep && matches!(dialog, Dialog::Quit) && !app.allow_close {
+        app.updater.restart.store(false, Ordering::Relaxed);
     }
 
     if keep {
@@ -280,6 +289,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             });
             outcome
         }
+        Dialog::Update => update(ui, app),
         Dialog::Quit => {
             ui.set_width(440.0);
             title(ui, "Quit and lose changes?");
@@ -666,6 +676,74 @@ fn setting(ui: &mut Ui, palette: &theme::Palette, name: &str, help: &str, contro
     ui.add_space(10.0);
 }
 
+fn update(ui: &mut Ui, app: &mut App) -> Outcome {
+    let palette = app.palette;
+    ui.set_width(420.0);
+
+    let (confirm, cancel) = match &app.updater.state {
+        UpdateState::Available(release) => {
+            title(ui, &format!("DBFinch {} is available", release.version));
+            ui.label(concat!(
+                "You have ",
+                env!("CARGO_PKG_VERSION"),
+                ". Your connections, settings and tabs stay as they are."
+            ));
+            ui.hyperlink_to("What’s new", release.notes_url());
+            ("Update and restart", "Not now")
+        }
+        UpdateState::Failed(_, error) => {
+            title(ui, "The update did not work");
+            ui.label(error);
+            ui.label("DBFinch is unchanged. You can try again, or replace the file yourself.");
+            ui.hyperlink_to("Open the download page", update::download_page());
+            ("Try again", "Close")
+        }
+        UpdateState::Downloading(version) => {
+            title(ui, &format!("Updating to {version}"));
+            ui.visuals_mut().extreme_bg_color = palette.border;
+            ui.add(
+                egui::ProgressBar::new(f32::from(app.updater.percent()) / 100.0)
+                    .desired_height(8.0)
+                    .fill(palette.accent),
+            );
+            widgets::muted(ui, &palette, "You can hide this and keep working.");
+            ("", "Hide")
+        }
+        UpdateState::Installed(version) => {
+            title(ui, &format!("DBFinch {version} is ready"));
+            ui.label("It starts the next time you open DBFinch, or now if you restart.");
+            ("Restart now", "Later")
+        }
+        _ => return Outcome::Close,
+    };
+
+    ui.add_space(8.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let confirmed = !confirm.is_empty() && widgets::primary_button(ui, &palette, confirm).clicked();
+
+        if widgets::secondary_button(ui, cancel).clicked() {
+            return Outcome::Close;
+        }
+
+        if confirmed {
+            match &app.updater.state {
+                UpdateState::Installed(_) => {
+                    app.restart(ui.ctx());
+                    return Outcome::Close;
+                }
+                UpdateState::Available(release) | UpdateState::Failed(release, _) => {
+                    let release = release.clone();
+                    app.updater.install(release);
+                }
+                _ => {}
+            }
+        }
+
+        Outcome::Keep
+    })
+    .inner
+}
+
 fn general_settings(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
     let before = app.settings.clone();
@@ -718,6 +796,41 @@ fn general_settings(ui: &mut Ui, app: &mut App) {
         "Reading stops at this many rows, or at 40 MB, to keep memory low.",
         |ui| rows(ui, &mut app.settings.row_cap, 100),
     );
+
+    ui.add_space(6.0);
+    widgets::section_label(ui, &palette, "UPDATES");
+    setting(
+        ui,
+        &palette,
+        "New versions",
+        "Asks GitHub once a day. You decide when to install.",
+        |ui| {
+            ui.checkbox(&mut app.settings.check_updates, "Check automatically");
+
+            match &app.updater.state {
+                UpdateState::Checking => {
+                    widgets::muted(ui, &palette, "Checking…");
+                }
+                UpdateState::UpToDate => {
+                    widgets::muted(ui, &palette, "You have the latest version");
+                }
+                UpdateState::Idle | UpdateState::CheckFailed(_) => {
+                    if ui.button("Check now").clicked() {
+                        app.updater.check_now();
+                    }
+                }
+                _ => {
+                    if ui.button("Show the new version").clicked() {
+                        app.dialogs.push(Dialog::Update);
+                    }
+                }
+            }
+        },
+    );
+
+    if let UpdateState::CheckFailed(error) = &app.updater.state {
+        ui.label(RichText::new(error).color(palette.error));
+    }
 
     if app.settings.theme != before.theme || app.settings.text_scale != before.text_scale {
         app.apply_theme_choice(ui.ctx());

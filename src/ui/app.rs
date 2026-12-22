@@ -13,6 +13,7 @@ use crate::result::{BYTE_BUDGET, Capped, ColKind, ResultTable};
 use crate::secrets;
 use crate::sqltext;
 use crate::theme::Palette;
+use crate::update::Updater;
 use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
 
 use super::dialogs::Dialog;
@@ -261,6 +262,7 @@ pub struct App {
     pub dark_title_bar: Option<bool>,
     pub value_requests: HashMap<u64, (u64, usize, usize)>,
     pub apply_runs: HashMap<u64, u64>,
+    pub updater: Updater,
 }
 
 impl App {
@@ -284,7 +286,9 @@ impl App {
             }
         }
         let repaint_ctx = ctx.clone();
-        let worker = worker::start(Arc::new(move || repaint_ctx.request_repaint()));
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
+        let worker = worker::start(repaint.clone());
+        let updater = Updater::new(dirs.clone(), repaint);
         let history = History::new(dirs.clone());
 
         let mut app = Self {
@@ -312,6 +316,7 @@ impl App {
             dark_title_bar: None,
             value_requests: HashMap::new(),
             apply_runs: HashMap::new(),
+            updater,
         };
 
         app.apply_theme_choice(ctx);
@@ -2037,6 +2042,52 @@ mod tests {
         let tab = app.active_tab_mut().unwrap();
         let table = &tab.results[0].table;
         tab.edit.as_mut().unwrap().set(table, 0, 1, Some("Bob".into()));
+    }
+
+    #[test]
+    fn restarting_for_an_update_never_skips_unsaved_edits() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let ctx = egui::Context::default();
+        let wants_restart = |app: &App| app.updater.restart.load(std::sync::atomic::Ordering::Relaxed);
+        // One frame, with the window asked to close or a key pressed. True if it closes.
+        let frame = |app: &mut App, close: bool, key: Option<egui::Key>| {
+            let mut input = egui::RawInput::default();
+            if close {
+                let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                viewport.events.push(egui::ViewportEvent::Close);
+            }
+            input.events.extend(key.map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            let mut output = ctx.run_ui(input, |ui| {
+                app.guard_close(ui.ctx());
+                super::super::dialogs::show(ui.ctx(), app);
+            });
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            close && !commands.contains(&egui::ViewportCommand::CancelClose)
+        };
+
+        change_name(&mut app);
+        app.restart(&ctx);
+        assert!(!frame(&mut app, true, None));
+        assert!(matches!(app.dialogs.last(), Some(Dialog::Quit)));
+        assert!(wants_restart(&app));
+
+        // Staying means that a later, ordinary quit does not start the app again.
+        frame(&mut app, false, Some(egui::Key::Escape));
+        assert!(app.dialogs.is_empty());
+        assert!(!wants_restart(&app));
+
+        app.active_tab_mut().unwrap().edit = None;
+        app.restart(&ctx);
+        assert!(frame(&mut app, true, None));
+        assert!(wants_restart(&app));
     }
 
     #[test]
