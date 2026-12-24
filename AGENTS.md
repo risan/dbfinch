@@ -11,6 +11,10 @@ cargo test --locked --lib
 cargo build --locked --release
 ```
 
+CI (`.github/workflows/ci.yml`) runs the format, lint and library test commands, and checks the `wgpu` build, on every pull request and on `main`. It does not run the live engine tests, so run those locally.
+
+`.cargo/config.toml` links the C runtime into the program, so users need no Visual C++ runtime. `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` replace the flags in that file, so any script that sets them must repeat `target-feature=+crt-static`.
+
 The normal release binary is `target\release\dbfinch.exe`. The Credential Manager tests use the Windows vault and need an interactive Windows logon. Error `0x80070520` in those tests indicates the session has no usable logon for Credential Manager.
 
 `cargo test --locked --test engines -- --nocapture` exercises live servers through `JBDB_TEST_MSSQL`, `JBDB_TEST_PG`, and `JBDB_TEST_MYSQL`. An unset variable makes the corresponding test return early, so check the output before reporting engine coverage. Set these URL variables only for disposable local fixtures. The tests create and drop the `jbdb_scratch` database on SQL Server and MySQL and the `jbdb_scratch` schema with `CASCADE` on PostgreSQL. Run one suite at a time against a given fixture. Keep fixture URLs, credentials, real connection details, and query data out of commits and test logs.
@@ -57,7 +61,8 @@ Prefer headless tests for automated verification. Temporary Windows desktops can
        $oldTargetDir = $env:CARGO_TARGET_DIR
        $userPath = $HOME
        $repoPath = (Get-Location).ProviderPath
-       $remapFlags = @(
+       $rustFlags = @(
+           '-Ctarget-feature=+crt-static'
            "--remap-path-prefix=$userPath=/user"
            "--remap-path-prefix=$($userPath.Replace('\', '/'))=/user"
            "--remap-path-prefix=$repoPath=/dbfinch"
@@ -65,7 +70,7 @@ Prefer headless tests for automated verification. Temporary Windows desktops can
        )
 
        try {
-           $env:CARGO_ENCODED_RUSTFLAGS = $remapFlags -join [char]0x1F
+           $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1F
            $env:CARGO_TARGET_DIR = 'target/distribution'
            cargo build --locked --release
            if ($LASTEXITCODE -ne 0) { throw 'Distribution build failed.' }
@@ -77,7 +82,7 @@ Prefer headless tests for automated verification. Temporary Windows desktops can
    ```
 
 4. Inspect `target\distribution\release\dbfinch.exe` for local paths and verify that exact binary in a clean Windows profile before attaching it to a release. Keep the tag, package version, and release notes aligned.
-5. Sign that binary with `rsign` (`cargo install rsign2 --locked`). The secret key is the maintainer's: keep it outside the repository and never print it. The script fails if the key does not match the one in the app.
+5. Sign that binary with `rsign` (`cargo install rsign2 --locked`). The secret key is the maintainer's: keep it outside the repository and never print it. The script fails if the key does not match the one in the app, or if the program needs the Visual C++ runtime.
 
    ```powershell
    .\scripts\sign.ps1 -Key "$HOME\.dbfinch-signing\dbfinch.key"

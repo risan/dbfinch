@@ -1023,7 +1023,7 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
     }
 
     if ui
-        .button(format!("{}  Save all rows as CSV…", icon::DOWNLOAD_SIMPLE))
+        .button(format!("{}  Save loaded rows as CSV…", icon::DOWNLOAD_SIMPLE))
         .clicked()
     {
         actions.push(GridAction::SaveCsv);

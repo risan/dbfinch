@@ -44,6 +44,8 @@ pub struct RunSummary {
     pub capped: Option<Capped>,
     pub elapsed: Duration,
     pub affected: Option<u64>,
+    /// The run was cancelled or failed, so its last result may lack rows.
+    pub interrupted: bool,
 }
 
 pub enum SessionState {
@@ -91,6 +93,8 @@ pub struct Tab {
     pub view: TableView,
     /// The query made from `view`; filters are offered while it is unchanged.
     pub view_sql: String,
+    /// The row limit of the last run, when that run was the query made from `view`.
+    pub run_limit: Option<usize>,
     /// The full value fetched for the side panel: (row, col, text).
     pub full_value: Option<(usize, usize, String)>,
     pub show_value_panel: bool,
@@ -121,6 +125,48 @@ impl Tab {
 
     pub fn result_bytes(&self) -> usize {
         self.results.iter().map(|r| r.table.bytes()).sum()
+    }
+
+    /// What a file made from this result would lack, one sentence per reason.
+    /// Empty when the result holds everything the query returned.
+    pub fn missing_from_result(&self, index: usize) -> Vec<String> {
+        let Some(result) = self.results.get(index) else {
+            return Vec::new();
+        };
+        let mut missing = Vec::new();
+        let rows = result.table.row_count();
+        let last = index + 1 == self.results.len();
+
+        if last && self.is_running() {
+            missing.push("The query is still running, so more rows may arrive.".to_owned());
+        } else if last && self.summary.as_ref().is_some_and(|s| s.interrupted) {
+            missing.push("The query was stopped before it finished, so rows may be missing.".to_owned());
+        }
+
+        match result.capped {
+            Some(Capped::RowCap(n)) => missing.push(format!(
+                "The query was stopped at the limit of {} rows. The rows after that are missing.",
+                super::format_number(n)
+            )),
+            Some(Capped::ByteBudget) => missing
+                .push("The query was stopped at the 40 MB memory limit. The rows after that are missing.".to_owned()),
+            None if index == 0 && self.run_limit == Some(rows) => missing.push(format!(
+                "This tab reads the first {} rows. The table may have more.",
+                super::format_number(rows)
+            )),
+            None => {}
+        }
+
+        match result.table.shortened_cells() {
+            0 => {}
+            n => missing.push(format!(
+                "{} long value{} shortened. DBFinch keeps the first 4 KB of text and 32 bytes of binary data.",
+                super::format_number(n),
+                if n == 1 { " is" } else { "s are" }
+            )),
+        }
+
+        missing
     }
 }
 
@@ -1094,6 +1140,7 @@ impl App {
         tab.edit_note = None;
         tab.run_first_line = first_line;
         tab.last_sql.clone_from(&sql);
+        tab.run_limit = (!sql.is_empty() && sql == tab.view_sql).then_some(tab.view.limit);
         tab.source_table = match &tab.kind {
             TabKind::Query => engine.and_then(|e| crate::export::source_table(e, &sql)),
             TabKind::Table { .. } => None,
@@ -1684,6 +1731,7 @@ impl App {
                     capped: None,
                     elapsed: Duration::ZERO,
                     affected: None,
+                    interrupted: false,
                 });
                 summary.affected = Some(summary.affected.unwrap_or(0) + rows);
             }
@@ -1730,6 +1778,7 @@ impl App {
                 capped,
                 elapsed,
                 affected,
+                interrupted: !ok,
             });
 
             match result {
@@ -1903,6 +1952,7 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
         edit_note: None,
         view: TableView::default(),
         view_sql: String::new(),
+        run_limit: None,
         full_value: None,
         show_value_panel: false,
         shown_value: Default::default(),
@@ -2149,6 +2199,102 @@ mod tests {
         app.new_query_tab(String::new());
         let titles: Vec<&str> = app.tabs.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["query 2", "query 1"]);
+    }
+
+    #[test]
+    fn saving_an_incomplete_result_says_what_is_missing() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let missing = |app: &App| app.active_tab().unwrap().missing_from_result(0);
+        assert!(missing(&app).is_empty());
+
+        // The table tab got as many rows as it asked for.
+        app.change_table_view(0, |view| view.limit = 1);
+        finish_run(&mut app);
+        assert!(missing(&app)[0].contains("first 1 rows"));
+
+        // Text typed after the run does not change what the rows are.
+        app.active_tab_mut().unwrap().editor.set_text("SELECT 1".into());
+        assert!(missing(&app)[0].contains("first 1 rows"));
+        app.change_table_view(0, |view| view.limit = 100);
+        finish_run(&mut app);
+        assert!(missing(&app).is_empty());
+
+        for (capped, text) in [
+            (Capped::RowCap(1000), "limit of 1,000 rows"),
+            (Capped::ByteBudget, "40 MB"),
+        ] {
+            app.active_tab_mut().unwrap().results[0].capped = Some(capped);
+            assert!(missing(&app)[0].contains(text));
+        }
+
+        let result = &mut app.active_tab_mut().unwrap().results[0];
+        result.capped = None;
+        result
+            .table
+            .push_cells([Some("2".into()), Some(crate::result::cut_long(&"x".repeat(5000)))]);
+        assert_eq!(missing(&app).len(), 1);
+        assert!(missing(&app)[0].starts_with("1 long value is shortened"));
+
+        // A run that is still going, then cancelled.
+        app.run_sql("SELECT * FROM public.users".into(), 1, false);
+        let tab = app.active_tab().unwrap();
+        let session = tab.session.unwrap();
+        let run_id = tab.running.as_ref().unwrap().run_id;
+        let columns = tab.results.first().map(|r| r.table.columns.clone()).unwrap_or_default();
+        app.on_exec(session, run_id, ExecEvent::ResultStarted { columns });
+        assert!(missing(&app)[0].contains("still running"));
+        app.on_finished(session, run_id, Err(DbError::cancelled()), Duration::ZERO, false);
+        assert!(missing(&app)[0].contains("stopped before it finished"));
+    }
+
+    #[test]
+    fn the_incomplete_file_question_follows_the_run_behind_it() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::super::dialogs::show(ui.ctx(), app);
+            });
+            output.textures_delta.clear();
+        };
+        let ask = |app: &mut App| {
+            let tab = app.active_tab().unwrap();
+            let dialog = Dialog::SaveIncomplete {
+                tab: tab.id,
+                result: 0,
+                missing: tab.missing_from_result(0),
+                running: tab.is_running(),
+            };
+            app.dialogs.push(dialog);
+        };
+
+        app.run_sql("SELECT * FROM public.users".into(), 1, false);
+        let tab = app.active_tab().unwrap();
+        let (session, run_id) = (tab.session.unwrap(), tab.running.as_ref().unwrap().run_id);
+        app.on_exec(session, run_id, ExecEvent::ResultStarted { columns: Vec::new() });
+        ask(&mut app);
+        frame(&mut app);
+        assert!(
+            matches!(app.dialogs.last(), Some(Dialog::SaveIncomplete { missing, .. }) if missing[0].contains("still running"))
+        );
+
+        // The run hits the row limit while the question is open.
+        let capped = Some(Capped::RowCap(1000));
+        app.on_exec(session, run_id, ExecEvent::ResultFinished { rows: 1000, capped });
+        app.on_finished(session, run_id, Ok(()), Duration::ZERO, false);
+        frame(&mut app);
+        let Some(Dialog::SaveIncomplete { missing, .. }) = app.dialogs.last() else {
+            panic!("the question closed");
+        };
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("limit of 1,000 rows"));
+
+        // A new run drops the rows, so there is nothing left to save.
+        app.run_sql("SELECT 1".into(), 1, false);
+        frame(&mut app);
+        assert!(app.dialogs.is_empty());
     }
 
     #[test]

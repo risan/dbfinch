@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
+- DBFinch no longer needs the Visual C++ runtime, so it opens on a clean copy of Windows.
+
 ## 0.3.0 (2026-12-23)
 
 **New**
