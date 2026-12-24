@@ -228,11 +228,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         self.rpc_perform_query(RpcProcId::ExecuteSQL, rpc_params, params)
             .await?;
 
+        let mid_token = self.connection.mid_token_flag();
         let ts = TokenStream::new(&mut self.connection);
-        let mut result = QueryStream::new(ts.try_unfold());
-        result.forward_to_metadata().await?;
 
-        Ok(result)
+        // Returned at once, so that the caller can call `finish_token`.
+        Ok(QueryStream::new(ts.try_unfold(), mid_token))
     }
 
     /// Execute multiple queries, delimited with `;` and return multiple result
@@ -286,12 +286,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         let id = self.connection.context_mut().next_packet_id();
         self.connection.send(PacketHeader::batch(id), req).await?;
 
+        let mid_token = self.connection.mid_token_flag();
         let ts = TokenStream::new(&mut self.connection);
 
-        let mut result = QueryStream::new(ts.try_unfold());
-        result.forward_to_metadata().await?;
-
-        Ok(result)
+        // Returned at once, so that the caller can call `finish_token`.
+        Ok(QueryStream::new(ts.try_unfold(), mid_token))
     }
 
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of

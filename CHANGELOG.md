@@ -7,6 +7,14 @@
 - DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
 - SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.
 - SQL Server: cancelling a query that returns many rows is much faster.
+- SQL Server: `money` and `smallmoney` values are exact. Large amounts used to be rounded. They now show four decimals, such as `12.3400`.
+- SQL Server: cancelling keeps the session and its open transaction in two more cases: while a large value arrives over a slow connection, and in a batch that runs many statements.
+- PostgreSQL: cancelling a query that waits for a locked table stops it on the server, so the next statement runs right away.
+- PostgreSQL: after a result reached the row limit, or a query was cancelled, the next statement could fail with "canceling statement due to user request". It no longer does.
+- PostgreSQL: a write with `RETURNING` always runs to its end when it returns more rows than the limit. It used to be stopped, which could undo it.
+- PostgreSQL: text that is not UTF-8 shows an error. It used to close DBFinch.
+- PostgreSQL: DBFinch notices a transaction that starts with a comment between the words, such as `START /* note */ TRANSACTION`.
+- PostgreSQL: a statement shows at most 1,000 notices, so one that sends millions cannot use up the memory.
 - DBFinch no longer needs the Visual C++ runtime, so it opens on a clean copy of Windows.
 
 ## 0.3.0 (2026-12-23)

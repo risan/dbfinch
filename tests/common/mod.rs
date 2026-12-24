@@ -123,3 +123,39 @@ pub async fn run(client: &mut DbClient, sql: &str) -> Run {
 pub async fn scalar(client: &mut DbClient, sql: &str) -> Option<String> {
     run(client, sql).await.cell(0, 0, 0)
 }
+
+/// The same server through a proxy that sends at most `bytes_per_second` to
+/// the client.
+pub async fn slowed(request: &ConnectRequest, bytes_per_second: usize) -> ConnectRequest {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server = (request.connection.host.clone(), request.connection.port);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut slow = request.clone();
+    slow.connection.host = "127.0.0.1".into();
+    slow.connection.port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = tokio::net::TcpStream::connect((server.0.as_str(), server.1))
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = upstream.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+            tokio::spawn(async move {
+                let mut buffer = vec![0; bytes_per_second / 50];
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+
+                loop {
+                    tick.tick().await;
+                    match from_server.read(&mut buffer).await {
+                        Ok(n) if n > 0 && to_client.write_all(&buffer[..n]).await.is_ok() => {}
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+    slow
+}

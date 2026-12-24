@@ -383,11 +383,19 @@ pub(crate) enum TxVerb {
 
 /// How a statement changes the transaction state (PostgreSQL).
 pub(crate) fn transaction_verb(engine: Engine, statement: &str) -> Option<TxVerb> {
-    let mut words = strip_leading_comments(engine, statement)
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty());
-    let first = words.next()?.to_ascii_uppercase();
-    let second = words.next().map(str::to_ascii_uppercase);
+    let mut rest = statement;
+    let mut word = || {
+        // A comment can stand between any two words.
+        rest = strip_leading_comments(engine, rest);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        rest = after;
+        (!word.is_empty()).then(|| word.to_ascii_uppercase())
+    };
+    let first = word()?;
+    let second = word();
 
     match first.as_str() {
         "BEGIN" => Some(TxVerb::Begin),
@@ -730,6 +738,14 @@ mod tests {
             Some(TxVerb::Begin)
         );
         assert_eq!(transaction_verb(Engine::Postgres, "rollback"), Some(TxVerb::End));
+        assert_eq!(
+            transaction_verb(Engine::Postgres, "START /* manual */ -- now\n TRANSACTION"),
+            Some(TxVerb::Begin)
+        );
+        assert_eq!(
+            transaction_verb(Engine::Postgres, "ROLLBACK/* only */TO SAVEPOINT x"),
+            Some(TxVerb::Other)
+        );
         assert_eq!(transaction_verb(Engine::Postgres, "starting"), None);
     }
 

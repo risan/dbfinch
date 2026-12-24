@@ -1,12 +1,18 @@
 //! SQL Server through tiberius.
 
 use std::borrow::Cow;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use sqlparser::ast::{SetExpr, Statement};
 use sqlparser::parser::Parser;
 use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, FromSql, QueryItem, ToSql};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
@@ -21,10 +27,85 @@ use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
 use crate::sqltext;
 
-type TdsClient = Client<Compat<TcpStream>>;
+type TdsClient = Client<Compat<Counted>>;
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long Cancel waits for the rest of a row that has partly arrived.
+/// Cancel waits for the rest of a row that has partly arrived.
 const ROW_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Both waits go on while data keeps coming, up to this limit. On a slow line,
+/// what the server had already sent can take many seconds to arrive, and giving
+/// up costs the user the session and its open transaction.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Counts the bytes received, to tell a slow row from a silent server.
+struct Counted {
+    stream: TcpStream,
+    received: Arc<AtomicU64>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.received
+            .fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        polled
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Waits for `work` as long as the server keeps sending. None means it was
+/// silent for `pause`, or that `limit` has passed.
+async fn while_receiving<T>(
+    work: impl Future<Output = T>,
+    received: &AtomicU64,
+    pause: Duration,
+    limit: Duration,
+) -> Option<T> {
+    tokio::pin!(work);
+    let give_up = tokio::time::Instant::now() + limit;
+    let mut seen = received.load(Ordering::Relaxed);
+
+    loop {
+        if let Ok(done) = tokio::time::timeout(pause, &mut work).await {
+            return Some(done);
+        }
+
+        let now = received.load(Ordering::Relaxed);
+
+        if now == seen || tokio::time::Instant::now() >= give_up {
+            return None;
+        }
+
+        seen = now;
+    }
+}
+
+/// `cargo install` builds with the original driver, which cannot tell whether a
+/// row has partly arrived. The patched driver's own `finish_token` comes first.
+#[allow(dead_code)]
+trait FinishToken {
+    async fn finish_token(&mut self);
+}
+
+impl FinishToken for tiberius::QueryStream<'_> {
+    async fn finish_token(&mut self) {
+        let _ = tokio::time::timeout(ROW_TIMEOUT, self.try_next()).await;
+    }
+}
 
 struct QueryRun {
     budget: Budget,
@@ -33,6 +114,7 @@ struct QueryRun {
 
 pub struct Conn {
     client: TdsClient,
+    received: Arc<AtomicU64>,
     request: ConnectRequest,
     in_transaction: bool,
     lost_transaction: bool,
@@ -40,9 +122,10 @@ pub struct Conn {
 
 impl Conn {
     pub async fn connect(request: &ConnectRequest) -> DbResult<(Conn, String)> {
-        let client = open(request).await?;
+        let (client, received) = open(request).await?;
         let mut conn = Conn {
             client,
+            received,
             request: request.clone(),
             in_transaction: false,
             lost_transaction: false,
@@ -152,7 +235,7 @@ impl Conn {
 
     /// After an interrupted read the stream can be out of step; start over.
     async fn reconnect(&mut self) -> DbResult<()> {
-        self.client = open(&self.request).await?;
+        (self.client, self.received) = open(&self.request).await?;
         // The server rolls back what the old connection had open.
         self.lost_transaction |= self.in_transaction;
         self.in_transaction = false;
@@ -321,9 +404,7 @@ impl Conn {
                     biased;
                     _ = cancel.cancelled() => {
                         // The driver can stop a query only between rows.
-                        if collector.is_some() {
-                            let _ = tokio::time::timeout(ROW_TIMEOUT, stream.try_next()).await;
-                        }
+                        while_receiving(stream.finish_token(), &self.received, ROW_TIMEOUT, STOP_LIMIT).await;
 
                         interrupted = true;
                         break;
@@ -392,10 +473,11 @@ impl Conn {
     }
 
     async fn stop_running(&mut self, may_have_transaction: bool) -> DbResult<()> {
-        let cause = match tokio::time::timeout(ATTENTION_TIMEOUT, self.client.cancel_query()).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "timed out waiting for the server".to_owned(),
+        let stop = self.client.cancel_query();
+        let cause = match while_receiving(stop, &self.received, ATTENTION_TIMEOUT, STOP_LIMIT).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(error)) => error.to_string(),
+            None => "timed out waiting for the server".to_owned(),
         };
 
         // Without the acknowledgment, further requests could get stale results.
@@ -613,7 +695,7 @@ impl Conn {
     }
 }
 
-async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
+async fn open(request: &ConnectRequest) -> DbResult<(TdsClient, Arc<AtomicU64>)> {
     let connection = &request.connection;
     let mut config = Config::new();
     config.host(connection.host_name());
@@ -658,7 +740,12 @@ async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
         })?;
     tcp.set_nodelay(true).map_err(|e| DbError::new(e.to_string()))?;
 
-    let mut client = Client::connect(config, tcp.compat_write()).await.map_err(to_error)?;
+    let received = Arc::new(AtomicU64::new(0));
+    let stream = Counted {
+        stream: tcp,
+        received: received.clone(),
+    };
+    let mut client = Client::connect(config, stream.compat_write()).await.map_err(to_error)?;
 
     client
         .simple_query("SET LOCK_TIMEOUT 5000;")
@@ -668,7 +755,7 @@ async fn open(request: &ConnectRequest) -> DbResult<TdsClient> {
         .await
         .map_err(to_error)?;
 
-    Ok(client)
+    Ok((client, received))
 }
 
 struct Chunk {
@@ -928,6 +1015,32 @@ pub(crate) fn to_error(error: tiberius::error::Error) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waits_only_while_the_server_keeps_sending() {
+        let received = AtomicU64::new(0);
+        let ms = Duration::from_millis;
+        let slow = async {
+            for _ in 0..20 {
+                tokio::time::sleep(ms(20)).await;
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+            7
+        };
+        // Takes longer than the pause, but data keeps coming.
+        assert_eq!(while_receiving(slow, &received, ms(150), ms(10_000)).await, Some(7));
+
+        let silent = std::future::pending::<()>();
+        assert_eq!(while_receiving(silent, &received, ms(50), ms(10_000)).await, None);
+
+        let endless = async {
+            loop {
+                tokio::time::sleep(ms(5)).await;
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        assert_eq!(while_receiving::<()>(endless, &received, ms(50), ms(150)).await, None);
+    }
 
     #[test]
     fn formats_cells() {
