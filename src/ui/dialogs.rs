@@ -47,6 +47,13 @@ pub enum Dialog {
         count: usize,
         prod: bool,
     },
+    SaveIncomplete {
+        tab: u64,
+        result: usize,
+        missing: Vec<String>,
+        /// Whether the tab was running when `missing` was made.
+        running: bool,
+    },
     GoToTable {
         query: String,
         selected: usize,
@@ -372,6 +379,51 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
 
             match answer(ui, &palette, "Apply", *prod) {
                 Some(true) => app.apply_edits(*tab),
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::SaveIncomplete {
+            tab,
+            result,
+            missing,
+            running,
+        } => {
+            let Some(shown) = app.tab_index(*tab).map(|index| &app.tabs[index]) else {
+                return Outcome::Close;
+            };
+
+            // A new run dropped the rows this dialog is about.
+            if shown.results.get(*result).is_none() {
+                return Outcome::Close;
+            }
+
+            // A run that starts or ends behind the dialog changes the reasons.
+            if shown.is_running() != *running {
+                *running = shown.is_running();
+                *missing = shown.missing_from_result(*result);
+            }
+
+            ui.set_width(460.0);
+
+            let save = if missing.is_empty() {
+                title(ui, "Save the file?");
+                ui.label("The query finished. No rows or values are missing.");
+                "Save"
+            } else {
+                title(ui, "Save an incomplete file?");
+
+                for reason in missing.iter() {
+                    ui.label(format!("•  {reason}"));
+                }
+
+                "Save anyway"
+            };
+
+            match answer(ui, &palette, save, false) {
+                Some(true) => super::save_csv(app, *tab, *result),
                 Some(false) => {}
                 None => return Outcome::Keep,
             }

@@ -1145,7 +1145,20 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                     view.filters.push(filter);
                 }
             }),
-            grid::GridAction::SaveCsv => save_csv(app, index),
+            grid::GridAction::SaveCsv => {
+                let missing = app.tabs[index].missing_from_result(result_index);
+
+                if missing.is_empty() {
+                    save_csv(app, tab_id, result_index);
+                } else {
+                    app.dialogs.push(Dialog::SaveIncomplete {
+                        tab: tab_id,
+                        result: result_index,
+                        missing,
+                        running: app.tabs[index].is_running(),
+                    });
+                }
+            }
         }
     }
 }
@@ -1183,9 +1196,12 @@ fn filter_bar(ui: &mut Ui, app: &mut App, index: usize) -> bool {
     drop.is_some()
 }
 
-fn save_csv(app: &mut App, index: usize) {
-    let tab = &app.tabs[index];
-    let Some(result) = tab.results.get(tab.active_result) else {
+/// Asks where to save the rows that are loaded, and writes them as CSV.
+fn save_csv(app: &mut App, tab: u64, result: usize) {
+    let Some(tab) = app.tab_index(tab).map(|index| &app.tabs[index]) else {
+        return;
+    };
+    let Some(result) = tab.results.get(result) else {
         return;
     };
     let Some(path) = rfd::FileDialog::new()

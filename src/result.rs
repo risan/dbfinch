@@ -173,6 +173,17 @@ impl ResultTable {
         self.cells.get(col).is_none_or(|column| column.is_null(row))
     }
 
+    /// How many cells hold only the start of their value.
+    pub fn shortened_cells(&self) -> usize {
+        (0..self.column_count())
+            .map(|col| {
+                (0..self.rows)
+                    .filter(|row| self.get(*row, col).is_some_and(is_shortened))
+                    .count()
+            })
+            .sum()
+    }
+
     /// Approximate heap bytes held by the cell data.
     pub fn bytes(&self) -> usize {
         self.cells.iter().map(ColumnCells::bytes).sum()
@@ -228,6 +239,27 @@ pub fn cut_long(text: &str) -> std::borrow::Cow<'_, str> {
 
 pub fn is_cut(text: &str) -> bool {
     text.len() > CELL_CUT_BYTES && text.ends_with(CUT_MARK)
+}
+
+/// The cell holds only the start of its value: long text, or a preview of
+/// long binary data.
+pub fn is_shortened(text: &str) -> bool {
+    is_cut(text) || is_long_preview(text)
+}
+
+/// Text that `preview` wrote for more bytes than it shows.
+fn is_long_preview(text: &str) -> bool {
+    let Some(size) = text
+        .strip_prefix("0x")
+        .and_then(|rest| rest.split_at_checked(PREVIEW_BYTES * 2))
+        .filter(|(hex, _)| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|(_, rest)| rest.strip_prefix("… ("))
+        .and_then(|rest| rest.strip_suffix(" bytes)"))
+    else {
+        return false;
+    };
+
+    !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
 }
 
 const PREVIEW_BYTES: usize = 32;
@@ -362,6 +394,19 @@ mod tests {
         assert!(preview.ends_with("(40 bytes)"));
         assert_eq!(hex_preview("dead"), "0xDEAD");
         assert_eq!(hex_preview(&"00".repeat(40)), preview);
+        assert!(is_shortened(&preview));
+        assert!(!is_shortened(&binary_preview(&[0u8; PREVIEW_BYTES])));
+        assert!(!is_shortened(""));
+        assert!(!is_shortened("0x日本語"));
+    }
+
+    #[test]
+    fn counts_shortened_cells() {
+        let mut table = ResultTable::new(vec![meta("a"), meta("b")]);
+        let long = "é".repeat(CELL_CUT_BYTES);
+        table.push_cells([Some(cut_long(&long)), None]);
+        table.push_cells([Some(cut_long("short …(cut)")), Some(binary_preview(&[7; 33]).into())]);
+        assert_eq!(table.shortened_cells(), 2);
     }
 
     #[test]

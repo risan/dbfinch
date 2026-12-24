@@ -13,6 +13,11 @@ $signature = "$exePath.minisig"
 
 if (-not $version -or -not $public) { throw 'Could not read the version or the public key.' }
 
+# A static import shows up as the plain DLL name. Users may not have this one.
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exePath)) -match '(?i)vcruntime\d+(_\d+)?\.dll') {
+    throw 'This build needs the Visual C++ runtime. Build it with -Ctarget-feature=+crt-static.'
+}
+
 rsign sign -W -s $Key -x $signature -c 'DBFinch release' -t "dbfinch $version" $exePath | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
 
