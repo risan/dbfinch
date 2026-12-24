@@ -5,6 +5,8 @@
 **Fixed**
 
 - DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
+- SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.
+- SQL Server: cancelling a query that returns many rows is much faster.
 - DBFinch no longer needs the Visual C++ runtime, so it opens on a clean copy of Windows.
 
 ## 0.3.0 (2026-12-23)
