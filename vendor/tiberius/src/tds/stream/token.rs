@@ -218,25 +218,37 @@ where
     /// acknowledging DONE token (with the `DONE_ATTN` status bit set) is
     /// received, per MS-TDS section 2.2.1.6. Returns that DONE token so the
     /// connection is left clean and ready for reuse.
+    ///
+    /// The acknowledgement can arrive inside the cancelled response or as a
+    /// message of its own after it, so the end of a message is not the end of
+    /// the drain. Every token is decoded rather than skipped, because an
+    /// ENVCHANGE among them can begin or end a transaction.
     pub(crate) async fn flush_done_attention(self) -> crate::Result<TokenDone> {
-        let mut stream = self.try_unfold();
+        let conn = self.conn;
 
         loop {
-            match stream.try_next().await? {
-                Some(ReceivedToken::Done(token))
-                | Some(ReceivedToken::DoneProc(token))
-                | Some(ReceivedToken::DoneInProc(token))
-                    if token.is_attention() =>
-                {
-                    return Ok(token);
-                }
-                Some(_) => (),
-                None => {
-                    return Err(crate::Error::Protocol(
-                        "Never got a DONE token acknowledging the Attention signal.".into(),
-                    ))
+            {
+                let mut stream = TokenStream::new(&mut *conn).try_unfold();
+
+                loop {
+                    match stream.try_next().await {
+                        Ok(Some(ReceivedToken::Done(token)))
+                        | Ok(Some(ReceivedToken::DoneProc(token)))
+                        | Ok(Some(ReceivedToken::DoneInProc(token)))
+                            if token.is_attention() =>
+                        {
+                            return Ok(token);
+                        }
+                        Ok(Some(_)) => (),
+                        // The cancelled request's own error, reported at the
+                        // end of its message.
+                        Ok(None) | Err(Error::Server(_)) => break,
+                        Err(error) => return Err(error),
+                    }
                 }
             }
+
+            conn.expect_next_message();
         }
     }
 
@@ -480,6 +492,9 @@ where
             let ty = TokenType::try_from(ty_byte)
                 .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
 
+            // Stays set if this future is dropped before the token is complete.
+            this.conn.set_mid_token(true);
+
             let token = match ty {
                 TokenType::ReturnStatus => this.get_return_status().await?,
                 TokenType::ColMetaData => this.get_col_metadata().await?,
@@ -508,6 +523,8 @@ where
                 // rather than silently falling through. Unknown token *bytes*
                 // are already rejected by the `TokenType::try_from` above.
             };
+
+            this.conn.set_mid_token(false);
 
             Ok(Some((token, this)))
         });
@@ -736,6 +753,104 @@ mod tests {
             .await
             .expect("a plain DONE must succeed");
         assert!(done.is_final());
+    }
+
+    // --- Attention acknowledgement -----------------------------------------
+
+    const DONE_ERROR: u16 = 0x0002;
+    const DONE_COUNT: u16 = 0x0010;
+    const DONE_ATTN: u16 = 0x0020;
+    const TRANSACTION: [u8; 8] = [3, 0, 0, 0, 0x36, 0, 0, 0];
+
+    // ENVCHANGE token (0xE3) that ends (type 10) or begins (type 8) TRANSACTION.
+    fn envchange_transaction(ty: u8) -> Vec<u8> {
+        let mut v = vec![0xE3u8, 11, 0, ty];
+        match ty {
+            8 => {
+                v.push(8);
+                v.extend_from_slice(&TRANSACTION);
+                v.push(0);
+            }
+            _ => {
+                v.extend_from_slice(&[0, 8]);
+                v.extend_from_slice(&TRANSACTION);
+            }
+        }
+        v
+    }
+
+    fn conn_over_messages(messages: &[&[u8]]) -> Connection<MockStream> {
+        let data = messages.iter().flat_map(|m| packet_bytes(m)).collect();
+        Connection::test_over(MockStream::new(data), false)
+    }
+
+    // The next request must read its own response, not a leftover.
+    async fn next_done_rows(conn: &mut Connection<MockStream>) -> u64 {
+        conn.expect_next_message();
+        TokenStream::new(conn).flush_done().await.unwrap().rows()
+    }
+
+    #[tokio::test]
+    async fn cancel_reads_an_acknowledgement_in_the_same_message() {
+        let mut conn = conn_over_messages(&[&done_token(DONE_ATTN, 0, 0), &done_token(DONE_COUNT, 0, 77)]);
+        conn.cancel_request().await.expect("acknowledged");
+        assert_eq!(next_done_rows(&mut conn).await, 77);
+    }
+
+    #[tokio::test]
+    async fn cancel_reads_an_acknowledgement_in_its_own_message() {
+        let mut conn = conn_over_messages(&[
+            &done_token(DONE_ERROR, 0, 0),
+            &done_token(DONE_ATTN, 0, 0),
+            &done_token(DONE_COUNT, 0, 77),
+        ]);
+        conn.cancel_request().await.expect("acknowledged");
+        assert_eq!(next_done_rows(&mut conn).await, 77);
+    }
+
+    #[tokio::test]
+    async fn cancel_reads_past_an_error_of_the_cancelled_request() {
+        let mut failed = error_token(1205, "boom", "srv", "proc", 7);
+        failed.extend_from_slice(&done_token(DONE_ERROR, 0, 0));
+        let mut conn = conn_over_messages(&[
+            &failed,
+            &done_token(DONE_ATTN, 0, 0),
+            &done_token(DONE_COUNT, 0, 77),
+        ]);
+        conn.cancel_request().await.expect("acknowledged");
+        assert_eq!(next_done_rows(&mut conn).await, 77);
+    }
+
+    #[tokio::test]
+    async fn cancel_applies_transaction_changes_it_drains() {
+        for (ty, before, after) in [(10, TRANSACTION, [0; 8]), (8, [0; 8], TRANSACTION)] {
+            let mut cancelled = envchange_transaction(ty);
+            cancelled.extend_from_slice(&done_token(DONE_ERROR, 0, 0));
+            let mut conn = conn_over_messages(&[&cancelled, &done_token(DONE_ATTN, 0, 0)]);
+            conn.context_mut().set_transaction_descriptor(before);
+            conn.cancel_request().await.expect("acknowledged");
+            assert_eq!(conn.context().transaction_descriptor(), after);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_fails_when_the_connection_closes_first() {
+        let mut conn = conn_over_messages(&[&done_token(DONE_ERROR, 0, 0)]);
+        conn.cancel_request()
+            .await
+            .expect_err("no acknowledgement ever arrived");
+    }
+
+    #[tokio::test]
+    async fn cancel_refuses_a_connection_stopped_inside_a_token() {
+        // Decoding from the middle of a token could misread data as anything,
+        // an acknowledgement included.
+        let mut conn = conn_over_messages(&[&done_token(DONE_ATTN, 0, 0)]);
+        conn.set_mid_token(true);
+        match conn.cancel_request().await.expect_err("refused") {
+            Error::Protocol(msg) => assert!(msg.contains("middle of a token")),
+            other => panic!("expected Error::Protocol, got {other:?}"),
+        }
     }
 
     // --- (b) get_env_change packet-size bound ------------------------------

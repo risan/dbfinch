@@ -73,6 +73,10 @@ where
     /// the same connection fails cleanly instead of appending a second message
     /// after a half-sent one and silently desyncing the server.
     poisoned: bool,
+    /// True from a token's type byte until the token is fully decoded. Dropping
+    /// a result stream in between leaves it set: the next byte is then
+    /// somewhere inside a token, and only whole packets can be skipped safely.
+    mid_token: bool,
     /// Set when a `command_timeout` fires mid-response. The tail of the
     /// timed-out response is then still unread on the wire, so the connection is
     /// out of sync with the server and must not be reused. This handle is shared
@@ -174,6 +178,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             buf: BytesMut::new(),
             poisoned: false,
+            mid_token: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
 
@@ -443,6 +448,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // valid cancellation.
         self.ensure_not_poisoned()?;
 
+        if self.mid_token {
+            return Err(crate::Error::Protocol(
+                "cannot cancel: the result stream was dropped in the middle of a token".into(),
+            ));
+        }
+
         let id = self.context.next_packet_id();
         let header = PacketHeader::attention(id);
 
@@ -479,6 +490,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // if a previous result stream was dropped part-way through a value
         // (the lost bytes belonged to a packet we are discarding anyway).
         self.buf.truncate(0);
+        self.mid_token = false;
 
         if self.flushed {
             return Ok(());
@@ -508,6 +520,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }
 
         Ok(())
+    }
+
+    /// Reads on into the server's next message instead of stopping at the end
+    /// of the last one.
+    pub(crate) fn expect_next_message(&mut self) {
+        self.flushed = false;
+    }
+
+    pub(crate) fn set_mid_token(&mut self, mid_token: bool) {
+        self.mid_token = mid_token;
     }
 
     /// True if the underlying stream has no more data and is consumed
@@ -896,6 +918,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     flushed: false,
                     buf: BytesMut::new(),
                     poisoned: false,
+                    mid_token: false,
                     command_desync,
                 })
             }
@@ -942,6 +965,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             context: Context::new(),
             buf: BytesMut::new(),
             poisoned,
+            mid_token: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
     }

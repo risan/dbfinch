@@ -23,6 +23,8 @@ use crate::sqltext;
 
 type TdsClient = Client<Compat<TcpStream>>;
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Cancel waits for the rest of a row that has partly arrived.
+const ROW_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct QueryRun {
     budget: Budget,
@@ -318,6 +320,11 @@ impl Conn {
                 let item = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        // The driver can stop a query only between rows.
+                        if collector.is_some() {
+                            let _ = tokio::time::timeout(ROW_TIMEOUT, stream.try_next()).await;
+                        }
+
                         interrupted = true;
                         break;
                     }
@@ -391,8 +398,7 @@ impl Conn {
             Err(_) => "timed out waiting for the server".to_owned(),
         };
 
-        // The driver can stop at the original response and leave a separate
-        // Attention acknowledgment unread. Further requests would get stale results.
+        // Without the acknowledgment, further requests could get stale results.
         if may_have_transaction {
             return Err(DbError::lost(format!(
                 "Could not confirm the query stopped: {cause}. The connection cannot be reused and any open transaction will be rolled back."

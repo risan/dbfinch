@@ -292,6 +292,9 @@ optional = true
 version = "0.0.5"
 optional = true
 
+[lints.rust]
+dead_code = "allow"
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0

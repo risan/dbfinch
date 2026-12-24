@@ -84,8 +84,10 @@ cargo build --release --locked
 .\target\release\dbfinch.exe
 ```
 
+The SQL Server driver in [vendor/tiberius](vendor/tiberius/DBFINCH.md) is a copy of [tiberius](https://github.com/prisma/tiberius) with a small fix, so that stopping a query keeps the connection, its temp tables and its open transaction. `cargo install dbfinch` builds with the original driver and does not have this fix, so build from this repository instead.
+
 See [AGENTS.md](AGENTS.md) for tests and how the code is laid out. Found a problem? [Open an issue](https://github.com/risan/dbfinch/issues).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The copy of tiberius keeps its own [MIT](vendor/tiberius/LICENSE-MIT.txt) or [Apache 2.0](vendor/tiberius/LICENSE-APACHE.txt) license.

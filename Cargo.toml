@@ -64,6 +64,10 @@ winresource = "0.1"
 [dev-dependencies]
 skrifa = "0.50"
 
+# A copy with a fix for cancelled queries. See vendor/tiberius/DBFINCH.md.
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" }
+
 [profile.release]
 lto = true
 codegen-units = 1
@@ -73,3 +77,8 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The SQL Server driver's generic code is compiled as part of this crate.
+# Without optimization it decodes large results too slowly for the live tests.
+[profile.test]
+opt-level = 1

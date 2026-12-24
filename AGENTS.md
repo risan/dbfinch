@@ -11,9 +11,15 @@ cargo test --locked --lib
 cargo build --locked --release
 ```
 
-CI (`.github/workflows/ci.yml`) runs the format, lint and library test commands, and checks the `wgpu` build, on every pull request and on `main`. It does not run the live engine tests, so run those locally.
+CI (`.github/workflows/ci.yml`) runs the format, lint, library test and driver test commands, and checks the `wgpu` build, on every pull request and on `main`. It does not run the live engine tests, so run those locally.
 
 `.cargo/config.toml` links the C runtime into the program, so users need no Visual C++ runtime. `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` replace the flags in that file, so any script that sets them must repeat `target-feature=+crt-static`.
+
+`vendor/tiberius` is a patched copy of the SQL Server driver, used through `[patch.crates-io]`. That does not reach `cargo install dbfinch`, so `src/db/mssql.rs` must keep working with the original driver: it reconnects when a stop cannot be confirmed. Keep changes to the copy small, list them in `DBFINCH.md`, and test them with:
+
+```powershell
+cargo test --locked --manifest-path vendor/tiberius/Cargo.toml --lib tds::
+```
 
 The normal release binary is `target\release\dbfinch.exe`. The Credential Manager tests use the Windows vault and need an interactive Windows logon. Error `0x80070520` in those tests indicates the session has no usable logon for Credential Manager.
 
@@ -28,6 +34,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Sessions, cancellation, and transactions | `src/worker.rs`, `src/db/mod.rs`, `src/db/{mssql,pg,mysql}.rs` |
 | Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/editsql.rs` |
+| SQL Server driver | `vendor/tiberius`, changes listed in its `DBFINCH.md` |
 | Updates | `src/update.rs`, `src/main.rs` (restart) |
 | Theme and shared controls | `src/theme.rs`, `src/ui/widgets.rs`, `src/ui/titlebar.rs` |
 | Logo and homepage | `assets/logo.svg`, `site/` |

@@ -96,6 +96,7 @@ async fn sql_server() {
     let scratch = with_database(&base, "jbdb_scratch");
     exercise(&MSSQL_DIALECT, &scratch).await;
     sql_server_extras(&scratch).await;
+    sql_server_stop_keeps_the_session(&scratch).await;
 
     run(
         &mut master,
@@ -734,6 +735,90 @@ async fn sql_server_extras(request: &dbfinch::db::ConnectRequest) {
     }
 
     client.close().await;
+}
+
+/// Stopping a query, by Cancel or at a limit, keeps the connection: a new one
+/// would lose temp tables and roll the open transaction back.
+async fn sql_server_stop_keeps_the_session(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    run(
+        &mut client,
+        "CREATE TABLE #kept (a int); INSERT INTO #kept VALUES (1), (2)",
+    )
+    .await;
+    let session = scalar(&mut client, "SELECT @@SPID").await;
+    let endless = ExecOptions {
+        row_cap: 50_000_000,
+        byte_budget: usize::MAX,
+        ..Default::default()
+    };
+    let many_rows = MSSQL_DIALECT.many_rows;
+    let same_session = "SELECT CONCAT(@@SPID, ' ', (SELECT COUNT(*) FROM #kept))";
+    let expected = session.map(|id| format!("{id} 2"));
+
+    let capped = ExecOptions {
+        row_cap: 10,
+        ..Default::default()
+    };
+    let (_, outcome) = run_with(&mut client, many_rows, capped, &CancellationToken::new()).await;
+    outcome.expect("capped read");
+    assert_eq!(scalar(&mut client, same_session).await, expected, "after the row limit");
+
+    // Different delays stop the read at different points of a row.
+    for delay in [1, 40, 87, 150, 203, 310] {
+        let (_, outcome) = run_with(&mut client, many_rows, endless, &cancel_after(delay)).await;
+        assert!(outcome.unwrap_err().is_cancelled(), "after {delay} ms");
+        assert_eq!(scalar(&mut client, same_session).await, expected, "after {delay} ms");
+    }
+
+    for sql in [
+        "WAITFOR DELAY '00:00:20'",
+        "SELECT 1; WAITFOR DELAY '00:00:20'; SELECT 2",
+    ] {
+        let (_, outcome) = run_with(&mut client, sql, endless, &cancel_after(100)).await;
+        assert!(outcome.unwrap_err().is_cancelled(), "{sql}");
+        assert_eq!(scalar(&mut client, same_session).await, expected, "{sql}");
+    }
+
+    // An open transaction survives, and one opened by the stopped run is noticed.
+    client.begin().await.expect("begin");
+    run(&mut client, "INSERT INTO #kept VALUES (3)").await;
+    let (_, outcome) = run_with(&mut client, many_rows, endless, &cancel_after(120)).await;
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert!(client.in_transaction(), "still in the transaction");
+    assert_eq!(
+        scalar(&mut client, "SELECT COUNT(*) FROM #kept").await.as_deref(),
+        Some("3")
+    );
+    client.rollback().await.expect("rollback");
+    assert_eq!(scalar(&mut client, same_session).await, expected, "after the rollback");
+
+    let typed = format!("BEGIN TRANSACTION; INSERT INTO #kept VALUES (4); {many_rows}");
+    let (_, outcome) = run_with(&mut client, &typed, endless, &cancel_after(120)).await;
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert!(client.in_transaction(), "typed transaction noticed");
+    client.rollback().await.expect("rollback of a typed transaction");
+    assert_eq!(scalar(&mut client, same_session).await, expected);
+
+    // With XACT_ABORT the server rolls the transaction back when it stops the query.
+    run(&mut client, "SET XACT_ABORT ON").await;
+    client.begin().await.expect("begin");
+    let (_, outcome) = run_with(&mut client, many_rows, endless, &cancel_after(120)).await;
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert!(!client.in_transaction(), "rolled back by the server");
+    assert_eq!(scalar(&mut client, same_session).await, expected, "after XACT_ABORT");
+
+    client.close().await;
+}
+
+fn cancel_after(milliseconds: u64) -> CancellationToken {
+    let token = CancellationToken::new();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+        canceller.cancel();
+    });
+    token
 }
 
 /// COMMIT on a transaction the server already aborted rolls back: that is a
