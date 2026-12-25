@@ -1,14 +1,15 @@
 //! The SQL editor: line numbers, current line, syntax colors from the
-//! sqlparser tokenizer, run shortcuts and autocomplete.
+//! sqlparser tokenizer, run shortcuts, autocomplete and marked matches.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use egui::text::{CCursor, CCursorRange, CharIndex, LayoutJob, TextFormat};
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, Rect, Stroke, Ui, Vec2, pos2};
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::config::Engine;
+use crate::find::Match;
 use crate::guard;
 use crate::sqltext::{self, char_to_byte};
 use crate::theme::{self, Palette};
@@ -188,7 +189,17 @@ pub struct EditorState {
     /// The colored text of the last layout, and whether it was for a dark theme.
     layout_cache: Option<(bool, Arc<LayoutJob>)>,
     pub focus_next_frame: bool,
+    /// The selection, while it is the one that the find bar made.
+    found: Option<(usize, usize)>,
+    /// Scroll to the selection in the next frame. egui does this only for its own moves.
+    reveal: bool,
+    /// Whether the number of undo steps was adjusted to the size of the text.
+    undo_ready: bool,
 }
+
+/// Every undo step is a copy of the text, so a large one gets fewer than egui's 100.
+const LARGE_TEXT: usize = 500_000;
+const LARGE_TEXT_UNDOS: usize = 20;
 
 impl EditorState {
     pub fn new(text: String) -> Self {
@@ -199,6 +210,9 @@ impl EditorState {
             completion: None,
             layout_cache: None,
             focus_next_frame: true,
+            found: None,
+            reveal: false,
+            undo_ready: false,
         }
     }
 
@@ -225,9 +239,39 @@ impl EditorState {
         char_to_byte(&self.text, self.cursor.0)
     }
 
+    /// Treats the selection as a match of the find bar. False if it was one already.
+    pub fn mark_found(&mut self) -> bool {
+        self.found.replace(self.cursor) != Some(self.cursor)
+    }
+
+    pub fn forget_found(&mut self) {
+        self.found = None;
+    }
+
+    /// Byte range to run: the selection, or the statement under the cursor. A match
+    /// of the find bar only marks a place, so its whole statement runs.
+    pub fn run_range(&self, engine: Engine) -> Option<std::ops::Range<usize>> {
+        if self.found == Some(self.cursor) {
+            // Its end can touch the next statement.
+            let start = char_to_byte(&self.text, self.cursor.0.min(self.cursor.1));
+            return sqltext::statement_at(engine, &self.text, start);
+        }
+
+        self.selection_bytes()
+            .or_else(|| sqltext::statement_at(engine, &self.text, self.cursor_byte()))
+    }
+
     pub fn completion_open(&self) -> bool {
         self.completion.is_some()
     }
+}
+
+/// What the find bar marks in the text.
+#[derive(Clone, Copy, Default)]
+pub struct Marks<'a> {
+    pub found: &'a [Match],
+    /// Index of the match that is selected.
+    pub current: Option<usize>,
 }
 
 pub struct EditorOutput {
@@ -242,8 +286,13 @@ pub fn show(
     palette: &Palette,
     engine: Engine,
     source: &CompletionSource,
+    marks: Marks<'_>,
 ) -> EditorOutput {
     let mut run = None;
+
+    if !state.undo_ready {
+        limit_undo(ui.ctx(), id, state);
+    }
 
     // Run shortcuts win over the text box's own keys.
     ui.input_mut(|i| {
@@ -309,6 +358,7 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let background = ui.painter().add(egui::Shape::Noop);
+            let marked = ui.painter().add(egui::Shape::Noop);
             let job_cache = &mut state.layout_cache;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
                 let text = text.as_str();
@@ -327,6 +377,13 @@ pub fn show(
             let output = egui::TextEdit::multiline(&mut state.text)
                 .id(id)
                 .code_editor()
+                // Esc closes the list or the find bar, and typing goes on.
+                .event_filter(egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                })
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                     left: (gutter_width + 10.0) as i8,
                     right: 8,
@@ -349,6 +406,18 @@ pub fn show(
                 state.cursor = (range.primary.index.0, range.secondary.index.0);
             }
 
+            // The same words selected by hand later are a selection like any other.
+            let select_all = has_focus && ui.input(|i| i.modifiers.command && i.key_pressed(Key::A));
+
+            if changed || select_all || state.found != Some(state.cursor) {
+                state.found = None;
+            }
+
+            if std::mem::take(&mut state.reveal) {
+                reveal_selection(ui, &output, state.cursor, gutter_width, line_height);
+            }
+
+            paint_marks(ui, &output, marks, palette, marked);
             paint_decorations(ui, &output, state, palette, background, gutter_width, line_height);
 
             if output.response.has_focus() {
@@ -369,6 +438,96 @@ pub fn show(
     }
 
     EditorOutput { run, changed }
+}
+
+fn limit_undo(ctx: &egui::Context, id: egui::Id, state: &mut EditorState) {
+    state.undo_ready = true;
+
+    if state.text.len() > LARGE_TEXT {
+        let mut edit_state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        edit_state.set_undoer(egui::util::undoer::Undoer::with_settings(
+            egui::util::undoer::Settings {
+                max_undos: LARGE_TEXT_UNDOS,
+                ..Default::default()
+            },
+        ));
+        edit_state.store(ctx, id);
+    }
+}
+
+/// Scrolls to the whole selection, clear of the line numbers.
+fn reveal_selection(
+    ui: &Ui,
+    output: &egui::text_edit::TextEditOutput,
+    cursor: (usize, usize),
+    gutter_width: f32,
+    line_height: f32,
+) {
+    let at = |index| output.galley.pos_from_cursor(CCursor::new(index));
+    let mut rect = at(cursor.0).union(at(cursor.1)).translate(output.galley_pos.to_vec2());
+    rect.min.x -= gutter_width + 12.0;
+    rect.max.x += 24.0;
+    // Some lines around it, so that it does not stick to an edge.
+    rect = rect.expand2(Vec2::new(0.0, line_height));
+    ui.scroll_to_rect(rect, None);
+}
+
+/// Marks the matches in the visible rows, under the text.
+fn paint_marks(
+    ui: &Ui,
+    output: &egui::text_edit::TextEditOutput,
+    marks: Marks<'_>,
+    palette: &Palette,
+    placeholder: egui::layers::ShapeIdx,
+) {
+    if marks.found.is_empty() {
+        return;
+    }
+
+    let clip = ui.clip_rect();
+    let mut shapes = Vec::new();
+
+    // Rows first: right after typing, a match can be past the end of the text.
+    for (line, row) in output.galley.rows.iter().enumerate() {
+        let area = row.rect().translate(output.galley_pos.to_vec2());
+
+        if area.bottom() < clip.top() {
+            continue;
+        }
+
+        if area.top() > clip.bottom() {
+            break;
+        }
+
+        let first = marks.found.partition_point(|m| m.line < line);
+
+        for (index, found) in marks.found.iter().enumerate().skip(first) {
+            if found.line != line {
+                break;
+            }
+
+            let left = area.left() + row.x_offset(CharIndex(found.column));
+            let right = area.left() + row.x_offset(CharIndex(found.column + found.chars.len()));
+
+            if right < clip.left() || left > clip.right() {
+                continue;
+            }
+
+            let rect = Rect::from_min_max(pos2(left, area.top()), pos2(right, area.bottom()));
+            shapes.push(egui::Shape::rect_filled(rect, 2.0, palette.find_match));
+
+            if marks.current == Some(index) {
+                shapes.push(egui::Shape::rect_stroke(
+                    rect,
+                    2.0,
+                    Stroke::new(1.0, palette.find_current),
+                    egui::StrokeKind::Outside,
+                ));
+            }
+        }
+    }
+
+    ui.painter().set(placeholder, egui::Shape::Vec(shapes));
 }
 
 fn gutter_width(text: &str) -> f32 {
@@ -944,6 +1103,43 @@ fn set_cursor(ctx: &egui::Context, id: egui::Id, state: &mut EditorState, cursor
         edit_state.cursor.set_char_range(Some(range));
         edit_state.store(ctx, id);
     }
+}
+
+/// Selects a match of the find bar and shows it.
+pub fn select_match(ctx: &egui::Context, id: egui::Id, state: &mut EditorState, chars: std::ops::Range<usize>) {
+    set_cursor(ctx, id, state, (chars.end, chars.start));
+    state.found = Some(state.cursor);
+    state.reveal = true;
+    state.completion = None;
+}
+
+/// Gives the text box the keyboard, with its selection. Without focus egui drops
+/// the selection in every frame, so call this before `show`.
+pub fn focus(ctx: &egui::Context, id: egui::Id, state: &mut EditorState) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    set_cursor(ctx, id, state, state.cursor);
+}
+
+/// Replaces the whole text as one undo step.
+pub fn replace_text(ctx: &egui::Context, id: egui::Id, state: &mut EditorState, text: String, cursor: (usize, usize)) {
+    let range = |cursor: (usize, usize)| {
+        let mut range = CCursorRange::one(CCursor::new(cursor.0));
+        range.secondary = CCursor::new(cursor.1);
+        range
+    };
+    let mut edit_state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let mut undoer = edit_state.undoer();
+    let old = std::mem::replace(&mut state.text, text);
+    // Only the old text: the new one becomes a step when it changes.
+    undoer.add_undo(&(range(state.cursor), old));
+    edit_state.set_undoer(undoer);
+    edit_state.cursor.set_char_range(Some(range(cursor)));
+    edit_state.store(ctx, id);
+    state.cursor = cursor;
+    state.found = None;
+    state.completion = None;
+    // Its line may have moved.
+    state.error_line = None;
 }
 
 fn draw_completion(

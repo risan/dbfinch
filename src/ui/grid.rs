@@ -181,6 +181,12 @@ impl GridState {
     }
 
     #[cfg(test)]
+    pub fn select_for_test(&mut self, row: usize, col: usize) {
+        self.anchor = Some((row, col));
+        self.cursor = Some((row, col));
+    }
+
+    #[cfg(test)]
     pub fn edit_for_test(&mut self, row: usize, col: usize) {
         self.editing = Some(CellEdit {
             row,

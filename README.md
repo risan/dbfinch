@@ -38,7 +38,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 ## What it does
 
 - **Browse** databases, schemas, tables, views and columns. Sort and filter a table from its header and cells.
-- **Query** in tabs, with highlighting, completion and a searchable history.
+- **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
 - **Export every row** of a query to a CSV file of any size, with progress and Cancel.
 - **Copy or save** results as CSV, or copy them as TSV, JSON or `INSERT` statements.
@@ -50,11 +50,13 @@ When a new version is out, a button appears at the top of the window. Press it t
 | --- | --- |
 | Ctrl+Enter | Run the selection, or the statement under the cursor |
 | Ctrl+Shift+Enter | Run the whole tab |
-| Esc | Stop the running query |
+| Esc | Stop the running query, or close the find bar |
 | Ctrl+T | New query |
 | Ctrl+P | Find a table |
 | Ctrl+Space | Complete |
 | Ctrl+/ | Comment or uncomment |
+| Ctrl+F | Find in the tab (F3: next match) |
+| Ctrl+R | Find and replace |
 | Ctrl+H | Query history |
 | F1 | All shortcuts |
 
