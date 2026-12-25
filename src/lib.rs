@@ -10,6 +10,7 @@ pub mod guard;
 pub mod history;
 pub mod result;
 pub mod secrets;
+pub mod sqlfile;
 pub mod sqltext;
 pub mod theme;
 pub mod ui;

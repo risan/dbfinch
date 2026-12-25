@@ -67,10 +67,10 @@ impl Drop for Claim {
 }
 
 /// Counts a thread that may still have a file to finish or to delete.
-struct Writer;
+pub(crate) struct Writer;
 
 impl Writer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         IN_USE.lock().unwrap().writers += 1;
         Self
     }
@@ -109,7 +109,7 @@ pub trait Disk {
     }
 }
 
-struct RealDisk;
+pub(crate) struct RealDisk;
 
 impl Disk for RealDisk {}
 
@@ -364,15 +364,26 @@ pub fn save(target: PathBuf, text: String, notify: impl FnOnce() + Send + 'stati
 
     std::thread::spawn(move || {
         let _writer = writer;
-        let saved = PartFile::create(&target, RealDisk).and_then(|mut part| {
-            part.write(text.as_bytes())?;
-            part.complete()?;
-            part.publish()
-        });
+        let saved = replace(&target, text.as_bytes(), RealDisk, |_| Ok(()));
         let _ = sender.send(saved.map_err(|e| e.to_string()));
         notify();
     });
     receiver
+}
+
+/// Writes a whole file. `check` gets the file that will be replaced, when the
+/// new one is complete, and can still stop it.
+pub(crate) fn replace(
+    target: &Path,
+    bytes: &[u8],
+    disk: impl Disk,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Option<OtherName>> {
+    let mut part = PartFile::create(target, disk)?;
+    part.write(bytes)?;
+    part.complete()?;
+    check(&part.target)?;
+    part.publish()
 }
 
 /// A chunk goes to the writer when it has this many bytes.

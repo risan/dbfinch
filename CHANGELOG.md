@@ -9,9 +9,13 @@
 - You can cancel an export at any time and work in other tabs meanwhile. The file appears only when it is complete.
 - Only a single query that reads can be exported. It runs a second time, and what its functions change in a transaction is undone. Your open transaction, temp tables and settings stay as they are, except that on SQL Server with `XACT_ABORT ON` a cancel rolls the transaction back, as it does for every query.
 - Find text in the editor with **Ctrl+F**, and replace it with **Ctrl+R**. Every match is marked and counted, with options for case and whole words. **F3** goes to the next one, and one **Ctrl+Z** takes back **Replace all**.
+- Open `.sql` files with **Ctrl+O**, or drop them on the window, and save with **Ctrl+S** or **Ctrl+Shift+S**. A file keeps its line endings and its encoding, except that one in an old Windows encoding becomes UTF-8. A dot marks a tab whose text is not in its file yet.
+- DBFinch never writes over a file that another program changed without asking. When you come back to the window it tells you about such a change, and you can reload the file or keep your text.
+- Closing a tab asks about unsaved changes in its file. Quitting does not have to: tabs come back with their files and unsaved text.
 
 **Fixed**
 
+- Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
 - Saving a CSV file can no longer damage the file it replaces. The old file stays until the new one is complete, also when the disk is full or the file is open in Excel. The new file keeps the permissions of the old one, and closing the window waits for it.
 - DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
 - SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.

@@ -4,8 +4,11 @@ pub mod app;
 pub mod connections;
 pub mod dialogs;
 pub mod editor;
+pub mod files;
 pub mod find_bar;
 pub mod grid;
+#[cfg(test)]
+mod test_window;
 pub mod titlebar;
 pub mod tree;
 pub mod widgets;
@@ -28,16 +31,18 @@ use crate::worker::TxAction;
 use crate::{csv_file, export};
 
 pub use app::App;
-use app::{Save, SessionState, TabKind, TxMode};
+use app::{Answered, Save, SaveKind, SessionState, TabKind, TxMode};
 use dialogs::{Dialog, SettingsPage};
 use editor::RunRequest;
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.close_while_hidden(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_events();
-        self.follow_update(&ctx);
-        self.follow_saves(&ctx);
+        self.before_drawing(&ctx);
 
         let dark = ui.visuals().dark_mode;
 
@@ -56,9 +61,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-
-        self.guard_close(&ctx);
-        self.shortcuts(&ctx);
 
         let palette = self.palette;
         let stripe = self
@@ -139,6 +141,37 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Takes what happened since the last frame.
+    fn before_drawing(&mut self, ctx: &egui::Context) {
+        self.handle_events();
+        self.follow_update(ctx);
+        self.follow_saves(ctx);
+        self.follow_files(ctx);
+
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.look_at_files();
+        }
+
+        self.guard_close(ctx);
+        self.shortcuts(ctx);
+    }
+
+    /// A minimized window draws no frames, but its taskbar button can close it.
+    /// Then `ui` does not run, so the questions are asked from here.
+    fn close_while_hidden(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().visible() != Some(false) || !i.viewport().close_requested()) {
+            return;
+        }
+
+        self.handle_events();
+        self.follow_saves(ctx);
+
+        if self.guard_close(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     pub fn has_unsaved_work(&self) -> bool {
         self.tabs
             .iter()
@@ -161,35 +194,30 @@ impl App {
         let repaint = self.repaint.clone();
         self.saves.push(Save {
             file: file_name(&path),
-            rows,
-            result: csv_file::save(path, text, move || repaint()),
+            kind: SaveKind::Csv {
+                rows,
+                result: csv_file::save(path, text, move || repaint()),
+            },
         });
     }
 
     /// Reports the files that were written since the last frame.
     fn follow_saves(&mut self, ctx: &egui::Context) {
         let mut notices = Vec::new();
-        let toasts = &mut self.toasts;
-        self.saves.retain(|save| {
-            let file = &save.file;
-            let rows = format_number(save.rows);
-            // Only good news may disappear by itself.
-            let (title, text) = match save.result.try_recv() {
-                Ok(Ok(None)) => {
-                    toasts.show(format!("Saved {rows} rows"));
-                    return false;
-                }
-                Ok(Ok(Some(other))) => other_name_text(file, &format!("{rows} rows"), &other),
-                Ok(Err(error)) => (format!("Could not save {file}"), error),
-                Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => (
-                    format!("Could not save {file}"),
-                    "The save stopped unexpectedly.".to_owned(),
-                ),
-            };
-            notices.push(Dialog::Notice { title, text });
-            false
-        });
+
+        for save in std::mem::take(&mut self.saves) {
+            match &save.kind {
+                SaveKind::Csv { rows, result } => match result.try_recv() {
+                    Err(TryRecvError::Empty) => self.saves.push(save),
+                    result => notices.extend(self.finish_csv(&save.file, *rows, result)),
+                },
+                SaveKind::Tab { id, result } => match result.try_recv() {
+                    Err(TryRecvError::Empty) => self.saves.push(save),
+                    result => notices.extend(self.finish_save(*id, &save.file, result)),
+                },
+            }
+        }
+
         let waiting = self.dialogs.iter().position(|d| matches!(d, Dialog::FinishingSaves));
 
         if let Some(index) = waiting
@@ -208,24 +236,48 @@ impl App {
         self.dialogs.extend(notices);
     }
 
+    fn finish_csv(&mut self, file: &str, rows: usize, result: Result<csv_file::Saved, TryRecvError>) -> Option<Dialog> {
+        let rows = format_number(rows);
+        // Only good news may disappear by itself.
+        let (title, text) = match result {
+            Ok(Ok(None)) => {
+                self.toasts.show(format!("Saved {rows} rows"));
+                return None;
+            }
+            Ok(Ok(Some(other))) => other_name_text(file, &format!("{rows} rows"), &other),
+            Ok(Err(error)) => (format!("Could not save {file}"), error),
+            Err(_) => (
+                format!("Could not save {file}"),
+                "The save stopped unexpectedly.".to_owned(),
+            ),
+        };
+        Some(Dialog::Notice { title, text })
+    }
+
     /// Closes the window like the user would, so unsaved work is still asked about.
     pub fn restart(&self, ctx: &egui::Context) {
         self.updater.restart.store(true, Ordering::Relaxed);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn guard_close(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
-            return;
+    /// Returns whether the window stays open for a question.
+    fn guard_close(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return false;
         }
 
         // First the files: unsaved work is asked about when they are done.
-        let question = if !self.saves.is_empty() {
+        let question = if !self.allow_close && !self.saves.is_empty() {
             Dialog::FinishingSaves
-        } else if self.has_unsaved_work() {
+        } else if !self.allow_close && self.has_unsaved_work() {
             Dialog::Quit
+        } else if !self.lose_text
+            && let Some((tabs, error)) = self.text_that_would_be_lost()
+        {
+            // Unsaved text comes back at the next start, but only if it is stored.
+            Dialog::TextNotStored { tabs, error }
         } else {
-            return;
+            return false;
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         let asked = self
@@ -236,6 +288,8 @@ impl App {
         if !asked {
             self.dialogs.push(question);
         }
+
+        true
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -266,7 +320,7 @@ impl App {
         }
 
         if close_tab && !self.tabs.is_empty() {
-            self.close_tab(self.active, false);
+            self.close_tab(self.active, Answered::Nothing);
         }
 
         if go_to {
@@ -281,6 +335,7 @@ impl App {
         }
 
         self.find_shortcuts(ctx);
+        self.file_shortcuts(ctx);
 
         let count = self.tabs.len();
 
@@ -312,6 +367,38 @@ impl App {
 
         if escape && !other_use && !self.escape_find(ctx) && self.active_tab().is_some_and(|t| t.is_running()) {
             self.cancel_active();
+        }
+    }
+
+    fn file_shortcuts(&mut self, ctx: &egui::Context) {
+        let (open, save, save_as, dropped) = ctx.input_mut(|i| {
+            // Ctrl+Alt is not Ctrl. Shift first: the other one ignores it.
+            let mut letter = |modifiers, key| !i.modifiers.alt && i.consume_key(modifiers, key);
+            let save_as = letter(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+            let save = letter(Modifiers::COMMAND, Key::S);
+            let open = letter(Modifiers::COMMAND, Key::O);
+            let dropped: Vec<PathBuf> = i.raw.dropped_files.iter().map(|file| file.path().to_owned()).collect();
+            (open, save, save_as, dropped)
+        });
+
+        for path in dropped {
+            self.open_file(&path);
+        }
+
+        if open {
+            open_files(self);
+        }
+
+        if (save || save_as)
+            && let Some(tab) = self.active_tab()
+        {
+            let id = tab.id;
+
+            if tab.kind != TabKind::Query {
+                self.toasts.show("Only a query tab can be saved to a file.");
+            } else if save_as || !self.save_tab(id) {
+                ask_and_save(self, id);
+            }
         }
     }
 
@@ -724,6 +811,8 @@ fn center(ui: &mut Ui, app: &mut App) {
             .show(ui, |ui| find_bar::show(ui, app, index));
     }
 
+    let notice = file_line(ui, app, index);
+
     // A table tab is about its rows: its one-line query needs little room.
     let (panel, share, kind) = match app.tabs[index].kind {
         TabKind::Query => ("results", 0.55, 0),
@@ -731,13 +820,13 @@ fn center(ui: &mut Ui, app: &mut App) {
     };
     let height = (ui.available_height() * share).max(320.0);
     let height = app.results_height[kind].unwrap_or(height);
-    // In a small window the bar takes its room from the results, not from the editor.
+    // In a small window the bars take their room from the results, not from the editor.
     let most = (ui.available_height() - LEAST_EDITOR_HEIGHT).clamp(40.0, 2000.0);
-    let limited = app.find.open && height > most;
+    let limited = (app.find.open || notice) && height > most;
     let range = if limited {
         most.min(120.0)..=most
     } else if app.results_limited[kind] {
-        // The bar is gone: for one frame only the old height, which the panel keeps.
+        // The bars are gone: for one frame only the old height, which the panel keeps.
         height..=height
     } else {
         120.0..=2000.0
@@ -774,6 +863,7 @@ fn center(ui: &mut Ui, app: &mut App) {
 
     if output.changed {
         tab.editor.error_line = None;
+        tab.text_changed();
 
         // The marks are those of the text before.
         if app.find.open {
@@ -786,12 +876,73 @@ fn center(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// A line above the editor about the file of the tab. Returns whether there is one.
+fn file_line(ui: &mut Ui, app: &mut App, index: usize) -> bool {
+    let palette = app.palette;
+    let tab = &app.tabs[index];
+    let id = tab.id;
+    let Some(file) = &tab.file else {
+        return false;
+    };
+    let changed = file.changed_on_disk.is_some();
+
+    if !changed && !file.from_ansi {
+        return false;
+    }
+
+    egui::Panel::top("file-line")
+        .exact_size(32.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.panel)
+                .inner_margin(egui::Margin::symmetric(8, 0))
+                .stroke(Stroke::new(1.0, palette.border)),
+        )
+        .show(ui, |ui| {
+            // The buttons first, so that a narrow window cuts the text.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = if changed {
+                    if ui.button("Keep this text").clicked() {
+                        app.keep_text(id);
+                    }
+
+                    if ui
+                        .button("Reload")
+                        .on_hover_text("Ctrl+Z brings this text back")
+                        .clicked()
+                    {
+                        app.reload_file(id);
+                    }
+
+                    "This file changed on disk."
+                } else {
+                    if ui.button("OK").clicked()
+                        && let Some(file) = &mut app.tabs[index].file
+                    {
+                        file.from_ansi = false;
+                    }
+
+                    "This file is not UTF-8, so it was read in the old Windows encoding. Saving it makes it UTF-8."
+                };
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(icon::WARNING).color(palette.env_color(EnvTag::Staging)));
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+    true
+}
+
 fn tab_bar(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
     let mut activate = None;
     let mut close = None;
     let mut close_others = None;
     let mut rename = None;
+    let mut save = None;
+    let mut open = false;
 
     egui::ScrollArea::horizontal()
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -806,7 +957,25 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
                         .unwrap_or(palette.text_faint);
                     let (response, closed) = tab_chip(ui, &palette, tab, index == app.active, color);
                     response.context_menu(|ui| {
-                        if tab.kind == TabKind::Query && ui.button("Rename…").clicked() {
+                        if tab.kind == TabKind::Query {
+                            if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                                save = Some((tab.id, false));
+                                ui.close();
+                            }
+
+                            if ui
+                                .add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S"))
+                                .clicked()
+                            {
+                                save = Some((tab.id, true));
+                                ui.close();
+                            }
+
+                            ui.separator();
+                        }
+
+                        // A tab with a file has the name of the file.
+                        if tab.kind == TabKind::Query && tab.file.is_none() && ui.button("Rename…").clicked() {
                             rename = Some(Dialog::RenameTab {
                                 tab: tab.id,
                                 title: tab.title.clone(),
@@ -841,15 +1010,27 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
                 if widgets::icon_button(ui, icon::PLUS, "New query tab (Ctrl+T)").clicked() {
                     activate = Some(usize::MAX);
                 }
+
+                open = widgets::icon_button(ui, icon::FOLDER_OPEN, "Open .sql files (Ctrl+O)").clicked();
             });
         });
 
     app.dialogs.extend(rename);
 
+    if open {
+        open_files(app);
+    }
+
+    if let Some((id, as_new)) = save
+        && (as_new || !app.save_tab(id))
+    {
+        ask_and_save(app, id);
+    }
+
     if let Some(id) = close_others {
         app.close_other_tabs(id);
     } else if let Some(index) = close {
-        app.close_tab(index, false);
+        app.close_tab(index, Answered::Nothing);
     } else if activate == Some(usize::MAX) {
         app.new_query_tab(String::new());
     } else if let Some(index) = activate {
@@ -870,7 +1051,9 @@ fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color:
         format!("{glyph} {}", tab.title)
     };
     let galley = ui.painter().layout_no_wrap(label, font, text_color);
-    let width = 12.0 + 10.0 + galley.size().x + 8.0 + 18.0 + 6.0;
+    let unsaved = tab.has_unsaved_file();
+    let dot = if unsaved { 12.0 } else { 0.0 };
+    let width = 12.0 + 10.0 + galley.size().x + dot + 8.0 + 18.0 + 6.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     let painter = ui.painter();
 
@@ -901,6 +1084,13 @@ fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color:
 
     let y = rect.center().y;
     painter.circle_filled(egui::pos2(rect.left() + 14.0, y), 3.5, color);
+
+    // After the name, as in "report.sql •".
+    if unsaved {
+        let x = rect.left() + 24.0 + galley.size().x + 8.0;
+        painter.circle_filled(egui::pos2(x, y), 3.0, palette.text_muted);
+    }
+
     painter.galley(
         egui::pos2(rect.left() + 24.0, y - galley.size().y / 2.0),
         galley,
@@ -938,7 +1128,11 @@ fn tab_chip(ui: &mut Ui, palette: &Palette, tab: &app::Tab, active: bool, color:
 
     let close = close.on_hover_text("Close (Ctrl+W)");
     let response = response.on_hover_text(match &tab.kind {
-        TabKind::Query => tab.title.clone(),
+        TabKind::Query => match &tab.file {
+            Some(file) if file.unsaved => format!("{}\nNot saved yet", file.path.display()),
+            Some(file) => file.path.display().to_string(),
+            None => tab.title.clone(),
+        },
         TabKind::Table { schema, table } => format!("{schema}.{table}"),
     });
 
@@ -1417,6 +1611,42 @@ fn filter_bar(ui: &mut Ui, app: &mut App, index: usize) -> bool {
     }
 
     drop.is_some()
+}
+
+fn sql_dialog(title: &str) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("SQL", &["sql"])
+        .add_filter("All files", &["*"])
+}
+
+fn open_files(app: &mut App) {
+    for path in sql_dialog("Open SQL files").pick_files().unwrap_or_default() {
+        app.open_file(&path);
+    }
+}
+
+/// Asks for a name, then saves the tab there.
+fn ask_and_save(app: &mut App, tab_id: u64) {
+    let Some(index) = app.tab_index(tab_id) else {
+        return;
+    };
+    let mut dialog = sql_dialog("Save the query");
+
+    match &app.tabs[index].file {
+        Some(file) => {
+            dialog = dialog.set_file_name(file_name(&file.path));
+
+            if let Some(folder) = file.path.parent() {
+                dialog = dialog.set_directory(folder);
+            }
+        }
+        None => dialog = dialog.set_file_name(format!("{}.sql", app.tabs[index].title)),
+    }
+
+    if let Some(path) = dialog.save_file() {
+        app.save_tab_as(tab_id, &path);
+    }
 }
 
 fn ask_for_csv(name: &str, title: &str) -> Option<PathBuf> {
