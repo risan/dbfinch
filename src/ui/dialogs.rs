@@ -98,7 +98,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+Enter", "Run the selection, or the statement under the cursor"),
             ("Ctrl+Shift+Enter", "Run the whole tab"),
-            ("Esc", "Cancel the running query, or close a popup"),
+            ("Esc", "Cancel the running query, or close a popup or the find bar"),
         ],
     ),
     (
@@ -106,6 +106,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+Space", "Autocomplete"),
             ("Ctrl+/", "Comment or uncomment the lines"),
+            ("Ctrl+F", "Find in the tab"),
+            ("Ctrl+R", "Find and replace"),
+            ("F3", "Next match (with Shift: previous)"),
             ("Ctrl+H", "Query history"),
         ],
     ),

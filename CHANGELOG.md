@@ -8,6 +8,7 @@
 - **Run to CSV…** in the toolbar runs the current query straight to a file, without loading the rows first.
 - You can cancel an export at any time and work in other tabs meanwhile. The file appears only when it is complete.
 - Only a single query that reads can be exported. It runs a second time, and what its functions change in a transaction is undone. Your open transaction, temp tables and settings stay as they are, except that on SQL Server with `XACT_ABORT ON` a cancel rolls the transaction back, as it does for every query.
+- Find text in the editor with **Ctrl+F**, and replace it with **Ctrl+R**. Every match is marked and counted, with options for case and whole words. **F3** goes to the next one, and one **Ctrl+Z** takes back **Replace all**.
 
 **Fixed**
 

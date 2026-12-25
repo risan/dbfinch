@@ -33,6 +33,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Connections, settings, and migration | `src/ui/connections.rs`, `src/config.rs`, `src/secrets.rs` |
 | Sessions, cancellation, and transactions | `src/worker.rs`, `src/db/mod.rs`, `src/db/{mssql,pg,mysql}.rs` |
 | Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |
+| Find and replace | `src/find.rs`, `src/ui/find_bar.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/csv_file.rs`, `src/editsql.rs` |
 | Saving every row to a file | `CsvOut` in `src/csv_file.rs`, `export` in `src/db/`, `run_export` in `src/worker.rs`, `tests/exports` |
 | SQL Server driver | `vendor/tiberius`, changes listed in its `DBFINCH.md` |

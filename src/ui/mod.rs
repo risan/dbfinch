@@ -4,6 +4,7 @@ pub mod app;
 pub mod connections;
 pub mod dialogs;
 pub mod editor;
+pub mod find_bar;
 pub mod grid;
 pub mod titlebar;
 pub mod tree;
@@ -279,6 +280,8 @@ impl App {
             });
         }
 
+        self.find_shortcuts(ctx);
+
         let count = self.tabs.len();
 
         if next && count > 0 {
@@ -307,8 +310,39 @@ impl App {
                 .active_tab()
                 .is_some_and(|t| t.editor.completion_open() || t.grid.is_editing());
 
-        if escape && !other_use && self.active_tab().is_some_and(|t| t.is_running()) {
+        if escape && !other_use && !self.escape_find(ctx) && self.active_tab().is_some_and(|t| t.is_running()) {
             self.cancel_active();
+        }
+    }
+
+    fn find_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tabs.is_empty() {
+            return;
+        }
+
+        let open = self.find.open;
+        let (find, replace, previous, next) = ctx.input_mut(|i| {
+            // Ctrl+Alt is not Ctrl.
+            let mut letter = |key| !i.modifiers.alt && i.consume_key(Modifiers::COMMAND, key);
+            let (find, replace) = (letter(Key::F), letter(Key::R));
+            (
+                find,
+                replace,
+                open && i.consume_key(Modifiers::SHIFT, Key::F3),
+                open && i.consume_key(Modifiers::NONE, Key::F3),
+            )
+        });
+
+        if find || replace {
+            self.open_find(ctx, replace);
+        }
+
+        if previous {
+            self.go_to_match(ctx, false);
+        }
+
+        if next {
+            self.go_to_match(ctx, true);
         }
     }
 
@@ -618,6 +652,8 @@ pub fn format_number(n: usize) -> String {
     out
 }
 
+const LEAST_EDITOR_HEIGHT: f32 = 80.0;
+
 fn center(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
 
@@ -674,6 +710,27 @@ fn center(ui: &mut Ui, app: &mut App) {
         )
         .show(ui, |ui| toolbar(ui, app, index));
 
+    find_bar::begin(ui, app, index);
+
+    if app.find.open {
+        egui::Panel::top("find")
+            .exact_size(app.find.height())
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0, palette.border)),
+            )
+            .show(ui, |ui| find_bar::show(ui, app, index));
+    }
+
+    // In a small window the bar takes its room from the results, not from the editor.
+    let most = if app.find.open {
+        (ui.available_height() - LEAST_EDITOR_HEIGHT).clamp(40.0, 2000.0)
+    } else {
+        2000.0
+    };
+
     // A table tab is about its rows: its one-line query needs little room.
     let (panel, share) = match app.tabs[index].kind {
         TabKind::Query => ("results", 0.55),
@@ -682,7 +739,7 @@ fn center(ui: &mut Ui, app: &mut App) {
     egui::Panel::bottom(panel)
         .resizable(true)
         .default_size((ui.available_height() * share).max(320.0))
-        .size_range(120.0..=2000.0)
+        .size_range(most.min(120.0)..=most)
         .frame(
             egui::Frame::new()
                 .fill(palette.surface)
@@ -700,11 +757,17 @@ fn center(ui: &mut Ui, app: &mut App) {
     let key = (app.tabs[index].connection.clone(), app.tabs[index].database.clone());
     let source = app.caches.get_mut(&key).map(|c| c.completion()).unwrap_or_default();
     let tab = &mut app.tabs[index];
-    let id = egui::Id::unique(("editor", tab.id));
-    let output = editor::show(ui, id, &mut tab.editor, &palette, engine, &source);
+    let id = find_bar::editor_id(tab.id);
+    let marks = app.find.marks(&tab.editor);
+    let output = editor::show(ui, id, &mut tab.editor, &palette, engine, &source, marks);
 
     if output.changed {
         tab.editor.error_line = None;
+
+        // The marks are those of the text before.
+        if app.find.open {
+            ui.ctx().request_repaint();
+        }
     }
 
     if let Some(request) = output.run {

@@ -21,6 +21,7 @@ use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHand
 
 use super::dialogs::Dialog;
 use super::editor::{CompletionSource, EditorState, RunRequest};
+use super::find_bar::FindBar;
 use super::grid::{GridState, TableEdit};
 use super::widgets::Toasts;
 
@@ -393,6 +394,7 @@ pub struct App {
     pub apply_runs: HashMap<u64, u64>,
     pub updater: Updater,
     pub saves: Vec<Save>,
+    pub find: FindBar,
     pub repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -449,6 +451,7 @@ impl App {
             apply_runs: HashMap::new(),
             updater,
             saves: Vec::new(),
+            find: FindBar::default(),
             repaint,
         };
 
@@ -1114,10 +1117,7 @@ impl App {
 
         let range = match request {
             RunRequest::All => Some(0..text.len()),
-            RunRequest::Current => tab
-                .editor
-                .selection_bytes()
-                .or_else(|| sqltext::statement_at(engine, text, tab.editor.cursor_byte())),
+            RunRequest::Current => tab.editor.run_range(engine),
         };
 
         let range = range?;
@@ -2380,7 +2380,7 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::*;
@@ -2429,7 +2429,7 @@ mod tests {
     }
 
     /// An app with one writable connection and a loaded `public.users` tab.
-    fn app_with_table(temp: &TestDir) -> (App, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+    pub(in crate::ui) fn app_with_table(temp: &TestDir) -> (App, tokio::sync::mpsc::UnboundedReceiver<Command>) {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, temp.dirs());
         let (worker, commands) = WorkerHandle::for_test();
@@ -2478,7 +2478,7 @@ mod tests {
     }
 
     /// Answers the active tab's run with one row.
-    fn finish_run(app: &mut App) {
+    pub(in crate::ui) fn finish_run(app: &mut App) {
         let session = app.active_tab().unwrap().session.unwrap();
         app.on_opened(
             session,

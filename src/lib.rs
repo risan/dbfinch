@@ -5,6 +5,7 @@ pub mod csv_file;
 pub mod db;
 pub mod editsql;
 pub mod export;
+pub mod find;
 pub mod guard;
 pub mod history;
 pub mod result;
