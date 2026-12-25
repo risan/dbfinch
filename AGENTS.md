@@ -39,7 +39,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Indexes, foreign keys and the jump to a row | `table_detail` in `src/db/`, `src/ui/tree.rs`, `open_table_where` in `src/ui/app.rs`, `tests/schema` |
 | Procedures, functions and `CREATE` scripts | `list_routines` and `create_script` in `src/db/`, `src/db/script.rs` (tables of SQL Server and PostgreSQL), `src/ui/tree.rs`, `request_script` in `src/ui/app.rs`, `tests/schema` |
 | Saving every row to a file | `CsvOut` in `src/csv_file.rs`, `export` in `src/db/`, `run_export` in `src/worker.rs`, `tests/exports` |
-| Estimated query plans | `check_plan` in `src/guard.rs`, `explain` in `src/db/`, `src/plan.rs` (reads the answers), `run_explain` in `src/worker.rs`, `tests/plans` |
+| Estimated query plans | `check_plan` in `src/guard.rs`, `explain` in `src/db/`, `src/plan.rs` (reads the answers), `run_explain` in `src/worker.rs`, `src/ui/plan.rs`, `tests/plans` |
 | SQL Server driver | `vendor/tiberius`, changes listed in its `DBFINCH.md` |
 | Updates | `src/update.rs`, `src/main.rs` (restart) |
 | Theme and shared controls | `src/theme.rs`, `src/ui/widgets.rs`, `src/ui/titlebar.rs` |

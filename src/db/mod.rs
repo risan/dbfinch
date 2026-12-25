@@ -121,7 +121,7 @@ pub type DbResult<T> = Result<T, DbError>;
 
 const CANCELLED: &str = "Cancelled.";
 const NO_COLUMNS: &str = "The query returned no columns, so there is nothing to save.";
-const OPEN_TRANSACTION: &str = "Commit or roll back the open transaction first.";
+pub const OPEN_TRANSACTION: &str = "Commit or roll back the open transaction first.";
 const NO_PLAN: &str = "The server did not answer with a plan.";
 const ONE_RESULT: &str = "The query returned more than one result. Only one can be saved to a file.";
 

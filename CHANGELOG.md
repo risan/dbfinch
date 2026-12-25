@@ -15,11 +15,13 @@
 - Right-click a cell of a foreign key and choose **Go to customers where id = 5** to open the row it points to. It opens in a tab of its own, so your filters, order and edits stay where they are.
 - The tree lists procedures and functions with their arguments, and its filter finds them. Click one to open its `CREATE` script in a new tab. Nothing runs by itself.
 - Right-click a table, view, procedure or function and choose **Copy CREATE script** or **Open CREATE script**. A comment names what the script lacks, such as triggers, and says so when SQL Server still has the name from before a rename. For MySQL it does not mention permissions. PostgreSQL needs version 11 for the lists and 12 for the scripts.
+- See how the server would run a statement, without running it: press **Ctrl+L** or **Plan**. The steps show as a tree with estimated rows and costs, warnings, and the indexes that SQL Server suggests. **Copy plan** copies the server's own answer.
 - **Refresh** keeps the tables open that you had open in the tree.
 - Closing a tab asks about unsaved changes in its file. Quitting does not have to: tabs come back with their files and unsaved text.
 
 **Fixed**
 
+- Windows Credential Manager can lose a change without an error, for example a deleted password. DBFinch now checks each change, tries again, and tells you if that did not work.
 - Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
 - The window opens where it was, and as large, when DBFinch was closed while minimized. It used to come back small, in a corner of the screen.
 - SQL Server: with a login whose language writes the day first, such as British, a date in a `datetime` or `smalldatetime` column could swap its day and month: when you saved an edited cell, filtered by a cell, or ran rows copied as `INSERT`. Dates are now sent in a form that every login reads the same.

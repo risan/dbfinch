@@ -181,6 +181,15 @@ impl GridState {
         self.editing.is_some()
     }
 
+    /// Ends the inline editor and keeps its text as a change. For when the grid
+    /// is no longer drawn, because then it cannot notice that by itself.
+    pub fn finish_edit(&mut self, table: &ResultTable, edit: Option<&mut TableEdit>) {
+        if let (Some(cell), Some(target)) = (self.editing.take(), edit) {
+            let value = (!cell.is_null || !cell.buffer.is_empty()).then_some(cell.buffer);
+            target.set(table, cell.row, cell.col, value);
+        }
+    }
+
     #[cfg(test)]
     pub fn select_for_test(&mut self, row: usize, col: usize) {
         self.anchor = Some((row, col));
@@ -903,19 +912,7 @@ fn start_edit(state: &mut GridState, input: &GridInput<'_>, row: usize, col: usi
 }
 
 fn commit_edit(state: &mut GridState, input: &mut GridInput<'_>) {
-    let Some(edit) = state.editing.take() else {
-        return;
-    };
-    let table = input.table;
-
-    if let Some(target) = input.edit.as_mut() {
-        let value = if edit.is_null && edit.buffer.is_empty() {
-            None
-        } else {
-            Some(edit.buffer)
-        };
-        target.set(table, edit.row, edit.col, value);
-    }
+    state.finish_edit(input.table, input.edit.as_deref_mut());
 }
 
 fn selection<'a>(state: &GridState, input: &'a GridInput<'_>) -> Option<Selection<'a>> {

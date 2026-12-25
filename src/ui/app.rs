@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use crate::config::{self, APP_NAME, AppDirs, Connection, Engine, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
 use crate::csv_file::{self, Progress};
 use crate::db::{
-    ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, Exported, ForeignKey, ObjectKind, Routine,
-    RoutineKind, ScriptOf, ServerInfo, TableDetail,
+    ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, Exported, ForeignKey, OPEN_TRANSACTION,
+    ObjectKind, Routine, RoutineKind, ScriptOf, ServerInfo, TableDetail,
 };
 use crate::editsql::{EditTarget, TableView};
 use crate::guard;
 use crate::history::History;
+use crate::plan::Plan;
 use crate::result::{BYTE_BUDGET, Capped, ColKind, ResultTable};
 use crate::secrets;
 use crate::sqlfile;
@@ -28,6 +29,7 @@ use super::editor::{CompletionSource, EditorState, RunRequest};
 use super::files::{Looking, Opening, Saving, TabFile};
 use super::find_bar::FindBar;
 use super::grid::{GridState, TableEdit};
+use super::plan::PlanView;
 use super::widgets::Toasts;
 use super::window_place::WindowPlace;
 
@@ -71,6 +73,9 @@ pub struct Running {
     pub sql: String,
     /// Set when the rows go to a file and the loaded ones stay.
     pub export: Option<Exporting>,
+    /// Set when only the plan was asked for, to the first line of the
+    /// statement in the editor.
+    pub plan: Option<u32>,
 }
 
 pub struct Exporting {
@@ -90,6 +95,11 @@ pub enum Pending {
         first_line: u32,
     },
     Export(ExportJob),
+    /// Only its plan.
+    Plan {
+        sql: String,
+        first_line: u32,
+    },
 }
 
 pub struct ExportJob {
@@ -127,6 +137,7 @@ pub struct ResultSource {
 
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
+const APPLYING: &str = "Wait until your changes are applied.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
 const TOO_LONG_FOR_EXCEL: &str = "Excel opens only the first 1,048,576 lines of a file, so it does not show all rows.";
 const EXCEL_ROWS: u64 = 1_048_575;
@@ -154,6 +165,7 @@ pub struct Tab {
     pub exported: Option<String>,
     pub messages: Vec<String>,
     pub error: Option<DbError>,
+    pub plan: Option<PlanView>,
     pub active_result: usize,
     pub tx_mode: TxMode,
     pub in_transaction: bool,
@@ -193,7 +205,28 @@ impl Tab {
 
     /// A run that replaces the loaded rows.
     pub fn is_loading(&self) -> bool {
-        self.is_running() && self.exporting().is_none()
+        self.is_running() && self.exporting().is_none() && !self.is_planning()
+    }
+
+    /// Asking for a plan. Nothing runs and the loaded rows stay.
+    pub fn is_planning(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.plan.is_some())
+    }
+
+    /// Keeps the text of an open cell as a change, before something hides it.
+    pub fn finish_cell(&mut self) {
+        if let Some(result) = self.results.get(self.active_result) {
+            self.grid.finish_edit(&result.table, self.edit.as_mut());
+        }
+    }
+
+    /// Shows the error of a run or a connection, and not the plan.
+    fn fail(&mut self, error: DbError) {
+        self.error = Some(error);
+
+        if let Some(plan) = &mut self.plan {
+            plan.shown = false;
+        }
     }
 
     /// Still opening its session: no query has reached the server yet.
@@ -238,7 +271,8 @@ impl Tab {
     }
 
     pub fn result_bytes(&self) -> usize {
-        self.results.iter().map(|r| r.table.bytes()).sum()
+        let rows: usize = self.results.iter().map(|r| r.table.bytes()).sum();
+        rows + self.plan.as_ref().map_or(0, PlanView::bytes)
     }
 
     /// What a file made from this result would lack, one sentence per reason.
@@ -857,6 +891,8 @@ impl App {
                 source.refused = Some(CHANGED.into());
             }
 
+            tab.plan = None;
+
             if read_only {
                 tab.tx_mode = TxMode::Auto;
 
@@ -1347,13 +1383,18 @@ impl App {
         }
     }
 
-    fn rebind_active_tab(&mut self, connection: String, database: String) {
+    pub(super) fn rebind_active_tab(&mut self, connection: String, database: String) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
 
         if let Some(session) = tab.session.take() {
             self.worker.send(Command::Close { session });
+        }
+
+        // Another server or database plans in another way.
+        if (&tab.connection, &tab.database) != (&connection, &database) {
+            tab.plan = None;
         }
 
         tab.connection = connection;
@@ -1581,7 +1622,7 @@ impl App {
 
             if let Err(reason) = guard::check_read_only(connection.engine, &sql) {
                 let tab = self.active_tab_mut().unwrap();
-                tab.error = Some(DbError::new(reason));
+                tab.fail(DbError::new(reason));
                 tab.editor.error_line = None;
                 return;
             }
@@ -1643,8 +1684,12 @@ impl App {
                 started: Instant::now(),
                 sql: String::new(),
                 export: match &work {
-                    Pending::Query { .. } => None,
+                    Pending::Query { .. } | Pending::Plan { .. } => None,
                     Pending::Export(job) => Some(job.exporting()),
+                },
+                plan: match &work {
+                    Pending::Plan { first_line, .. } => Some(*first_line),
+                    Pending::Query { .. } | Pending::Export(_) => None,
                 },
             });
             tab.pending = Some(work);
@@ -1658,7 +1703,103 @@ impl App {
         match work {
             Pending::Query { sql, first_line } => self.send_run(index, sql, first_line),
             Pending::Export(job) => self.send_export(index, job),
+            Pending::Plan { sql, first_line } => self.send_explain(index, sql, first_line),
         }
+    }
+
+    // ----- Estimated plans -----
+
+    /// Why this tab cannot ask for a plan now.
+    pub fn plan_blocked(&self, index: usize) -> Option<&'static str> {
+        let tab = &self.tabs[index];
+
+        if tab.in_transaction {
+            // A plan that fails can end it.
+            Some(OPEN_TRANSACTION)
+        } else if self.is_applying(tab.id) {
+            // The rows are read again after that, which a plan would prevent.
+            Some(APPLYING)
+        } else {
+            None
+        }
+    }
+
+    /// Asks how the server would run the selection, or the statement under the
+    /// cursor. Nothing runs, so this does not ask about writes.
+    pub fn explain_current(&mut self) {
+        let index = self.active;
+
+        if self.active_tab().is_none_or(Tab::is_running) {
+            return;
+        }
+
+        if let Some(reason) = self.plan_blocked(index) {
+            self.toasts.show(reason);
+            return;
+        }
+
+        let Some((sql, first_line)) = self.requested_sql(RunRequest::Current) else {
+            return;
+        };
+        let Some(connection) = self.connection(&self.tabs[index].connection) else {
+            return;
+        };
+
+        // The worker checks this again.
+        match guard::check_plan(connection.engine, &sql, connection.read_only) {
+            Ok(()) => {
+                let tab_id = self.tabs[index].id;
+                self.tabs[index].finish_cell();
+                self.start(tab_id, Pending::Plan { sql, first_line });
+            }
+            Err(reason) => self.show_plan(index, sql, Err(DbError::new(reason)), Duration::ZERO),
+        }
+    }
+
+    fn send_explain(&mut self, index: usize, sql: String, first_line: u32) {
+        let run_id = self.next_id();
+        let connection = self.connection(&self.tabs[index].connection);
+        let read_only = connection.is_none_or(|c| c.read_only);
+        let tab = &mut self.tabs[index];
+        let Some(session) = tab.session else {
+            return;
+        };
+
+        tab.editor.error_line = None;
+        tab.running = Some(Running {
+            run_id,
+            started: Instant::now(),
+            sql: sql.clone(),
+            export: None,
+            plan: Some(first_line),
+        });
+        self.worker.send(Command::Explain {
+            session,
+            run_id,
+            sql,
+            read_only,
+        });
+    }
+
+    fn show_plan(&mut self, index: usize, sql: String, result: Result<Plan, DbError>, elapsed: Duration) {
+        let connection = self.connection(&self.tabs[index].connection);
+        let engine = connection.map_or(Engine::Postgres, |c| c.engine);
+        let tab = &mut self.tabs[index];
+        tab.editor.error_line = result.as_ref().err().and_then(|error| error.line);
+        let mut plan = PlanView::new(engine, sql, result, elapsed);
+
+        // The user began to edit a cell meanwhile.
+        if tab.grid.is_editing() {
+            plan.shown = false;
+            self.toasts.show(if plan.result.is_ok() {
+                "The plan is ready. Click Plan above the rows to see it."
+            } else {
+                "There is no plan. Click Plan above the rows to see why."
+            });
+        }
+
+        tab.plan = Some(plan);
+        self.enforce_budget();
     }
 
     // ----- All rows to a file -----
@@ -1695,11 +1836,15 @@ impl App {
 
         if read_only && tab.in_transaction {
             Some("Commit or roll back the open transaction first.".into())
-        } else if self.apply_runs.values().any(|id| *id == tab.id) {
-            Some("Wait until your changes are applied.".into())
+        } else if self.is_applying(tab.id) {
+            Some(APPLYING.into())
         } else {
             None
         }
+    }
+
+    fn is_applying(&self, tab_id: u64) -> bool {
+        self.apply_runs.values().any(|id| *id == tab_id)
     }
 
     /// Why this SQL of the active tab cannot be saved to a file.
@@ -1771,6 +1916,7 @@ impl App {
             started: Instant::now(),
             sql: job.sql.clone(),
             export: Some(job.exporting()),
+            plan: None,
         });
         self.worker.send(Command::Export {
             session,
@@ -1906,6 +2052,7 @@ impl App {
         tab.results.clear();
         tab.messages.clear();
         tab.error = None;
+        tab.plan = None;
         tab.editor.error_line = None;
         tab.active_result = 0;
         tab.summary = None;
@@ -1946,6 +2093,7 @@ impl App {
             started: Instant::now(),
             sql: sql.clone(),
             export: None,
+            plan: None,
         });
 
         let manual = tab.tx_mode == TxMode::Manual && !read_only;
@@ -2022,6 +2170,9 @@ impl App {
             if let Some(session) = tab.session {
                 tab.session_state = SessionState::Opening { since: Instant::now() };
                 tab.error = None;
+                // It says that the connection is lost, and offers this.
+                tab.plan
+                    .take_if(|plan| plan.result.as_ref().is_err_and(|error| error.lost));
                 self.worker.send(Command::Reconnect { session });
             }
         }
@@ -2130,7 +2281,7 @@ impl App {
             return;
         }
 
-        if tab.is_running() || self.apply_runs.values().any(|id| *id == tab_id) {
+        if tab.is_running() || self.is_applying(tab_id) {
             return;
         }
 
@@ -2245,7 +2396,57 @@ impl App {
                 in_transaction,
                 transaction_lost,
             } => self.on_exported(session, run_id, result, elapsed, in_transaction, transaction_lost),
-            Event::Explained { .. } => {}
+            Event::Explained {
+                session,
+                run_id,
+                result,
+                elapsed,
+                in_transaction,
+                new_connection,
+                transaction_lost,
+            } => {
+                let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) else {
+                    return;
+                };
+                let tab = &mut self.tabs[index];
+                let planned = |r: &mut Running| r.run_id == run_id && r.plan.is_some();
+                let Some(running) = tab.running.take_if(planned) else {
+                    return;
+                };
+                let (sql, first_line) = (running.sql, running.plan.unwrap_or(1));
+                // Also true when only the server knew of it: then Commit and
+                // Rollback appear.
+                tab.in_transaction = in_transaction;
+
+                if transaction_lost {
+                    tab.messages
+                        .push("The connection was lost. The server rolled back the open transaction.".into());
+                    self.toasts
+                        .show("Connection lost: the open transaction was rolled back");
+                } else if new_connection && !result.as_ref().is_err_and(|error| error.lost) {
+                    let text = "The connection was replaced. Its temporary tables and settings are gone.";
+                    tab.messages.push(text.into());
+                    self.toasts.show(text);
+                }
+
+                match result {
+                    Err(error) if error.is_cancelled() => {
+                        if !new_connection && !transaction_lost {
+                            self.toasts.show("Cancelled. There is no new plan.");
+                        }
+                    }
+                    Err(error) => {
+                        let error = error.with_line_offset(first_line);
+
+                        if error.lost {
+                            self.tabs[index].session_state = SessionState::Failed(error.clone());
+                        }
+
+                        self.show_plan(index, sql, Err(error), elapsed);
+                    }
+                    Ok(plan) => self.show_plan(index, sql, Ok(plan), elapsed),
+                }
+            }
             Event::TransactionEnded {
                 session,
                 action,
@@ -2273,7 +2474,7 @@ impl App {
                         Ok(()) => {}
                         Err(error) => {
                             tab.close_after_transaction = false;
-                            tab.error = Some(error);
+                            tab.fail(error);
                         }
                     }
                 }
@@ -2416,7 +2617,7 @@ impl App {
                     }
                     Err(error) => {
                         if let Some(index) = self.tab_index(tab_id) {
-                            self.tabs[index].error = Some(DbError::new(format!(
+                            self.tabs[index].fail(DbError::new(format!(
                                 "Nothing was changed: the whole set was rolled back.\n{}",
                                 error.message
                             )));
@@ -2515,7 +2716,7 @@ impl App {
                 if tab.is_connecting() || !tab.is_running() {
                     tab.pending = None;
                     tab.running = None;
-                    tab.error = Some(DbError { lost: true, ..error });
+                    tab.fail(DbError { lost: true, ..error });
                 }
             }
         }
@@ -2695,7 +2896,7 @@ impl App {
 
     /// Keeps all result cell data under the shared budget: drops the rows of
     /// the hidden tab seen longest ago.
-    fn enforce_budget(&mut self) {
+    pub(super) fn enforce_budget(&mut self) {
         loop {
             let total: usize = self.tabs.iter().map(Tab::result_bytes).sum();
 
@@ -2716,6 +2917,12 @@ impl App {
             };
 
             let tab = &mut self.tabs[victim];
+
+            if tab.plan.take_if(|plan| plan.result.is_ok()).is_some() {
+                let text = "The plan was dropped to keep memory low. Ask for it again with Ctrl+L.";
+                tab.messages.push(text.into());
+                continue;
+            }
 
             for result in &mut tab.results {
                 result.table.clear_rows();
@@ -2826,6 +3033,7 @@ pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String,
         exported: None,
         messages: Vec::new(),
         error: None,
+        plan: None,
         active_result: 0,
         tx_mode: TxMode::Auto,
         in_transaction: false,

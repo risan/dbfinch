@@ -113,6 +113,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+Enter", "Run the selection, or the statement under the cursor"),
             ("Ctrl+Shift+Enter", "Run the whole tab"),
+            ("Ctrl+L", "Show the estimated plan, without running"),
             ("Esc", "Cancel the running query, or close a popup or the find bar"),
         ],
     ),

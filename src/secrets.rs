@@ -15,7 +15,33 @@ mod imp {
     };
     use windows::core::{HSTRING, PWSTR};
 
+    /// Windows can report success and still lose a change while something else
+    /// uses the vault. So this makes the change until `kept` finds it there.
+    fn insist(change: impl Fn() -> Result<(), String>, kept: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+        for wait in [0, 5, 20, 50, 100, 200] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            change()?;
+
+            if kept()? {
+                return Ok(());
+            }
+        }
+
+        Err("Credential Manager did not keep the change. Try again.".into())
+    }
+
     pub fn save(target: &str, user: &str, password: &str) -> Result<(), String> {
+        insist(
+            || write(target, user, password),
+            || Ok(load(target)?.as_deref() == Some(password)),
+        )
+    }
+
+    pub fn delete(target: &str) -> Result<(), String> {
+        insist(|| remove(target), || Ok(load(target)?.is_none()))
+    }
+
+    fn write(target: &str, user: &str, password: &str) -> Result<(), String> {
         let mut target_w: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
         let mut user_w: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
         let mut blob: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -78,7 +104,7 @@ mod imp {
         Ok(Some(password))
     }
 
-    pub fn delete(target: &str) -> Result<(), String> {
+    fn remove(target: &str) -> Result<(), String> {
         // SAFETY: plain call with a valid wide string.
         match unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) } {
             Ok(()) => Ok(()),
@@ -118,11 +144,10 @@ pub fn load_password(connection_id: &str) -> Result<Option<String>, String> {
 }
 
 pub fn delete_password(connection_id: &str) -> Result<(), String> {
-    for app_id in LEGACY_APP_IDS.into_iter().chain([APP_ID]) {
-        imp::delete(&target(app_id, connection_id))?;
-    }
-
-    Ok(())
+    // One that fails must not keep the others.
+    let ids = LEGACY_APP_IDS.into_iter().chain([APP_ID]);
+    let results: Vec<_> = ids.map(|id| imp::delete(&target(id, connection_id))).collect();
+    results.into_iter().collect()
 }
 
 /// Copy a legacy password before deleting its old target.
@@ -141,6 +166,11 @@ pub fn migrate_password(connection_id: &str, user: &str) -> Result<(), String> {
         }
 
         imp::delete(&legacy)?;
+
+        // Windows can lose it even now, and this is the last copy.
+        if imp::load(&destination)?.is_none() {
+            imp::save(&destination, user, &password)?;
+        }
     }
 
     Ok(())
@@ -150,63 +180,75 @@ pub fn migrate_password(connection_id: &str, user: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Windows can lose a change while another thread or program changes the
-    /// vault, such as a second run of these tests. The app has one thread for it.
-    fn take_turns() -> std::fs::File {
+    /// Windows can lose a change while another program makes one, even after it
+    /// could be read back. So a check that was disturbed starts again.
+    fn in_the_vault(check: fn(&str)) {
         let path = std::env::temp_dir().join("dbfinch-vault-tests.lock");
-        let file = std::fs::File::create(path).unwrap();
-        file.lock().unwrap();
-        file
+        let turn = std::fs::File::create(path).unwrap();
+        turn.lock().unwrap();
+
+        for last in [false, false, false, true] {
+            let id = format!("unit-test-{}", crate::config::new_id());
+            let result = std::panic::catch_unwind(|| check(&id));
+            // Also what a failed check left.
+            let _ = delete_password(&id);
+
+            match result {
+                Ok(()) => return,
+                Err(panic) if last => std::panic::resume_unwind(panic),
+                Err(_) => {}
+            }
+        }
     }
 
     #[test]
     fn round_trips_a_password() {
-        let _turn = take_turns();
-        let id = format!("unit-test-{}", std::process::id());
-        save_password(&id, "someone", "pä$$ w0rd").unwrap();
-        assert_eq!(load_password(&id).unwrap().as_deref(), Some("pä$$ w0rd"));
-        delete_password(&id).unwrap();
-        assert_eq!(load_password(&id).unwrap(), None);
-        delete_password(&id).unwrap();
+        in_the_vault(|id| {
+            save_password(id, "someone", "pä$$ w0rd").unwrap();
+            assert_eq!(load_password(id).unwrap().as_deref(), Some("pä$$ w0rd"));
+            delete_password(id).unwrap();
+            assert_eq!(load_password(id).unwrap(), None);
+            delete_password(id).unwrap();
+        });
     }
 
     #[test]
     fn migrates_legacy_password_and_preserves_a_conflict() {
-        let _turn = take_turns();
-        let id = format!("unit-test-migration-{}", crate::config::new_id());
-        let legacy = target("jb-db-browser", &id);
-        imp::save(&legacy, "someone", "legacy").unwrap();
-        assert_eq!(load_password(&id).unwrap().as_deref(), Some("legacy"));
+        in_the_vault(|id| {
+            let legacy = target("jb-db-browser", id);
+            imp::save(&legacy, "someone", "legacy").unwrap();
+            assert_eq!(load_password(id).unwrap().as_deref(), Some("legacy"));
 
-        migrate_password(&id, "someone").unwrap();
-        migrate_password(&id, "someone").unwrap();
-        assert_eq!(imp::load(&legacy).unwrap(), None);
-        assert_eq!(imp::load(&target(APP_ID, &id)).unwrap().as_deref(), Some("legacy"));
+            migrate_password(id, "someone").unwrap();
+            migrate_password(id, "someone").unwrap();
+            assert_eq!(imp::load(&legacy).unwrap(), None);
+            assert_eq!(imp::load(&target(APP_ID, id)).unwrap().as_deref(), Some("legacy"));
 
-        imp::save(&legacy, "someone", "older").unwrap();
-        migrate_password(&id, "someone").unwrap();
-        assert_eq!(imp::load(&legacy).unwrap().as_deref(), Some("older"));
-        assert_eq!(load_password(&id).unwrap().as_deref(), Some("legacy"));
-        delete_password(&id).unwrap();
-        assert_eq!(load_password(&id).unwrap(), None);
+            imp::save(&legacy, "someone", "older").unwrap();
+            migrate_password(id, "someone").unwrap();
+            assert_eq!(imp::load(&legacy).unwrap().as_deref(), Some("older"));
+            assert_eq!(load_password(id).unwrap().as_deref(), Some("legacy"));
+            delete_password(id).unwrap();
+            assert_eq!(load_password(id).unwrap(), None);
+        });
     }
 
     #[test]
     fn prefers_sqldesk_password_and_keeps_a_conflicting_older_password() {
-        let _turn = take_turns();
-        let id = format!("unit-test-password-precedence-{}", crate::config::new_id());
-        let sqldesk = target("sqldesk", &id);
-        let jb_browser = target("jb-db-browser", &id);
-        imp::save(&sqldesk, "someone", "recent").unwrap();
-        imp::save(&jb_browser, "someone", "older").unwrap();
-        assert_eq!(load_password(&id).unwrap().as_deref(), Some("recent"));
+        in_the_vault(|id| {
+            let sqldesk = target("sqldesk", id);
+            let jb_browser = target("jb-db-browser", id);
+            imp::save(&sqldesk, "someone", "recent").unwrap();
+            imp::save(&jb_browser, "someone", "older").unwrap();
+            assert_eq!(load_password(id).unwrap().as_deref(), Some("recent"));
 
-        migrate_password(&id, "someone").unwrap();
-        assert_eq!(imp::load(&target(APP_ID, &id)).unwrap().as_deref(), Some("recent"));
-        assert_eq!(imp::load(&sqldesk).unwrap(), None);
-        assert_eq!(imp::load(&jb_browser).unwrap().as_deref(), Some("older"));
+            migrate_password(id, "someone").unwrap();
+            assert_eq!(imp::load(&target(APP_ID, id)).unwrap().as_deref(), Some("recent"));
+            assert_eq!(imp::load(&sqldesk).unwrap(), None);
+            assert_eq!(imp::load(&jb_browser).unwrap().as_deref(), Some("older"));
 
-        delete_password(&id).unwrap();
-        assert_eq!(load_password(&id).unwrap(), None);
+            delete_password(id).unwrap();
+            assert_eq!(load_password(id).unwrap(), None);
+        });
     }
 }
