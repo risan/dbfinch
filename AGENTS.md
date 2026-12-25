@@ -23,7 +23,7 @@ cargo test --locked --manifest-path vendor/tiberius/Cargo.toml --lib tds::
 
 The normal release binary is `target\release\dbfinch.exe`. The Credential Manager tests use the Windows vault and need an interactive Windows logon. Error `0x80070520` in those tests indicates the session has no usable logon for Credential Manager.
 
-`cargo test --locked --test engines -- --nocapture` exercises live servers through `JBDB_TEST_MSSQL`, `JBDB_TEST_PG`, and `JBDB_TEST_MYSQL`. An unset variable makes the corresponding test return early, so check the output before reporting engine coverage. Set these URL variables only for disposable local fixtures. The tests create and drop the `jbdb_scratch` database on SQL Server and MySQL and the `jbdb_scratch` schema with `CASCADE` on PostgreSQL, and `jbdb_scratch_2` on the last two. On MySQL they also create and drop the user `jbdb_scratch`, which has no password. Run one suite at a time against a given fixture. Keep fixture URLs, credentials, real connection details, and query data out of commits and test logs.
+`cargo test --locked --test engines -- --nocapture` exercises live servers through `JBDB_TEST_MSSQL`, `JBDB_TEST_PG`, and `JBDB_TEST_MYSQL`. An unset variable makes the corresponding test return early, so check the output before reporting engine coverage. Set these URL variables only for disposable local fixtures. The tests create and drop the `jbdb_scratch` database on SQL Server and MySQL and the `jbdb_scratch` schema with `CASCADE` on PostgreSQL, and `jbdb_scratch_2` on the last two. PostgreSQL also gets `jbdb_scratch_3`. On MySQL they also create and drop the user `jbdb_scratch`, which has no password. Run one suite at a time against a given fixture. Keep fixture URLs, credentials, real connection details, and query data out of commits and test logs.
 
 ## Where to work
 
@@ -37,6 +37,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Opening and saving `.sql` files | `src/sqlfile.rs`, `src/ui/files.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/csv_file.rs`, `src/editsql.rs` |
 | Indexes, foreign keys and the jump to a row | `table_detail` in `src/db/`, `src/ui/tree.rs`, `open_table_where` in `src/ui/app.rs`, `tests/schema` |
+| Procedures, functions and `CREATE` scripts | `list_routines` and `create_script` in `src/db/`, `src/ui/tree.rs`, `request_script` in `src/ui/app.rs`, `tests/schema` |
 | Saving every row to a file | `CsvOut` in `src/csv_file.rs`, `export` in `src/db/`, `run_export` in `src/worker.rs`, `tests/exports` |
 | SQL Server driver | `vendor/tiberius`, changes listed in its `DBFINCH.md` |
 | Updates | `src/update.rs`, `src/main.rs` (restart) |

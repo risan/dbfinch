@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::config::{self, APP_NAME, AppDirs, Connection, Engine, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
 use crate::csv_file::{self, Progress};
 use crate::db::{
-    ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, Exported, ForeignKey, ObjectKind,
-    ServerInfo, TableDetail,
+    ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, Exported, ForeignKey, ObjectKind, Routine,
+    RoutineKind, ScriptOf, ServerInfo, TableDetail,
 };
 use crate::editsql::{EditTarget, TableView};
 use crate::guard;
@@ -295,6 +295,9 @@ pub struct SchemaNode {
     pub expanded_tables: HashSet<String>,
     /// The groups that are open under a table.
     pub open_groups: HashSet<(String, Group)>,
+    /// Separate from the tables, so an error here does not hide those.
+    pub routines: Option<Loaded<Vec<Routine>>>,
+    pub open_routines: HashSet<RoutineKind>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -306,14 +309,35 @@ pub enum Group {
     ForeignKeys,
 }
 
-/// The indexes and foreign keys of one table.
+/// A part of the tree that is read on its own.
 #[derive(Debug)]
-pub enum Detail {
+pub enum Loaded<T> {
     /// Asked by this session. Once it is closed, the answer never comes.
     Loading(SessionId),
-    Ready(TableDetail),
+    Ready(T),
     Failed(String),
 }
+
+impl<T> Loaded<T> {
+    /// Whether to ask in this session. After an error only the user asks again.
+    pub fn is_missing(state: Option<&Self>, session: SessionId) -> bool {
+        match state {
+            None => true,
+            Some(Loaded::Loading(asked)) => *asked != session,
+            Some(_) => false,
+        }
+    }
+
+    fn answered(result: Result<T, DbError>) -> Self {
+        match result {
+            Ok(found) => Loaded::Ready(found),
+            Err(error) => Loaded::Failed(error.message),
+        }
+    }
+}
+
+/// The indexes and foreign keys of one table.
+pub type Detail = Loaded<TableDetail>;
 
 #[derive(Default)]
 pub struct SchemaCache {
@@ -433,6 +457,29 @@ pub struct TestState {
     pub result: Option<Result<ServerInfo, DbError>>,
 }
 
+/// A CREATE script that was asked for.
+pub struct ScriptRequest {
+    session: SessionId,
+    connection: String,
+    database: String,
+    schema: String,
+    object: ScriptOf,
+    /// In a new tab. Otherwise it is copied.
+    open: bool,
+    asked: Instant,
+    /// The user knows that it takes long.
+    told: bool,
+}
+
+impl ScriptRequest {
+    fn is_same(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.schema == other.schema
+            && self.object == other.object
+            && self.open == other.open
+    }
+}
+
 /// A CSV file that is being written.
 pub struct Save {
     pub file: String,
@@ -485,6 +532,9 @@ pub struct App {
     pub dark_title_bar: Option<bool>,
     pub value_requests: HashMap<u64, (u64, usize, usize)>,
     pub apply_runs: HashMap<u64, u64>,
+    pub scripts: HashMap<u64, ScriptRequest>,
+    /// Goes to the clipboard with the next frame.
+    pub to_copy: Option<String>,
     pub updater: Updater,
     pub saves: Vec<Save>,
     pub find: FindBar,
@@ -551,6 +601,8 @@ impl App {
             dark_title_bar: None,
             value_requests: HashMap::new(),
             apply_runs: HashMap::new(),
+            scripts: HashMap::new(),
+            to_copy: None,
             updater,
             saves: Vec::new(),
             find: FindBar::default(),
@@ -766,7 +818,7 @@ impl App {
 
     fn park(&mut self, meta: Meta) {
         if !matches!(meta.state, SessionState::Ready) {
-            self.worker.send(Command::Close { session: meta.session });
+            self.close_tree_session(meta.session);
             return;
         }
 
@@ -774,9 +826,7 @@ impl App {
 
         if self.parked.len() > PARKED_METAS {
             let oldest = self.parked.remove(0);
-            self.worker.send(Command::Close {
-                session: oldest.session,
-            });
+            self.close_tree_session(oldest.session);
         }
     }
 
@@ -833,7 +883,7 @@ impl App {
         }
 
         for session in closed {
-            self.worker.send(Command::Close { session });
+            self.close_tree_session(session);
         }
 
         self.caches.retain(|(connection, _), _| connection != id);
@@ -891,6 +941,7 @@ impl App {
                 expanded: true,
                 expanded_tables: s.expanded_tables,
                 open_groups: s.open_groups,
+                open_routines: s.open_routines,
                 loading: true,
                 ..Default::default()
             })
@@ -924,10 +975,10 @@ impl App {
         };
         let key = (schema.to_owned(), table.to_owned());
 
-        match cache.details.get(&key) {
-            Some(Detail::Ready(_)) => return,
-            Some(Detail::Loading(asked)) if *asked == session => return,
-            _ => {}
+        let state = cache.details.get(&key);
+
+        if !Detail::is_missing(state, session) && !matches!(state, Some(Detail::Failed(_))) {
+            return;
         }
 
         cache.details.insert(key, Detail::Loading(session));
@@ -936,6 +987,120 @@ impl App {
             schema: schema.to_owned(),
             table: table.to_owned(),
         });
+    }
+
+    /// Asks for the procedures and functions of a schema, also after an error.
+    pub fn load_routines(&mut self, schema: &str) {
+        let Some(session) = self.meta.as_ref().map(|m| m.session) else {
+            return;
+        };
+
+        if let Some(node) = self.cache_mut().and_then(|c| c.schema_mut(schema)) {
+            node.routines = Some(Loaded::Loading(session));
+            self.worker.send(Command::LoadRoutines {
+                session,
+                schema: schema.to_owned(),
+            });
+        }
+    }
+
+    /// Reads the CREATE script of an object, to copy it or to open it in a tab.
+    pub fn request_script(&mut self, schema: &str, object: ScriptOf, open: bool) {
+        let Some(meta) = &self.meta else {
+            return;
+        };
+        // The script names a MySQL table without its database.
+        let mysql = self
+            .connection(&meta.connection)
+            .is_some_and(|c| c.engine == Engine::MySql);
+        let own = !mysql || self.is_only_schema(&meta.connection, &meta.database, schema);
+        let database = if own { meta.database.as_str() } else { schema };
+        let request = ScriptRequest {
+            session: meta.session,
+            connection: meta.connection.clone(),
+            database: database.to_owned(),
+            schema: schema.to_owned(),
+            object,
+            open,
+            asked: Instant::now(),
+            told: false,
+        };
+
+        // A second click while it loads.
+        if self.scripts.values().any(|r| r.is_same(&request)) {
+            return;
+        }
+
+        let request_id = self.next_id();
+        self.worker.send(Command::LoadScript {
+            session: request.session,
+            request_id,
+            schema: request.schema.clone(),
+            object: request.object.clone(),
+        });
+        self.scripts.insert(request_id, request);
+    }
+
+    fn on_script(&mut self, request_id: u64, result: Result<String, DbError>) {
+        // Gone when its session was closed, which the user knows.
+        let Some(request) = self.scripts.remove(&request_id) else {
+            return;
+        };
+        let name = request.object.name();
+
+        match result {
+            Err(error) => self
+                .toasts
+                .show(format!("No CREATE script of {name}: {}", error.message)),
+            Ok(script) if request.open => {
+                let id = self.next_id();
+                let title = name.to_owned();
+                self.tabs.push(new_tab(
+                    id,
+                    title,
+                    TabKind::Query,
+                    request.connection,
+                    request.database,
+                    script,
+                ));
+                self.activate(self.tabs.len() - 1);
+                self.save_state();
+            }
+            Ok(script) => {
+                self.toasts.show(format!("Copied the CREATE script of {name}"));
+                self.to_copy = Some(script);
+            }
+        }
+    }
+
+    /// Copies a script that has arrived, and says so when one takes long.
+    pub(super) fn follow_scripts(&mut self, ctx: &egui::Context) {
+        const QUIET: Duration = Duration::from_millis(300);
+
+        if let Some(text) = self.to_copy.take() {
+            ctx.copy_text(text);
+        }
+
+        for request in self.scripts.values_mut().filter(|r| !r.told) {
+            match QUIET.checked_sub(request.asked.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => {
+                    request.told = true;
+                    self.toasts.show("Reading the script…");
+                }
+            }
+        }
+    }
+
+    /// Closes a session of the tree. What it was asked is not answered any more.
+    fn close_tree_session(&mut self, session: SessionId) {
+        self.worker.send(Command::Close { session });
+        let waiting = self.scripts.len();
+        self.scripts.retain(|_, request| request.session != session);
+
+        if self.scripts.len() < waiting {
+            self.toasts.show("The connection was closed before the script arrived");
+        }
     }
 
     /// Loads the foreign keys that the rows of a table tab can follow. Never in
@@ -1350,6 +1515,17 @@ impl App {
     /// Runs the selection or statement under the cursor, or the whole tab.
     pub fn run_request(&mut self, request: RunRequest) {
         if let Some((sql, first_line)) = self.requested_sql(request) {
+            let chosen = |tab: &Tab| request == RunRequest::All || tab.editor.selection_bytes().is_some();
+            let whole = self.active_tab().filter(|tab| !chosen(tab)).is_some_and(|tab| {
+                self.connection(&tab.connection)
+                    .is_some_and(|c| sqltext::is_long_module(c.engine, &sql))
+            });
+
+            if whole {
+                self.toasts
+                    .show("Everything up to the next GO belongs to it, so all of that runs");
+            }
+
             self.run_sql(sql, first_line, true);
         }
     }
@@ -2188,12 +2364,23 @@ impl App {
                     .cache_of_session(session)
                     .and_then(|c| c.details.get_mut(&(schema, table)))
                 {
-                    *detail = match result {
-                        Ok(found) => Detail::Ready(found),
-                        Err(error) => Detail::Failed(error.message),
-                    };
+                    *detail = Loaded::answered(result);
                 }
             }
+            Event::Routines {
+                session,
+                schema,
+                result,
+            } => {
+                if let Some(routines) = self
+                    .cache_of_session(session)
+                    .and_then(|c| c.schema_mut(&schema))
+                    .and_then(|node| node.routines.as_mut())
+                {
+                    *routines = Loaded::answered(result);
+                }
+            }
+            Event::Script { request_id, result } => self.on_script(request_id, result),
             Event::Applied { run_id, result, .. } => {
                 let Some(tab_id) = self.apply_runs.remove(&run_id) else {
                     return;
@@ -3074,6 +3261,27 @@ pub(super) mod tests {
                 .starts_with("SELECT * FROM \"public\".\"customers\" WHERE \"id\" = 5")
         );
         assert_eq!(app.meta.as_ref().unwrap().connection, own, "the tree follows");
+    }
+
+    #[test]
+    fn a_run_says_when_it_takes_the_whole_batch() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        app.connections[0].engine = Engine::SqlServer;
+        let long = "CREATE PROC p AS SELECT 1; SELECT 2";
+        let mut run = |sql: &str, cursor: (usize, usize), request| {
+            app.new_query_tab(sql.into());
+            app.active_tab_mut().unwrap().editor.cursor = cursor;
+            app.toasts = Default::default();
+            app.run_request(request);
+            assert!(app.active_tab().unwrap().is_running());
+            app.toasts.last().is_some_and(|text| text.contains("next GO"))
+        };
+        assert!(run(long, (3, 3), RunRequest::Current));
+        assert!(!run(long, (30, 30), RunRequest::Current), "only SELECT 2");
+        assert!(!run(long, (0, long.len()), RunRequest::Current), "the user chose it");
+        assert!(!run(long, (3, 3), RunRequest::All));
+        assert!(!run("CREATE PROC p AS SELECT 1", (3, 3), RunRequest::Current));
     }
 
     #[test]
