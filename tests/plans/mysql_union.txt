@@ -1,0 +1,6 @@
+-> Table scan on <union temporary>  (cost=2353..2392 rows=2920)
+    -> Union materialize with deduplication  (cost=2353..2353 rows=2920)
+        -> Covering index scan on customers using PRIMARY  (cost=101 rows=1000)
+        -> Filter: (orders.total = 1.00)  (cost=1960 rows=1920)
+            -> Table scan on orders  (cost=1960 rows=19200)
+

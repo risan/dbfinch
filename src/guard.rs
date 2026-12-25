@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
@@ -125,6 +126,528 @@ pub fn check_export(engine: Engine, sql: &str) -> Result<(), String> {
     } else {
         Err("Only one query at a time can be saved to a file.".into())
     }
+}
+
+/// What a statement that has a plan starts with.
+const PLANNED: &[&str] = &[
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES",
+];
+
+/// What a T-SQL batch with plans can start with besides.
+const PLANNED_TSQL: &[&str] = &["DECLARE", "SET", "IF", "WHILE", "BEGIN"];
+
+/// Refused in the text of a plan although the server only compiles it: these
+/// have no plan, or none without running something first.
+const NOT_PLANNED_TSQL: &[&str] = &[
+    "ALTER",
+    "BACKUP",
+    "CHECKPOINT",
+    "COMMIT",
+    "CREATE",
+    "DBCC",
+    "DENY",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "GRANT",
+    "KILL",
+    "RECONFIGURE",
+    "RESTORE",
+    "REVERT",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SETUSER",
+    "SHUTDOWN",
+    "TRUNCATE",
+    "UPDATETEXT",
+    "WAITFOR",
+    "WRITETEXT",
+];
+
+/// MySQL calls these while it plans, for example in a derived table, and a
+/// read-only transaction does not stop them.
+const ACTS_WHILE_PLANNING: &[&str] = &[
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "RELEASE_ALL_LOCKS",
+    "SLEEP",
+    "BENCHMARK",
+    "LOAD_FILE",
+    "WAIT_FOR_EXECUTED_GTID_SET",
+    "SOURCE_POS_WAIT",
+    "MASTER_POS_WAIT",
+];
+
+/// The functions that belong to MySQL whichever way they are written. Both
+/// lists come from asking MySQL 8.4 and 9.5 for each word they know: for one of
+/// these they do not answer that the function does not exist. Functions that only
+/// 9.x has, such as `vector_dim`, are not here: on 8.4 they can be the user's.
+#[rustfmt::skip]
+pub const MYSQL_FUNCTIONS: &[&str] = &[
+    "abs", "acos", "addtime", "aes_decrypt", "aes_encrypt", "any_value", "asin", "atan", "atan2", "benchmark",
+    "bin", "bin_to_uuid", "bit_count", "bit_length", "ceil", "ceiling", "char_length", "character_length",
+    "coercibility", "compress", "concat", "concat_ws", "connection_id", "conv", "convert_tz", "cos", "cot",
+    "crc32", "current_role", "date_format", "datediff", "dayname", "dayofmonth", "dayofweek", "dayofyear",
+    "degrees", "elt", "exp", "export_set", "extractvalue", "field", "find_in_set", "floor", "format_bytes",
+    "format_pico_time", "found_rows", "from_base64", "from_days", "from_unixtime", "get_lock", "greatest",
+    "gtid_subset", "gtid_subtract", "hex", "icu_version", "ifnull", "inet6_aton", "inet6_ntoa", "inet_aton",
+    "inet_ntoa", "instr", "is_free_lock", "is_ipv4", "is_ipv4_compat", "is_ipv4_mapped", "is_ipv6",
+    "is_used_lock", "is_uuid", "isnull", "json_array", "json_array_append", "json_array_insert",
+    "json_contains", "json_contains_path", "json_depth", "json_extract", "json_insert", "json_keys",
+    "json_length", "json_merge", "json_merge_patch", "json_merge_preserve", "json_object", "json_overlaps",
+    "json_pretty", "json_quote", "json_remove", "json_replace", "json_schema_valid",
+    "json_schema_validation_report", "json_search", "json_set", "json_storage_free", "json_storage_size",
+    "json_type", "json_unquote", "json_valid", "last_day", "last_insert_id", "lcase", "least", "length", "ln",
+    "load_file", "locate", "log", "log10", "log2", "lower", "lpad", "ltrim", "make_set", "makedate",
+    "maketime", "master_pos_wait", "mbrcontains", "mbrcoveredby", "mbrcovers", "mbrdisjoint", "mbrequals",
+    "mbrintersects", "mbroverlaps", "mbrtouches", "mbrwithin", "md5", "monthname", "name_const", "nullif",
+    "oct", "octet_length", "ord", "period_add", "period_diff", "pi", "pow", "power", "ps_current_thread_id",
+    "ps_thread_id", "quote", "radians", "rand", "random_bytes", "regexp_instr", "regexp_like",
+    "regexp_replace", "regexp_substr", "release_all_locks", "release_lock", "reverse", "roles_graphml",
+    "round", "rpad", "rtrim", "sec_to_time", "sha", "sha1", "sha2", "sign", "sin", "sleep", "soundex",
+    "source_pos_wait", "space", "sqrt", "st_area", "st_asbinary", "st_asgeojson", "st_astext", "st_aswkb",
+    "st_aswkt", "st_buffer", "st_buffer_strategy", "st_centroid", "st_contains", "st_convexhull",
+    "st_crosses", "st_difference", "st_dimension", "st_disjoint", "st_distance", "st_distance_sphere",
+    "st_endpoint", "st_envelope", "st_equals", "st_exteriorring", "st_frechetdistance", "st_geohash",
+    "st_geomcollfromtext", "st_geomcollfromtxt", "st_geomcollfromwkb", "st_geometrycollectionfromtext",
+    "st_geometrycollectionfromwkb", "st_geometryfromtext", "st_geometryfromwkb", "st_geometryn",
+    "st_geometrytype", "st_geomfromgeojson", "st_geomfromtext", "st_geomfromwkb", "st_hausdorffdistance",
+    "st_interiorringn", "st_intersection", "st_intersects", "st_isclosed", "st_isempty", "st_issimple",
+    "st_isvalid", "st_latfromgeohash", "st_latitude", "st_length", "st_linefromtext", "st_linefromwkb",
+    "st_lineinterpolatepoint", "st_lineinterpolatepoints", "st_linestringfromtext", "st_linestringfromwkb",
+    "st_longfromgeohash", "st_longitude", "st_makeenvelope", "st_mlinefromtext", "st_mlinefromwkb",
+    "st_mpointfromtext", "st_mpointfromwkb", "st_mpolyfromtext", "st_mpolyfromwkb",
+    "st_multilinestringfromtext", "st_multilinestringfromwkb", "st_multipointfromtext",
+    "st_multipointfromwkb", "st_multipolygonfromtext", "st_multipolygonfromwkb", "st_numgeometries",
+    "st_numinteriorring", "st_numinteriorrings", "st_numpoints", "st_overlaps", "st_pointatdistance",
+    "st_pointfromgeohash", "st_pointfromtext", "st_pointfromwkb", "st_pointn", "st_polyfromtext",
+    "st_polyfromwkb", "st_polygonfromtext", "st_polygonfromwkb", "st_simplify", "st_srid", "st_startpoint",
+    "st_swapxy", "st_symdifference", "st_touches", "st_transform", "st_union", "st_validate", "st_within",
+    "st_x", "st_y", "statement_digest", "statement_digest_text", "str_to_date", "strcmp", "substring_index",
+    "subtime", "tan", "time_format", "time_to_sec", "timediff", "to_base64", "to_days", "to_seconds", "ucase",
+    "uncompress", "uncompressed_length", "unhex", "unix_timestamp", "updatexml", "upper", "uuid",
+    "uuid_short", "uuid_to_bin", "validate_password_strength", "version", "wait_for_executed_gtid_set",
+    "weekday", "weekofyear", "yearweek",
+];
+
+/// Other words before a bracket that are no call of a stored function, if they
+/// are not quoted.
+#[rustfmt::skip]
+pub const MYSQL_WORDS: &[&str] = &[
+    "against", "all", "and", "any", "as", "ascii", "avg", "between", "bigint", "binary", "bit", "blob", "by",
+    "case", "char", "character", "charset", "coalesce", "collation", "columns", "convert", "cross",
+    "cume_dist", "current_date", "current_time", "current_timestamp", "current_user", "database", "date",
+    "datetime", "day", "dec", "decimal", "default", "dense_rank", "distinct", "distinctrow", "div", "double",
+    "else", "escape", "except", "exists", "first_value", "fixed", "float", "for", "force", "format", "from",
+    "geomcollection", "geometrycollection", "get_format", "grouping", "having", "high_priority", "hour", "if",
+    "ignore", "in", "index", "insert", "int", "integer", "intersect", "interval", "is", "join", "json_table",
+    "json_value", "key", "lag", "last_value", "lateral", "lead", "left", "like", "limit", "linestring",
+    "localtime", "localtimestamp", "match", "mediumint", "microsecond", "minute", "mod", "month",
+    "multilinestring", "multipoint", "multipolygon", "natural", "nchar", "not", "nth_value", "ntile",
+    "numeric", "nvarchar", "of", "offset", "on", "or", "over", "partition", "percent_rank", "point",
+    "polygon", "quarter", "rank", "real", "regexp", "repeat", "replace", "right", "rlike", "rollup", "row",
+    "row_count", "row_number", "schema", "second", "select", "set", "smallint", "some", "sounds",
+    "sql_big_result", "sql_buffer_result", "sql_calc_found_rows", "sql_no_cache", "sql_small_result",
+    "sql_tsi_day", "sql_tsi_hour", "sql_tsi_minute", "sql_tsi_month", "sql_tsi_quarter", "sql_tsi_second",
+    "sql_tsi_week", "sql_tsi_year", "straight_join", "text", "then", "time", "timestamp", "timestampadd",
+    "timestampdiff", "tinyint", "truncate", "union", "use", "user", "using", "utc_date", "utc_time",
+    "utc_timestamp", "value", "values", "varbinary", "varchar", "week", "weight_string", "when", "where",
+    "with", "xor", "year",
+];
+
+/// The same, but `count (1)` with a space can call a stored function.
+#[rustfmt::skip]
+pub const MYSQL_WORDS_WITHOUT_SPACE: &[&str] = &[
+    "adddate", "bit_and", "bit_or", "bit_xor", "cast", "count", "curdate", "curtime", "date_add", "date_sub",
+    "extract", "group_concat", "json_arrayagg", "json_objectagg", "max", "mid", "min", "now", "position",
+    "session_user", "st_collect", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr",
+    "substring", "sum", "sysdate", "system_user", "trim", "var_pop", "var_samp", "variance",
+];
+
+/// Checks that the server can be asked for the plan of `sql` without running
+/// it. `Err` holds the reason to show the user.
+pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), String> {
+    const NOTHING: &str = "There is no statement here.";
+    const ONE: &str = "Only one statement at a time can have a plan. Select one of them.";
+
+    let batches = batches(engine, sql);
+    let batch = match batches.as_slice() {
+        [] => return Err(NOTHING.into()),
+        [batch] => *batch,
+        _ => return Err("Only one batch at a time can have a plan. Select the text between two GO lines.".into()),
+    };
+    let tokens = Tokenizer::new(dialect(engine).as_ref(), batch)
+        .tokenize()
+        .map_err(|e| format!("DBFinch could not read this statement, so it was not sent ({e})."))?;
+
+    // PostgreSQL gets a prepared statement, whatever it reads.
+    if engine != Engine::Postgres
+        && let Some(text) = tokens.windows(2).find_map(|pair| glued(&pair[0], &pair[1]))
+    {
+        return Err(format!(
+            "Put a space after the number in {text}. It can be read in two ways."
+        ));
+    }
+
+    let all = tokens;
+    let tokens: Vec<&Token> = all
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+
+    // T-SQL has no X'…': it is a column with an alias, and `\\` ends nothing.
+    let hidden = |token: &&Token| match token {
+        Token::HexStringLiteral(text) => !text.chars().all(|c| c.is_ascii_hexdigit() || c == '_'),
+        _ => false,
+    };
+
+    if engine == Engine::SqlServer && tokens.iter().any(hidden) {
+        return Err("DBFinch could not read a text after x, so the statement was not sent.".into());
+    }
+
+    // No name starts with a digit there: `$1.5eSET` ends with a SET too.
+    let odd = |token: &&Token| bare_word(token).filter(|word| word.starts_with(|c: char| c.is_ascii_digit()));
+
+    if engine == Engine::SqlServer
+        && let Some(word) = tokens.iter().find_map(odd)
+    {
+        return Err(format!("DBFinch could not read {word}, so the statement was not sent."));
+    }
+
+    let first = tokens
+        .iter()
+        .find(|token| !matches!(token, Token::LParen | Token::SemiColon));
+
+    let first = match first {
+        None => return Err(NOTHING.into()),
+        Some(token) => bare_word(token).unwrap_or_else(|| token.to_string()),
+    };
+
+    if matches!(first.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC") {
+        return Err(format!("Run it as it is, or remove {first} to see the plan here."));
+    }
+
+    let planned = PLANNED.contains(&first.as_str())
+        || (engine == Engine::SqlServer && PLANNED_TSQL.contains(&first.as_str()))
+        || (engine == Engine::MySql && first == "REPLACE");
+
+    if !planned {
+        return Err(format!(
+            "{first} has no plan here. Only queries, INSERT, UPDATE, DELETE and MERGE do."
+        ));
+    }
+
+    if read_only {
+        check_read_only(engine, sql)?;
+    }
+
+    match engine {
+        Engine::SqlServer => check_plan_tsql(&tokens),
+        // The server takes only one statement; this is for the message.
+        Engine::Postgres => match parse(engine, batch) {
+            Ok(statements) if statements.len() > 1 => Err(ONE.into()),
+            _ => Ok(()),
+        },
+        Engine::MySql => {
+            check_plan_mysql(batch, &tokens)?;
+            let statements = parse(engine, batch)
+                .map_err(|e| format!("DBFinch could not read this statement, so it was not sent ({e})."))?;
+
+            if statements.len() == 1 {
+                check_calls_mysql(&all)
+            } else {
+                Err(ONE.into())
+            }
+        }
+    }
+}
+
+/// A number and a word without a space between them. SQL Server reads
+/// `1eSET` as `1e SET` and `$1SET` as `$1 SET`, and the tokenizer does not.
+fn glued(token: &Token, next: &Token) -> Option<String> {
+    const COLUMNS: &[&str] = &["$ACTION", "$IDENTITY", "$ROWGUID", "$PARTITION"];
+
+    match (token, next) {
+        (Token::Number(number, _), Token::Word(word)) if word.quote_style.is_none() => {
+            Some(format!("{number}{}", word.value))
+        }
+        // `$1.5` is money, and the parser takes `$1$ … $1$` for a text.
+        (Token::Placeholder(number), Token::Word(word)) if word.quote_style.is_none() => {
+            Some(format!("{number}{}", word.value))
+        }
+        (Token::DollarQuotedString(text), _) | (_, Token::DollarQuotedString(text)) => Some(text.to_string()),
+        (Token::Placeholder(text), _) | (_, Token::Placeholder(text)) => {
+            let odd = text.starts_with('$')
+                && text.contains(char::is_alphabetic)
+                && !COLUMNS.contains(&text.to_ascii_uppercase().as_str());
+            odd.then(|| text.clone())
+        }
+        _ => None,
+    }
+}
+
+/// An unquoted word in upper case.
+fn bare_word(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// SQL Server compiles the batch and runs nothing. But options such as
+/// QUOTED_IDENTIFIER and PARSEONLY change the session while it is only read,
+/// so `SET` may only assign. The parser cannot tell for all texts.
+fn check_plan_tsql(tokens: &[&Token]) -> Result<(), String> {
+    for (index, token) in tokens.iter().enumerate() {
+        let Some(word) = bare_word(token) else { continue };
+        let next = tokens.get(index + 1).copied();
+        let next_word = next.and_then(bare_word).unwrap_or_default();
+
+        let refused = NOT_PLANNED_TSQL.contains(&word.as_str())
+            || (word == "BEGIN" && matches!(next_word.as_str(), "TRAN" | "TRANSACTION" | "DISTRIBUTED"))
+            || (word == "BULK" && next_word == "INSERT")
+            || (word == "UPDATE" && next_word == "STATISTICS");
+
+        if refused {
+            return Err(format!(
+                "{word} has no plan here. Only queries, INSERT, UPDATE, DELETE and MERGE do."
+            ));
+        }
+
+        if word == "SET" && !assigns(&tokens[index + 1..]) {
+            return Err(format!(
+                "SET {next_word} is not possible here: it would change the session. Select only the query."
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether what follows `SET` is `@name`, or a name and `=`, `+=` or `.`.
+fn assigns(after: &[&Token]) -> bool {
+    let Some(Token::Word(name)) = after.first() else {
+        return false;
+    };
+
+    if name.quote_style.is_none() && name.value.starts_with('@') {
+        return true;
+    }
+
+    match after.get(1) {
+        Some(Token::Eq | Token::Period) => true,
+        Some(
+            Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::Mod
+            | Token::Ampersand
+            | Token::Pipe
+            | Token::Caret,
+        ) => after.get(2) == Some(&&Token::Eq),
+        _ => false,
+    }
+}
+
+fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
+    // The server runs what is inside these comments; the parser may not see it.
+    if sql.contains("/*!") || sql.contains("/*M!") {
+        return Err("A plan is not possible with executable comments (/*! … */).".into());
+    }
+
+    // After these characters, only one of the parser and the server takes `--` for
+    // a comment.
+    let unclear = |c: char| !matches!(c, ' ' | '\t' | '\r' | '\n') && (c.is_whitespace() || c.is_control());
+
+    if sql.split("--").skip(1).any(|rest| rest.starts_with(unclear)) {
+        return Err("Put a normal space after --. What is there now can be read in two ways.".into());
+    }
+
+    for (index, token) in tokens.iter().enumerate() {
+        // With ANSI_QUOTES, a name can be in double quotes too.
+        let name = match token {
+            Token::Assignment => {
+                return Err(
+                    "A plan is not possible with :=, because MySQL can set the variable while it plans.".into(),
+                );
+            }
+            Token::Word(word) => word.value.to_ascii_uppercase(),
+            Token::DoubleQuotedString(text) => text.to_ascii_uppercase(),
+            _ => continue,
+        };
+
+        if tokens.get(index + 1) != Some(&&Token::LParen) {
+            continue;
+        }
+
+        if ACTS_WHILE_PLANNING.contains(&name.as_str())
+            || (name == "LAST_INSERT_ID" && !is_harmless_argument(tokens, index + 2))
+        {
+            return Err(format!(
+                "A plan is not possible with {name}, because MySQL can call it while it plans."
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// MySQL can run a stored or loadable function while it plans, and what that does
+/// to a MyISAM table, a lock or a setting is not undone. The server does not list
+/// all of them for every user, so any name that is not MySQL's own is refused.
+fn check_calls_mysql(tokens: &[Token]) -> Result<(), String> {
+    // The index of the token before `at`, without spaces and comments.
+    let before = |at: usize| (0..at).rev().find(|&i| !matches!(tokens[i], Token::Whitespace(_)));
+    let after = |at: usize| (at + 1..tokens.len()).find(|&i| !matches!(tokens[i], Token::Whitespace(_)));
+
+    for (bracket, token) in tokens.iter().enumerate() {
+        if *token != Token::LParen {
+            continue;
+        }
+
+        let Some(mut start) = before(bracket) else { continue };
+        let (name, quoted) = match &tokens[start] {
+            Token::Word(word) => (word.value.clone(), word.quote_style.is_some()),
+            // A name with ANSI_QUOTES.
+            Token::DoubleQuotedString(text) => (text.clone(), true),
+            Token::Placeholder(text) => (text.clone(), true),
+            _ => continue,
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_one_of = |names: &[&str]| names.contains(&lower.as_str());
+        let mut qualified = false;
+
+        // `database.name`
+        while let Some(period) = before(start).filter(|&i| tokens[i] == Token::Period) {
+            qualified = true;
+            start = before(period).unwrap_or(period);
+
+            if start == period {
+                break;
+            }
+        }
+
+        if !qualified && (is_one_of(MYSQL_FUNCTIONS) || (!quoted && is_one_of(MYSQL_WORDS))) {
+            continue;
+        }
+
+        let spaced = !qualified && !quoted && is_one_of(MYSQL_WORDS_WITHOUT_SPACE);
+
+        if spaced && matches!(tokens[bracket - 1], Token::Word(_)) {
+            continue;
+        }
+
+        // A list of columns: `INSERT INTO t (a)`, `(SELECT 1) AS t (a)`.
+        let previous = before(start).map(|i| &tokens[i]);
+        let mut words = (0..start).rev().filter(|&i| !matches!(tokens[i], Token::Whitespace(_)));
+        let mut word = || words.next().and_then(|i| bare_word(&tokens[i])).unwrap_or_default();
+        // Not after SELECT, which can have a priority too.
+        let has_priority = matches!(word().as_str(), "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED")
+            && matches!(word().as_str(), "INSERT" | "REPLACE");
+        let names_a_table = has_priority
+            || previous.is_some_and(|token| {
+                *token == Token::RParen
+                    || bare_word(token)
+                        .is_some_and(|word| matches!(word.as_str(), "INTO" | "INSERT" | "REPLACE" | "IGNORE" | "AS"))
+            });
+
+        // `WITH t (a) AS (`
+        let names_a_query = || {
+            let end = closing_bracket(tokens, bracket)?;
+            let word = after(end).filter(|&i| bare_word(&tokens[i]).as_deref() == Some("AS"))?;
+            after(word).filter(|&i| tokens[i] == Token::LParen)
+        };
+
+        if names_a_table || names_a_query().is_some() {
+            continue;
+        }
+
+        return Err(if spaced {
+            format!("Remove the space after {name}. With it, MySQL can take {name} for a stored function.")
+        } else {
+            format!(
+                "A plan is not possible with {name}(…), because DBFinch does not know it as one of \
+                 MySQL's own functions. MySQL can run others while it plans."
+            )
+        });
+    }
+
+    Ok(())
+}
+
+/// The index of the bracket that closes the one at `open`.
+fn closing_bracket(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0;
+
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => continue,
+        }
+
+        if depth == 0 {
+            return Some(index);
+        }
+    }
+
+    None
+}
+
+/// Whether the call whose argument starts at `at` has none, or a column name
+/// such as `t.id` after `ON DUPLICATE KEY UPDATE`: `id = LAST_INSERT_ID(id)` is
+/// common there and does nothing in a plan.
+fn is_harmless_argument(tokens: &[&Token], at: usize) -> bool {
+    let (before, after) = tokens.split_at(at);
+
+    if after.first() == Some(&&Token::RParen) {
+        return true;
+    }
+
+    let updates = ["ON", "DUPLICATE", "KEY", "UPDATE"];
+    let updates = before.windows(4).any(|four| {
+        let words = four.iter().map(|token| bare_word(token).unwrap_or_default());
+        words.eq(updates)
+    });
+    // Words with a value of their own, and not that of a column.
+    const VALUES: &[Keyword] = &[
+        Keyword::TRUE,
+        Keyword::FALSE,
+        Keyword::NULL,
+        Keyword::DEFAULT,
+        Keyword::CURRENT_DATE,
+        Keyword::CURRENT_TIME,
+        Keyword::CURRENT_TIMESTAMP,
+        Keyword::CURRENT_USER,
+        Keyword::LOCALTIME,
+        Keyword::LOCALTIMESTAMP,
+    ];
+    const OTHER_VALUES: &[&str] = &["UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"];
+    let part_of_name = |token: &Token| match token {
+        Token::Word(word) => {
+            let value = VALUES.contains(&word.keyword)
+                || OTHER_VALUES.iter().any(|other| word.value.eq_ignore_ascii_case(other));
+            word.quote_style.is_some() || !value
+        }
+        _ => *token == Token::Period,
+    };
+    let end = after.iter().find(|token| !part_of_name(token));
+    updates && end == Some(&&Token::RParen)
+}
+
+/// Whether the one statement in `sql` is a query, and not `WITH … DELETE`.
+pub fn is_query(engine: Engine, sql: &str) -> bool {
+    let written = |query: &sqlparser::ast::Query| {
+        matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        )
+    };
+
+    parse(engine, sql)
+        .is_ok_and(|statements| matches!(statements.as_slice(), [Statement::Query(query)] if !written(query)))
 }
 
 /// The parts of a script the server receives one by one.
@@ -717,6 +1240,317 @@ mod tests {
         assert!(allowed(Engine::Postgres, "SELECT lo_price, dblink_name FROM t"));
         assert!(allowed(Engine::Postgres, "SELECT \"into\", \"analyze\" FROM t"));
         assert!(allowed(Engine::MySql, "SELECT `into` FROM t"));
+    }
+
+    fn plan(engine: Engine, sql: &str) -> Result<(), String> {
+        check_plan(engine, sql, false)
+    }
+
+    #[test]
+    fn plans_queries_and_writes() {
+        for engine in ALL {
+            for sql in [
+                "SELECT 1",
+                "-- one\n/* two */ select a from t where b = 'x; DELETE FROM t';",
+                "(SELECT 1) UNION (SELECT 2)",
+                "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+                "SELECT 'é日本' AS a",
+                "INSERT INTO t (a) VALUES (1)",
+                "UPDATE t SET a = 1, b = 2 WHERE c = 3",
+                "DELETE FROM t",
+            ] {
+                assert_eq!(plan(engine, sql), Ok(()), "{engine:?}: {sql}");
+            }
+
+            for sql in ["", "  ", "-- nothing", "/* nothing */", ";"] {
+                assert_eq!(plan(engine, sql), Err("There is no statement here.".into()), "{sql}");
+            }
+
+            for sql in ["EXPLAIN SELECT 1", "explain analyze DELETE FROM t"] {
+                assert!(plan(engine, sql).unwrap_err().contains("remove EXPLAIN"), "{sql}");
+            }
+
+            for sql in [
+                "CREATE TABLE x (a int)",
+                "DROP TABLE t",
+                "CALL p()",
+                "EXEC p",
+                "sp_who",
+                "BEGIN TRANSACTION",
+                "COMMIT",
+                "TRUNCATE TABLE t",
+                "'a'",
+            ] {
+                assert!(
+                    plan(engine, sql).unwrap_err().contains("has no plan here"),
+                    "{engine:?}: {sql}"
+                );
+            }
+        }
+
+        assert_eq!(plan(Engine::MySql, "REPLACE INTO t VALUES (1)"), Ok(()));
+        assert_eq!(plan(Engine::MySql, "INSERT IGNORE INTO t SELECT * FROM u"), Ok(()));
+        assert_eq!(
+            plan(Engine::MySql, "DELETE c FROM c JOIN o ON o.c = c.id WHERE o.a = 3"),
+            Ok(())
+        );
+        assert_eq!(plan(Engine::MySql, "WITH x AS (SELECT 1 AS a) DELETE FROM t"), Ok(()));
+        assert!(plan(Engine::Postgres, "SET x = 1").is_err());
+        assert!(plan(Engine::MySql, "SET @x = 1").is_err());
+    }
+
+    #[test]
+    fn plans_are_for_one_statement() {
+        for engine in [Engine::Postgres, Engine::MySql] {
+            let two = plan(engine, "SELECT 1; DELETE FROM t").unwrap_err();
+            assert!(two.contains("one statement"), "{two}");
+        }
+
+        assert_eq!(plan(Engine::SqlServer, "SELECT 1; DELETE FROM t"), Ok(()));
+        assert_eq!(plan(Engine::SqlServer, "SELECT 1\nGO\n"), Ok(()));
+        assert!(
+            plan(Engine::SqlServer, "SELECT 1\nGO\nSELECT 2")
+                .unwrap_err()
+                .contains("one batch")
+        );
+    }
+
+    #[test]
+    fn plans_of_writes_need_a_writable_connection() {
+        for engine in ALL {
+            let write = check_plan(engine, "DELETE FROM t WHERE a = 1", true).unwrap_err();
+            assert!(write.starts_with("Read-only connection: "), "{write}");
+            assert_eq!(check_plan(engine, "SELECT 1", true), Ok(()));
+            // The parser cannot read it.
+            assert!(check_plan(engine, "SELECT a FROM t garbage garbage(", true).is_err());
+        }
+
+        assert!(check_plan(Engine::SqlServer, "DECLARE @a int = 1; SELECT @a", true).is_err());
+    }
+
+    #[test]
+    fn text_the_parser_cannot_read_has_no_plan_on_mysql() {
+        let text = "SELECT a FROM t garbage garbage(";
+        assert!(plan(Engine::MySql, text).unwrap_err().contains("not sent"));
+        // These servers only compile it, whatever it is.
+        assert_eq!(plan(Engine::Postgres, text), Ok(()));
+        assert_eq!(plan(Engine::SqlServer, text), Ok(()));
+    }
+
+    #[test]
+    fn plans_tsql_batches() {
+        for sql in [
+            "DECLARE @i int = 1 SELECT * FROM t WHERE a = @i",
+            "DECLARE @i int; SET @i = 1; SET @i += 1; SELECT @i",
+            "IF EXISTS (SELECT 1 FROM t) BEGIN SELECT 1 END ELSE UPDATE t SET a = 1",
+            "UPDATE t SET a = 1 OPTION (MAXDOP 1)",
+            "UPDATE t SET a += 1, b -= 2",
+            "UPDATE x SET x.a = 1 FROM t x",
+            "UPDATE t SET [a] = 1",
+            "UPDATE t SET @v = a = a + 1",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT (a) VALUES (1);",
+            "SELECT a FROM t OPTION (USE HINT ('FORCE_LEGACY_CARDINALITY_ESTIMATION'))",
+            "SELECT [exec], a AS [set] FROM [drop]",
+            "SELECT 1 /* SET NOCOUNT ON */ -- SET NOCOUNT ON",
+        ] {
+            assert_eq!(plan(Engine::SqlServer, sql), Ok(()), "{sql}");
+        }
+
+        for sql in [
+            "SELECT 1; EXEC p",
+            "INSERT INTO t EXEC p",
+            "SELECT 1 SHUTDOWN",
+            "BEGIN TRAN; DELETE FROM t; COMMIT",
+            "UPDATE STATISTICS t",
+            "SELECT 1; TRUNCATE TABLE t",
+            "SELECT 1 WAITFOR DELAY '00:00:10'",
+        ] {
+            assert!(
+                plan(Engine::SqlServer, sql).unwrap_err().contains("has no plan here"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_does_not_hide_the_word_behind_it() {
+        for sql in [
+            "SELECT 1eSET QUOTED_IDENTIFIER OFF",
+            "SELECT $1SET QUOTED_IDENTIFIER OFF",
+            "SELECT $SET QUOTED_IDENTIFIER OFF",
+            "SELECT $1.5eSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1.5eSET PARSEONLY ON",
+            "SELECT x'\\' FROM (SELECT 1 AS x) d SET FIPS_FLAGGER 'FULL' --'",
+            "SELECT $1$SET QUOTED_IDENTIFIER OFF SELECT $1$",
+            "SELECT $$SET QUOTED_IDENTIFIER OFF SELECT $$",
+            "UPDATE t SET a = 1eSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1eEXEC p",
+            "SELECT 1.SET QUOTED_IDENTIFIER OFF",
+            "SELECT 0xSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1e+SET QUOTED_IDENTIFIER OFF",
+            "SELECT 1LSET QUOTED_IDENTIFIER OFF",
+            "SELECT £1SET QUOTED_IDENTIFIER OFF",
+            "SELECT £SET QUOTED_IDENTIFIER OFF",
+            "SELECT 'a'SET QUOTED_IDENTIFIER OFF",
+        ] {
+            assert!(plan(Engine::SqlServer, sql).is_err(), "{sql}");
+        }
+
+        for sql in [
+            "SELECT $1, $1.5, 1e5, 1E-5, 0x1F, 2 AS a, a1, #t1.b FROM #t1",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE OUTPUT $action;",
+        ] {
+            assert_eq!(plan(Engine::SqlServer, sql), Ok(()), "{sql}");
+        }
+    }
+
+    /// MySQL can run any function while it plans, except its own harmless ones.
+    #[test]
+    fn plans_only_with_the_functions_of_mysql() {
+        for sql in [
+            "SELECT h()",
+            "SELECT id FROM t WHERE id IN (h (), 2)",
+            "SELECT d.f(1)",
+            "SELECT d . `upper` /* a */ (1)",
+            "SELECT `x y`.`é`(1)",
+            "SELECT \"h\"(1)",
+            "SELECT 2h()",
+            "SELECT `count`(1)",
+            "SELECT `values`(1)",
+            "SELECT count (1)",
+            "SELECT count/**/(1)",
+            "INSERT INTO t (id) VALUES (h())",
+            "INSERT INTO t (id) SELECT h(id) FROM t",
+            "WITH c (a) AS (SELECT h()) SELECT a FROM c",
+            "SELECT HIGH_PRIORITY h()",
+            "SELECT asynchronous_connection_failover_reset()",
+            "SELECT LOW_PRIORITY h()",
+            "SELECT 3--\u{a0} FROM t, (SELECT 1 AS `\u{a0}`) n WHERE id IN (h(), 2)\nLIMIT 5",
+            "SELECT 1 --\u{1} '\n, h() -- '",
+            "SELECT 1 --\u{b} '\n, h() -- '",
+        ] {
+            assert!(plan(Engine::MySql, sql).is_err(), "{sql}");
+        }
+
+        for sql in [
+            "SELECT UPPER(a), upper (a), `upper`(a), COUNT(*), NOW(), IF(a, 1, 2), LEFT(a, 2) FROM t",
+            "SELECT a FROM t WHERE a IN (1, 2) AND (b = 1 OR (c = 2)) AND EXISTS (SELECT 1)",
+            "SELECT CAST(a AS DECIMAL(10, 2)), CAST(a AS CHAR (3)), CONVERT(a, CHAR(3)) FROM t",
+            "SELECT AVG(a), avg (a), SHA(b), JSON_MERGE_PATCH(b, c), ST_AsWKT(d), CAST(b AS CHARACTER(3)) FROM t",
+            "SELECT SQL_NO_CACHE (a) FROM t -- a note\nWHERE b = '--x' --\tanother",
+            "INSERT LOW_PRIORITY h (id) VALUES (1)",
+            "INSERT INTO h (id) VALUES (1), (2)",
+            "INSERT INTO d . `h` (id) VALUES (1)",
+            "INSERT IGNORE INTO h (id) VALUES (1) ON DUPLICATE KEY UPDATE id = VALUES(id)",
+            "REPLACE INTO h (id) VALUES (1)",
+            "WITH RECURSIVE h (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM h WHERE n < 5), g (n) AS (SELECT 1) SELECT * FROM h",
+            "SELECT * FROM (SELECT 1, 2) AS h (a, b)",
+            "SELECT SUM(a) OVER (PARTITION BY b ORDER BY c), ROW_NUMBER() OVER w FROM t WINDOW w AS (ORDER BY a)",
+            "SELECT * FROM t USE INDEX (a) JOIN u USING (id)",
+        ] {
+            assert_eq!(plan(Engine::MySql, sql), Ok(()), "{sql}");
+        }
+
+        let message = plan(Engine::MySql, "SELECT count (1)").unwrap_err();
+        assert!(message.starts_with("Remove the space after count"), "{message}");
+    }
+
+    /// QUOTED_IDENTIFIER and PARSEONLY take effect while the batch is read.
+    #[test]
+    fn a_plan_sets_only_variables_and_columns_sql_server() {
+        for sql in [
+            "SET QUOTED_IDENTIFIER OFF; SELECT 1",
+            "SELECT 1 SET QUOTED_IDENTIFIER OFF",
+            "SELECT 1; set parseonly on",
+            "SET SHOWPLAN_XML OFF",
+            "SET ANSI_NULLS, QUOTED_IDENTIFIER OFF SELECT 1",
+            "SET ROWCOUNT 5 SELECT 1",
+            "SET LOCK_TIMEOUT -1 SELECT 1",
+            "SET TRANSACTION ISOLATION LEVEL SNAPSHOT SELECT 1",
+            "SET IDENTITY_INSERT t ON",
+            "UPDATE t SET a = 1 SET QUOTED_IDENTIFIER OFF",
+            "UPDATE t SET a = 1 SET /* = */ QUOTED_IDENTIFIER OFF",
+            "SELECT 1 /* /* */ */ SET QUOTED_IDENTIFIER OFF",
+            "SELECT 1 SET",
+        ] {
+            assert!(
+                plan(Engine::SqlServer, sql).unwrap_err().contains("change the session"),
+                "{sql}"
+            );
+        }
+
+        assert!(plan(Engine::SqlServer, "UPDATE STATISTICS t SET QUOTED_IDENTIFIER OFF").is_err());
+    }
+
+    /// MySQL calls these while it plans.
+    #[test]
+    fn refuses_plans_that_act_mysql() {
+        for name in ACTS_WHILE_PLANNING {
+            for call in [
+                format!("{name}('x', 0)"),
+                format!("{}('x', 0)", name.to_ascii_lowercase()),
+                format!("`{name}`('x', 0)"),
+                format!("\"{name}\"('x', 0)"),
+                format!("{name} ('x', 0)"),
+                format!("{name}/**/('x', 0)"),
+            ] {
+                let sql = format!("SELECT * FROM t, (SELECT {call} AS a) d");
+                let refused = plan(Engine::MySql, &sql).unwrap_err();
+                assert!(refused.contains(name), "{sql}: {refused}");
+            }
+
+            let column = format!("SELECT {name}, t.{name} FROM t WHERE b = '{name}(1)'");
+            assert_eq!(plan(Engine::MySql, &column), Ok(()), "{column}");
+        }
+
+        for sql in [
+            "SELECT * FROM t WHERE id = (@v := 2)",
+            "SELECT 1 /*! INTO @v */",
+            "SELECT 1 /*M! INTO @v */",
+            "SELECT * FROM t, (SELECT LAST_INSERT_ID(99)) d",
+            "INSERT INTO t (id) SELECT a FROM (SELECT LAST_INSERT_ID(TRUE) AS a) d",
+            "INSERT INTO t (id) SELECT id FROM u WHERE a = LAST_INSERT_ID(id)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(TRUE)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(CURRENT_DATE)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(utc_date)",
+            "SELECT * FROM t, (SELECT LAST_INSERT_ID(a + 1) FROM u) d",
+            "SELECT * FROM t, (SELECT LAST_INSERT_ID(-id) FROM u) d",
+            "SELECT * FROM t, (SELECT LAST_INSERT_ID(id) FROM u) d",
+        ] {
+            assert!(plan(Engine::MySql, sql).unwrap_err().contains("not possible"), "{sql}");
+        }
+
+        for sql in [
+            "SELECT ':=' AS a, LAST_INSERT_ID() AS b",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(t.`id`)",
+        ] {
+            assert_eq!(plan(Engine::MySql, sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn tells_queries_from_writes() {
+        for sql in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+            "SELECT 1 UNION SELECT 2",
+            "SELECT * FROM t FOR UPDATE",
+        ] {
+            assert!(is_query(Engine::MySql, sql), "{sql}");
+        }
+
+        for sql in [
+            "DELETE FROM t",
+            "INSERT INTO t SELECT 1",
+            "REPLACE INTO t VALUES (1)",
+            "WITH x AS (SELECT 1 AS a) DELETE FROM t",
+            "WITH x AS (SELECT 1 AS a) UPDATE t SET a = 1",
+            "SELECT 1; SELECT 2",
+            "garbage",
+        ] {
+            assert!(!is_query(Engine::MySql, sql), "{sql}");
+        }
     }
 
     #[test]

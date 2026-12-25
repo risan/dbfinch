@@ -1,0 +1,9 @@
+-> Nested loop semijoin  (cost=773 rows=640)
+    -> Filter: ((c.`name` = 'a\nb -> c') and (c.id is not null))  (cost=101 rows=100)
+        -> Table scan on c  (cost=101 rows=1000)
+    -> Filter: (orders.total > 5.00)  (cost=30.8 rows=6.4)
+        -> Index lookup on orders using orders_customer (customer_id=c.id)  (cost=30.8 rows=19.2)
+-> Select #2 (subquery in projection; dependent)
+    -> Aggregate: count(0)  (cost=4.09 rows=1)
+        -> Covering index lookup on o using orders_customer (customer_id=c.id)  (cost=2.17 rows=19.2)
+

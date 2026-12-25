@@ -31,6 +31,7 @@
 - MySQL: a connection without a database can open tables and select their first rows. Both used to fail with "No database selected". The database list has **All databases** to go back.
 - Saving a CSV file can no longer damage the file it replaces. The old file stays until the new one is complete, also when the disk is full or the file is open in Excel. The new file keeps the permissions of the old one, and closing the window waits for it.
 - DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
+- SQL Server: DBFinch no longer closes without a word when you ran `SET SHOWPLAN_XML ON` and then a transaction command.
 - SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.
 - SQL Server: cancelling a query that returns many rows is much faster.
 - SQL Server: `money` and `smallmoney` values are exact. Large amounts used to be rounded. They now show four decimals, such as `12.3400`.

@@ -150,8 +150,18 @@ pub fn migrate_password(connection_id: &str, user: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Windows can lose a change while another thread or program changes the
+    /// vault, such as a second run of these tests. The app has one thread for it.
+    fn take_turns() -> std::fs::File {
+        let path = std::env::temp_dir().join("dbfinch-vault-tests.lock");
+        let file = std::fs::File::create(path).unwrap();
+        file.lock().unwrap();
+        file
+    }
+
     #[test]
     fn round_trips_a_password() {
+        let _turn = take_turns();
         let id = format!("unit-test-{}", std::process::id());
         save_password(&id, "someone", "pä$$ w0rd").unwrap();
         assert_eq!(load_password(&id).unwrap().as_deref(), Some("pä$$ w0rd"));
@@ -162,6 +172,7 @@ mod tests {
 
     #[test]
     fn migrates_legacy_password_and_preserves_a_conflict() {
+        let _turn = take_turns();
         let id = format!("unit-test-migration-{}", crate::config::new_id());
         let legacy = target("jb-db-browser", &id);
         imp::save(&legacy, "someone", "legacy").unwrap();
@@ -182,6 +193,7 @@ mod tests {
 
     #[test]
     fn prefers_sqldesk_password_and_keeps_a_conflicting_older_password() {
+        let _turn = take_turns();
         let id = format!("unit-test-password-precedence-{}", crate::config::new_id());
         let sqldesk = target("sqldesk", &id);
         let jb_browser = target("jb-db-browser", &id);

@@ -1,0 +1,71 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost_info": {
+      "query_cost": "2354.25"
+    },
+    "nested_loop": [
+      {
+        "table": {
+          "update": true,
+          "table_name": "customers",
+          "access_type": "ALL",
+          "possible_keys": [
+            "PRIMARY"
+          ],
+          "rows_examined_per_scan": 1000,
+          "rows_produced_per_join": 1000,
+          "filtered": "100.00",
+          "cost_info": {
+            "read_cost": "1.00",
+            "eval_cost": "100.00",
+            "prefix_cost": "101.00",
+            "data_read_per_join": "203K"
+          },
+          "used_columns": [
+            "id",
+            "name"
+          ]
+        }
+      },
+      {
+        "table": {
+          "table_name": "<subquery2>",
+          "access_type": "eq_ref",
+          "key": "<auto_distinct_key>",
+          "key_length": "4",
+          "ref": [
+            "p5.customers.id"
+          ],
+          "rows_examined_per_scan": 1,
+          "materialized_from_subquery": {
+            "using_temporary_table": true,
+            "query_block": {
+              "table": {
+                "table_name": "orders",
+                "access_type": "ALL",
+                "possible_keys": [
+                  "orders_customer"
+                ],
+                "rows_examined_per_scan": 19200,
+                "rows_produced_per_join": 1920,
+                "filtered": "10.00",
+                "cost_info": {
+                  "read_cost": "1768.25",
+                  "eval_cost": "192.00",
+                  "prefix_cost": "1960.25",
+                  "data_read_per_join": "795K"
+                },
+                "used_columns": [
+                  "customer_id",
+                  "total"
+                ],
+                "attached_condition": "(`p5`.`orders`.`total` = 7.00)"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

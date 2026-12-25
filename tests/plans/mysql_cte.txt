@@ -1,0 +1,11 @@
+-> Nested loop inner join  (cost=4.94 rows=6)
+    -> Filter: (a.n is not null)  (cost=2.9..2.84 rows=3)
+        -> Table scan on a  (cost=4.19..5.45 rows=2)
+            -> Materialize recursive CTE x  (cost=2.93..2.93 rows=2)
+                -> Rows fetched before execution  (cost=0..0 rows=1)
+                -> Repeat until convergence
+                    -> Filter: (x.n < 5)  (cost=2.73 rows=1)
+                        -> Scan new records on x  (cost=2.73 rows=2)
+    -> Covering index lookup on b using <auto_key0> (n=a.n)  (cost=3.21..3.49 rows=2)
+        -> Materialize recursive CTE x  (cost=2.93..2.93 rows=2)
+

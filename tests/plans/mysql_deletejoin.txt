@@ -1,0 +1,6 @@
+-> Delete from c (buffered)  (cost=2824 rows=1920)
+    -> Nested loop inner join  (cost=2632 rows=1920)
+        -> Filter: (o.total = 3.00)  (cost=1960 rows=1920)
+            -> Table scan on o  (cost=1960 rows=19200)
+        -> Single-row index lookup on c using PRIMARY (id=o.customer_id)  (cost=0.25 rows=1)
+

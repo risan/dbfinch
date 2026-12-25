@@ -1,0 +1,8 @@
+-> Update customers (immediate)
+    -> Nested loop inner join  (cost=192201 rows=1.92e+6)
+        -> Table scan on customers  (cost=101 rows=1000)
+        -> Single-row index lookup on <subquery2> using <auto_distinct_key> (customer_id=customers.id)  (cost=2152..2152 rows=1)
+            -> Materialize with deduplication  (cost=2152..2152 rows=1920)
+                -> Filter: (orders.total = 7.00)  (cost=1960 rows=1920)
+                    -> Table scan on orders  (cost=1960 rows=19200)
+

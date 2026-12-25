@@ -12,12 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
-    ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, OBJECT_GONE, ObjectKind, ParamStatement, Routine,
-    RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line, connection_number,
-    export_savepoint, is_unreachable_tcp_error, left_out, settle, statement_label,
+    ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, OPEN_TRANSACTION, ObjectKind,
+    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line,
+    connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
+use crate::guard;
+use crate::plan::{self, Plan};
 use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
 
 const BINARY_CHARSET: u16 = 63;
@@ -36,6 +38,7 @@ pub struct Conn {
     in_transaction: bool,
     lost_transaction: bool,
     number: u64,
+    is_mariadb: bool,
 }
 
 /// Stops the running query on the server after a cancel, and keeps waiting for
@@ -74,6 +77,20 @@ impl Stopper {
         }
     }
 
+    /// The same without a file.
+    async fn wait_for<T>(&mut self, work: impl Future<Output = T>, cancel: &CancellationToken) -> Option<T> {
+        tokio::pin!(work);
+
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return Some(done),
+                _ = cancel.cancelled(), if self.kill.is_none() => self.stop(),
+                _ = super::sleep_until(self.give_up) => return None,
+            }
+        }
+    }
+
     fn stop(&mut self) {
         if self.kill.is_none() {
             self.kill = Some(spawn_kill(self.opts.clone(), self.connection_id));
@@ -82,9 +99,9 @@ impl Stopper {
     }
 }
 
-/// How the rows of an export ended.
-enum ExportEnd {
-    Finished(DbResult<()>),
+/// How the rows of an export, or a plan, ended.
+enum End<T> {
+    Finished(DbResult<T>),
     /// Rows may be left to read.
     Stopped,
     /// The server did not answer.
@@ -118,10 +135,12 @@ impl Conn {
             in_transaction: false,
             lost_transaction: false,
             number: connection_number(),
+            is_mariadb: false,
         };
         let version: Option<String> = me.conn()?.query_first("SELECT VERSION()").await.map_err(to_error)?;
         let version = version.unwrap_or_default();
-        let product = if version.to_ascii_lowercase().contains("mariadb") {
+        me.is_mariadb = version.to_ascii_lowercase().contains("mariadb");
+        let product = if me.is_mariadb {
             format!("MariaDB {}", version.split('-').next().unwrap_or(&version))
         } else {
             format!("MySQL {}", version.split('-').next().unwrap_or(&version))
@@ -468,15 +487,7 @@ impl Conn {
     pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
         const NO_LIMIT: u64 = u64::MAX;
 
-        // Only the server knows whether a transaction is open.
-        settle(self.simple("DO 0"), cancel).await?;
-        let status = self.conn()?.last_ok_packet().map(|ok| ok.status_flags());
-        let Some(status) = status else {
-            return Err(DbError::new(
-                "The server did not say whether a transaction is open, so nothing was exported.",
-            ));
-        };
-        self.in_transaction = status.contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+        let autocommit = self.server_state(cancel).await?;
 
         let limit = async {
             // Its own LIMIT, because the session's can be 0.
@@ -491,24 +502,12 @@ impl Conn {
         let mut undo = Vec::new();
 
         if self.in_transaction {
-            let savepoint = export_savepoint();
+            let savepoint = own_savepoint();
             scope.push(format!("SAVEPOINT {savepoint}"));
             undo.push(format!("ROLLBACK TO SAVEPOINT {savepoint}"));
             undo.push(format!("RELEASE SAVEPOINT {savepoint}"));
         } else {
-            // The query opens the transaction itself. START TRANSACTION would
-            // release the user's LOCK TABLES.
-            if status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
-                scope.push("SET SESSION autocommit = 0".to_owned());
-            }
-
-            scope.push("SET TRANSACTION READ ONLY".to_owned());
-            // `completion_type` can add a CHAIN or RELEASE to a plain ROLLBACK.
-            undo.push("ROLLBACK AND NO CHAIN NO RELEASE".to_owned());
-
-            if status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
-                undo.push("SET SESSION autocommit = 1".to_owned());
-            }
+            (scope, undo) = own_transaction(autocommit, true);
         }
 
         if limit != NO_LIMIT {
@@ -516,6 +515,23 @@ impl Conn {
             undo.push(format!("SET SESSION sql_select_limit = {limit}"));
         }
 
+        self.open_scope(&scope, cancel).await?;
+        let number = self.number;
+        let outcome = self.export_rows(sql, out, cancel).await;
+        self.undo_scope(&undo, number, outcome, cancel).await
+    }
+
+    /// Asks the server whether a transaction is open, and returns whether
+    /// `autocommit` is on.
+    async fn server_state(&mut self, cancel: &CancellationToken) -> DbResult<bool> {
+        settle(self.simple("DO 0"), cancel).await?;
+        let status = self.conn()?.last_ok_packet().map(|ok| ok.status_flags());
+        let status = status.ok_or_else(|| DbError::new("The server did not say whether a transaction is open."))?;
+        self.in_transaction = status.contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+        Ok(status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT))
+    }
+
+    async fn open_scope(&mut self, scope: &[String], cancel: &CancellationToken) -> DbResult<()> {
         for (index, sql) in scope.iter().enumerate() {
             // Half a scope cannot be undone, so the connection goes.
             settle(self.simple(sql), cancel).await.map_err(|error| DbError {
@@ -524,45 +540,159 @@ impl Conn {
             })?;
         }
 
-        let number = self.number;
-        let outcome = self.export_rows(sql, out, cancel).await;
+        Ok(())
+    }
 
+    /// Undoes a scope that was opened on the connection with this number.
+    async fn undo_scope<T>(
+        &mut self,
+        undo: &[String],
+        number: u64,
+        outcome: DbResult<T>,
+        cancel: &CancellationToken,
+    ) -> DbResult<T> {
         // A new connection has nothing to undo.
         if self.number != number || self.conn.is_none() || outcome.as_ref().is_err_and(|e| e.lost) {
             return outcome;
         }
 
         for sql in undo {
-            if let Err(error) = settle(self.simple(&sql), cancel).await {
-                return Err(DbError::lost(format!(
-                    "The connection was closed, because the export could not be undone: {}",
-                    error.message
-                )));
+            if let Err(error) = settle(self.simple(sql), cancel).await {
+                let reason = "The connection was closed, because its settings could not be put back";
+                return Err(not_undone(reason, &error, &outcome));
             }
         }
 
         outcome
     }
 
-    async fn export_rows(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
-        let conn = self.conn.as_mut().ok_or_else(|| DbError::lost("Connection closed."))?;
-        let mut stopper = Stopper {
+    pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+        if self.is_mariadb {
+            return Err(DbError::new("Query plans are not available for MariaDB yet."));
+        }
+
+        let autocommit = self.server_state(cancel).await?;
+
+        if self.in_transaction {
+            return Err(DbError::new(OPEN_TRANSACTION));
+        }
+
+        // In these modes a text can end before the place where the guard saw its
+        // end, and what follows can be a call.
+        if sql.contains('\\') {
+            let mode = settle(self.setting("sql_mode"), cancel).await?.unwrap_or_default();
+
+            if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"]
+                .into_iter()
+                .find(|m| mode.contains(m))
+            {
+                return Err(DbError::new(format!(
+                    "A plan is not possible with a backslash in the statement while sql_mode has {mode}."
+                )));
+            }
+        }
+
+        // The server takes the bytes for other letters then, and a quote for a part
+        // of one.
+        if !sql.is_ascii() {
+            let charset = settle(self.setting("character_set_client"), cancel).await?;
+            let charset = charset.unwrap_or_default();
+
+            if !charset.starts_with("utf8") {
+                return Err(DbError::new(format!(
+                    "A plan is not possible with letters outside ASCII while character_set_client is {charset}. \
+                     DBFinch sends UTF-8."
+                )));
+            }
+        }
+
+        // The server refuses the plan of a write in a read-only transaction.
+        let (scope, mut undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));
+        self.open_scope(&scope, cancel).await?;
+        let number = self.number;
+        let outcome = self.ask_plan(sql, &mut undo, cancel).await;
+        self.undo_scope(&undo, number, outcome, cancel).await
+    }
+
+    /// A setting that it changes goes into `undo`.
+    async fn ask_plan(&mut self, sql: &str, undo: &mut Vec<String>, cancel: &CancellationToken) -> DbResult<Plan> {
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        let tree = self.ask_explain("TREE", sql, cancel).await.map_err(|error| {
+            if error.message.starts_with("ERROR 1791 ") {
+                return DbError::new("Query plans need MySQL 8.0.18 or newer.");
+            }
+
+            // The guard lets no such function through, so it is in a view.
+            if error.message.starts_with("ERROR 1792 ") && guard::is_query(Engine::MySql, sql) {
+                let reason = "Without a transaction, DBFinch asks for the plan of a query read-only, and this query \
+                              calls a function that writes.";
+                return DbError::new(format!("{reason}\n{}", error.message));
+            }
+
+            error
+        })?;
+
+        // A plain UPDATE or DELETE has no tree.
+        if plan::mysql_has_no_tree(&tree) {
+            // Version 2, the default since MySQL 9.5, has no steps for it either.
+            if settle(self.json_version(), cancel).await?.as_deref() == Some("2") {
+                undo.push("SET SESSION explain_json_format_version = 2".to_owned());
+                settle(self.simple("SET SESSION explain_json_format_version = 1"), cancel).await?;
+            }
+
+            let json = self.ask_explain("JSON", sql, cancel).await?;
+            return Ok(plan::mysql_json(&json));
+        }
+
+        Ok(plan::mysql_tree(&tree))
+    }
+
+    /// The format of plans as JSON. Servers before 8.3 have only one.
+    async fn json_version(&mut self) -> DbResult<Option<String>> {
+        match self.setting("explain_json_format_version").await {
+            Err(error) if error.message.starts_with("ERROR 1193 ") => Ok(None),
+            version => version,
+        }
+    }
+
+    async fn setting(&mut self, name: &str) -> DbResult<Option<String>> {
+        // Without LIMIT, `sql_select_limit = 0` hides the row.
+        let sql = format!("SELECT CAST(@@SESSION.{name} AS CHAR) LIMIT 1");
+        let row: Option<Row> = self.conn()?.query_first(sql).await.map_err(to_error)?;
+        row.map_or(Ok(None), |row| read(&row, 0))
+    }
+
+    async fn ask_explain(&mut self, format: &str, sql: &str, cancel: &CancellationToken) -> DbResult<String> {
+        let mut stopper = self.stopper()?;
+        let text = format!("EXPLAIN FORMAT={format} {sql}");
+        let end = read_plan(self.conn()?, &text, &mut stopper, cancel).await;
+        self.finish(end, stopper).await
+    }
+
+    fn stopper(&mut self) -> DbResult<Stopper> {
+        Ok(Stopper {
             opts: self.opts.clone(),
-            connection_id: conn.id(),
+            connection_id: self.conn()?.id(),
             kill: None,
             give_up: None,
-        };
+        })
+    }
 
-        match read_export(conn, sql, self.in_transaction, out, &mut stopper, cancel).await {
-            ExportEnd::Finished(result) => return result,
-            ExportEnd::Stopped => {
+    /// Makes the connection usable again after a stop.
+    async fn finish<T>(&mut self, end: End<T>, mut stopper: Stopper) -> DbResult<T> {
+        match end {
+            End::Finished(result) => return result,
+            End::Stopped => {
                 stopper.stop();
 
                 if let Some(kill) = stopper.kill.take() {
                     self.finish_kill(kill).await;
                 }
             }
-            ExportEnd::OutOfStep => {
+            End::OutOfStep => {
                 if let Some(kill) = stopper.kill.take() {
                     let _ = kill.await;
                 }
@@ -572,6 +702,13 @@ impl Conn {
         }
 
         Err(DbError::cancelled())
+    }
+
+    async fn export_rows(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        let mut stopper = self.stopper()?;
+        let in_transaction = self.in_transaction;
+        let end = read_export(self.conn()?, sql, in_transaction, out, &mut stopper, cancel).await;
+        self.finish(end, stopper).await
     }
 
     /// Wait for the side connection's bounded kill attempt before proceeding.
@@ -960,6 +1097,63 @@ fn text(row: &Row, column: impl mysql_async::prelude::ColumnIndex) -> DbResult<S
     Ok(read(row, column)?.unwrap_or_default())
 }
 
+/// The commands that put a query in a transaction of its own, and those that
+/// undo that. The query opens the transaction itself: START TRANSACTION would
+/// release the user's LOCK TABLES.
+fn own_transaction(autocommit: bool, read_only: bool) -> (Vec<String>, Vec<String>) {
+    let mut scope = Vec::new();
+    // `completion_type` can add a CHAIN or RELEASE to a plain ROLLBACK.
+    let mut undo = vec!["ROLLBACK AND NO CHAIN NO RELEASE".to_owned()];
+
+    if autocommit {
+        scope.push("SET SESSION autocommit = 0".to_owned());
+        undo.push("SET SESSION autocommit = 1".to_owned());
+    }
+
+    if read_only {
+        scope.push("SET TRANSACTION READ ONLY".to_owned());
+    }
+
+    (scope, undo)
+}
+
+/// Prepares `text`, an EXPLAIN, and returns its only value. The server prepares
+/// one statement, never two.
+async fn read_plan(conn: &mut MyConn, text: &str, stopper: &mut Stopper, cancel: &CancellationToken) -> End<String> {
+    /// The answer, unless the request was stopped or failed.
+    macro_rules! answer {
+        ($work:expr) => {
+            match stopper.wait_for($work, cancel).await {
+                None => return End::OutOfStep,
+                Some(_) if stopper.kill.is_some() => return End::Stopped,
+                Some(Err(error)) => return End::Finished(Err(to_error(error))),
+                Some(Ok(done)) => done,
+            }
+        };
+    }
+
+    if cancel.is_cancelled() {
+        return End::Finished(Err(DbError::cancelled()));
+    }
+
+    let statement = answer!(conn.prep(text));
+
+    // The driver would close the connection over a missing value.
+    let rows: Vec<Row> = if statement.num_params() == 0 {
+        answer!(conn.exec(&statement, ()))
+    } else {
+        Vec::new()
+    };
+    let has_values = statement.num_params() > 0;
+    answer!(async { conn.close(statement).await });
+
+    End::Finished(match rows.as_slice() {
+        _ if has_values => Err(DbError::new("Replace ? with a value first.")),
+        [row] => read::<String>(row, 0).and_then(|answer| answer.ok_or_else(|| DbError::new(NO_PLAN))),
+        _ => Err(DbError::new(NO_PLAN)),
+    })
+}
+
 async fn read_export(
     conn: &mut MyConn,
     sql: &str,
@@ -967,21 +1161,21 @@ async fn read_export(
     out: &mut CsvOut,
     stopper: &mut Stopper,
     cancel: &CancellationToken,
-) -> ExportEnd {
+) -> End<()> {
     /// The answer, unless the query was stopped or failed.
     macro_rules! answer {
         ($work:expr) => {
             match stopper.wait($work, in_transaction, out, cancel).await {
-                None => return ExportEnd::OutOfStep,
-                Some(_) if stopper.kill.is_some() => return ExportEnd::Stopped,
-                Some(Err(error)) => return ExportEnd::Finished(Err(to_error(error))),
+                None => return End::OutOfStep,
+                Some(_) if stopper.kill.is_some() => return End::Stopped,
+                Some(Err(error)) => return End::Finished(Err(to_error(error))),
                 Some(Ok(done)) => done,
             }
         };
     }
 
     if cancel.is_cancelled() {
-        return ExportEnd::Finished(Err(DbError::cancelled()));
+        return End::Finished(Err(DbError::cancelled()));
     }
 
     // The server prepares only a single statement, whatever `sql_mode` says
@@ -995,7 +1189,7 @@ async fn read_export(
 
     if columns.is_empty() {
         drop(result);
-        return ExportEnd::Finished(Err(DbError::new(NO_COLUMNS)));
+        return End::Finished(Err(DbError::new(NO_COLUMNS)));
     }
 
     let names: Result<Vec<&str>, usize> = (1..)
@@ -1009,7 +1203,7 @@ async fn read_export(
             out.fail(format!("The name of column {number} is not UTF-8."));
 
             if !out.read_on(in_transaction) {
-                return ExportEnd::Stopped;
+                return End::Stopped;
             }
         }
     }
@@ -1017,7 +1211,7 @@ async fn read_export(
     while let Some(row) = answer!(result.next()) {
         // Rows that are always ready would hide a cancel from `wait`.
         if cancel.is_cancelled() {
-            return ExportEnd::Stopped;
+            return End::Stopped;
         }
 
         if out.failure().is_some() {
@@ -1027,11 +1221,11 @@ async fn read_export(
         let written = out.row(cancel, |i| full_text(row.as_ref(i), kinds[i])).await;
 
         if written.is_err() && !out.read_on(in_transaction) {
-            return ExportEnd::Stopped;
+            return End::Stopped;
         }
     }
 
-    ExportEnd::Finished(match out.failure() {
+    End::Finished(match out.failure() {
         Some(_) => Err(DbError::cancelled()),
         None => Ok(()),
     })
