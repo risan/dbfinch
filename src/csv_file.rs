@@ -564,10 +564,12 @@ mod tests {
         let user = std::env::var("USERNAME").unwrap();
         let only_me = format!("{user}:F");
 
-        // Everyone (S-1-1-0) may also read; or nobody but this user.
+        let everyone = "*S-1-1-0:R";
+
+        // On top of the folder's rights, and without them.
         for change in [
-            vec!["/grant", "*S-1-1-0:R"],
-            vec!["/inheritance:r", "/grant:r", &only_me],
+            vec!["/grant", everyone],
+            vec!["/inheritance:r", "/grant:r", &only_me, everyone],
         ] {
             let folder = Folder::new();
             fs::write(folder.target(), "old").unwrap();
