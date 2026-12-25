@@ -7,6 +7,7 @@ pub mod editor;
 pub mod files;
 pub mod find_bar;
 pub mod grid;
+pub mod plan;
 #[cfg(test)]
 mod test_window;
 pub mod titlebar;
@@ -341,6 +342,11 @@ impl App {
         self.find_shortcuts(ctx);
         self.file_shortcuts(ctx);
 
+        // Ctrl+Alt is not Ctrl: AltGr+L types a letter in Polish.
+        if ctx.input_mut(|i| !i.modifiers.alt && i.consume_key(Modifiers::COMMAND, Key::L)) {
+            self.explain_current();
+        }
+
         let count = self.tabs.len();
 
         if next && count > 0 {
@@ -599,6 +605,7 @@ fn status_bar(ui: &mut Ui, app: &mut App) {
                     "The file could not be written. Reading the rest to keep your transaction".to_owned()
                 }
                 Some(export) => format!("Saving {}", export.file),
+                None if tab.is_planning() => "Asking for the plan".to_owned(),
                 None => "Running".to_owned(),
             };
             let rows = tab.results.last().map(|r| r.table.row_count()).unwrap_or(0);
@@ -613,7 +620,7 @@ fn status_bar(ui: &mut Ui, app: &mut App) {
                         format_size(done.bytes)
                     ));
                 }
-            } else if rows > 0 {
+            } else if rows > 0 && tab.is_loading() {
                 text.push_str(&format!(" · {} rows so far", format_number(rows)));
             }
 
@@ -889,6 +896,9 @@ fn center(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// The toolbar shows icons without their labels below this width.
+const SMALL_TOOLBAR: f32 = 820.0;
+
 /// A line above the editor about the file of the tab. Returns whether there is one.
 fn file_line(ui: &mut Ui, app: &mut App, index: usize) -> bool {
     let palette = app.palette;
@@ -1160,6 +1170,16 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
     let read_only = connection.is_none_or(|c| c.read_only);
     let tab_id = app.tabs[index].id;
 
+    // In a small window Commit and Rollback need the room of these labels.
+    let small = ui.available_width() < SMALL_TOOLBAR;
+    let tool = |ui: &mut Ui, icon: &str, label: &str, tooltip: &str| {
+        if small {
+            widgets::icon_button(ui, icon, &format!("{label}: {tooltip}"))
+        } else {
+            widgets::tool_button(ui, icon, label, tooltip)
+        }
+    };
+
     ui.horizontal_centered(|ui| {
         let running = app.tabs[index].is_running();
 
@@ -1192,7 +1212,7 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
                 app.run_request(RunRequest::Current);
             }
 
-            if widgets::tool_button(
+            if tool(
                 ui,
                 icon::FAST_FORWARD,
                 "Run all",
@@ -1203,7 +1223,24 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
                 app.run_request(RunRequest::All);
             }
 
-            if widgets::tool_button(
+            let blocked = app.plan_blocked(index);
+            let plan = ui.add_enabled_ui(blocked.is_none(), |ui| {
+                tool(
+                    ui,
+                    icon::TREE_STRUCTURE,
+                    "Plan",
+                    "Show how the server would run the selection, or the statement under the cursor, without running it \
+                     (Ctrl+L)",
+                )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
+                .clicked()
+            });
+
+            if plan.inner {
+                app.explain_current();
+            }
+
+            if tool(
                 ui,
                 icon::FILE_CSV,
                 "Run to CSV…",
@@ -1221,7 +1258,8 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
 
         let tab = &mut app.tabs[index];
 
-        if !read_only && tab.kind == TabKind::Query {
+        // They cannot be changed in a transaction, so then a small window hides them.
+        if !read_only && tab.kind == TabKind::Query && !(small && tab.in_transaction) {
             ui.separator();
             let locked = tab.in_transaction || running;
             ui.add_enabled_ui(!locked, |ui| {
@@ -1238,7 +1276,13 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
         if tab.in_transaction {
             ui.separator();
             ui.add_space(4.0);
-            widgets::badge(ui, "UNCOMMITTED", Color32::BLACK, palette.env_color(EnvTag::Staging));
+            let badge = |ui: &mut Ui| {
+                widgets::badge(ui, "UNCOMMITTED", Color32::BLACK, palette.env_color(EnvTag::Staging));
+            };
+
+            if !small {
+                badge(ui);
+            }
 
             if ui
                 .add_enabled(!running, egui::Button::new(format!("{}  Commit", icon::CHECK)))
@@ -1255,6 +1299,11 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
                 .clicked()
             {
                 app.end_transaction(tab_id, TxAction::Rollback);
+            }
+
+            // The buttons matter more, so the badge is what a small window cuts.
+            if small {
+                badge(ui);
             }
         }
 
@@ -1289,7 +1338,14 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         return;
     };
 
-    if widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)").clicked() {
+    // They work on the rows, which a plan can hide.
+    let rows_shown = tab.plan.as_ref().is_none_or(|plan| !plan.shown);
+    let add = ui.add_enabled_ui(rows_shown, |ui| {
+        widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)")
+            .on_disabled_hover_text("The plan hides the rows. Click the result above it first.")
+    });
+
+    if add.inner.clicked() {
         edit.added.push(BTreeMap::new());
         let rows = tab.results.first().map(|r| r.table.row_count()).unwrap_or(0) + edit.added.len() - 1;
         tab.grid.scroll_to_row(rows);
@@ -1299,7 +1355,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     if ui
         .add_enabled(
-            rows.is_some(),
+            rows.is_some() && rows_shown,
             egui::Button::new(format!("{}  Delete row", icon::TRASH)).frame(false),
         )
         .on_hover_text("Mark the selected rows for deletion (sent on Apply)")
@@ -1351,9 +1407,10 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
 fn results(ui: &mut Ui, app: &mut App, index: usize) {
     let palette = app.palette;
+    let plan_shown = app.tabs[index].plan.as_ref().is_some_and(|plan| plan.shown);
 
     // Error panel: the full server message, no modal boxes.
-    if let Some(error) = app.tabs[index].error.clone() {
+    if let Some(error) = app.tabs[index].error.clone().filter(|_| !plan_shown) {
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(8, 8))
             .show(ui, |ui| {
@@ -1396,8 +1453,9 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
     let mut selected = tab.active_result;
     let mut toggle_value = false;
     let mut show_more = None;
+    let mut show_plan = plan_shown;
 
-    if result_count > 0 || has_messages {
+    if result_count > 0 || has_messages || tab.plan.is_some() {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
@@ -1406,17 +1464,38 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
             for (i, result) in tab.results.iter().enumerate() {
                 let label = format!("Result {} · {}", i + 1, format_number(result.table.row_count()));
 
-                if ui.selectable_label(selected == i, label).clicked() {
+                if ui.selectable_label(!plan_shown && selected == i, label).clicked() {
                     selected = i;
+                    show_plan = false;
                 }
             }
 
             if has_messages
                 && ui
-                    .selectable_label(selected == result_count, format!("Messages ({})", tab.messages.len()))
+                    .selectable_label(
+                        !plan_shown && selected == result_count,
+                        format!("Messages ({})", tab.messages.len()),
+                    )
                     .clicked()
             {
                 selected = result_count;
+                show_plan = false;
+            }
+
+            // Without this, nothing leads back from the plan to the error.
+            let only_error = tab.error.is_some() && result_count == 0 && !has_messages;
+
+            if only_error && ui.selectable_label(!plan_shown, "Error").clicked() {
+                show_plan = false;
+            }
+
+            if tab.plan.is_some() && ui.selectable_label(plan_shown, "Plan").clicked() {
+                show_plan = true;
+            }
+
+            // What follows is about the rows.
+            if plan_shown {
+                return;
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1470,7 +1549,15 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         return;
     }
 
-    if filter_bar(ui, app, index) {
+    if show_plan != plan_shown || selected != app.tabs[index].active_result {
+        app.tabs[index].finish_cell();
+    }
+
+    if let Some(plan) = &mut app.tabs[index].plan {
+        plan.shown = show_plan;
+    }
+
+    if !show_plan && filter_bar(ui, app, index) {
         return;
     }
 
@@ -1485,6 +1572,24 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
 
     if toggle_value {
         tab.show_value_panel = !tab.show_value_panel;
+    }
+
+    if show_plan && let Some(plan) = &mut tab.plan {
+        let tab_id = tab.id;
+        // Most answers are faster, and would only make the view flicker.
+        let slow = |r: &app::Running| r.plan.is_some() && r.started.elapsed().as_millis() > 200;
+        let waiting = tab.running.as_ref().is_some_and(slow);
+
+        match plan::show(ui, tab_id, plan, waiting, &palette) {
+            Some(plan::PlanAction::Copy(text, done)) => {
+                ui.ctx().copy_text(text);
+                app.toasts.show(done);
+            }
+            Some(plan::PlanAction::Reconnect) => app.reconnect_tab(tab_id),
+            None => {}
+        }
+
+        return;
     }
 
     if tab.evicted {
@@ -1509,6 +1614,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                 ui.add_space(8.0);
                 let text = match tab.exporting() {
                     Some(export) => format!("Saving the rows to {}…", export.file),
+                    None if tab.is_planning() => "Waiting for the plan…".to_owned(),
                     None => "Waiting for the first rows…".to_owned(),
                 };
                 widgets::muted(ui, &palette, text);

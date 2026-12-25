@@ -40,6 +40,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Browse** databases, schemas, tables, views, columns, indexes, foreign keys, procedures and functions. Sort and filter a table from its header and cells, and go from a foreign key to the row it points to.
 - **See how it was made.** Copy or open the `CREATE` script of a table, view, procedure or function. A comment at the top names what it leaves out, such as triggers. For MySQL it does not mention permissions.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
+- **See the plan first.** **Ctrl+L** shows how the server would run a statement, step by step, with estimated rows and costs, and without running it.
 - **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
 - **Export every row** of a query to a CSV file of any size, with progress and Cancel.
@@ -52,6 +53,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 | --- | --- |
 | Ctrl+Enter | Run the selection, or the statement under the cursor |
 | Ctrl+Shift+Enter | Run the whole tab |
+| Ctrl+L | Show the estimated plan, without running |
 | Esc | Stop the running query, or close the find bar |
 | Ctrl+T | New query |
 | Ctrl+P | Find a table |
@@ -71,6 +73,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Updates** are checked once a day by asking GitHub, and nothing else is sent. DBFinch installs one only when you say so, and only if it is signed with the DBFinch key. Turn the check off in **Settings**.
 - **Encryption** is on and certificates are checked by default. You can add your own CA certificate under **Advanced**.
 - **Recovery hint**, also under **Advanced**, is a note to yourself, such as how to start a tunnel. DBFinch shows it when the server can't be reached.
+- **Plans** are estimates, and work only while no transaction is open. They work for statements that read or change rows, one at a time, or one batch on SQL Server. SQL Server asks for the `SHOWPLAN` permission, and MySQL needs version 8.0.18. PostgreSQL may call some functions of a statement while it plans, but only read-only. MySQL may run stored functions, so there DBFinch only plans statements that call MySQL's own functions; it does not see a call inside a view. There are no plans for MariaDB.
 - **MySQL procedures and functions** contain `;`, so **Ctrl+Enter** runs only a part of one. Run its script with **Ctrl+Shift+Enter**.
 - **Manual** mode gives you **Commit** and **Rollback** buttons. If a SQL Server query can't be confirmed as stopped, DBFinch may drop the connection, which rolls back the open transaction.
 

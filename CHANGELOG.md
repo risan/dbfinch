@@ -15,6 +15,7 @@
 - Right-click a cell of a foreign key and choose **Go to customers where id = 5** to open the row it points to. It opens in a tab of its own, so your filters, order and edits stay where they are.
 - The tree lists procedures and functions with their arguments, and its filter finds them. Click one to open its `CREATE` script in a new tab. Nothing runs by itself.
 - Right-click a table, view, procedure or function and choose **Copy CREATE script** or **Open CREATE script**. A comment names what the script lacks, such as triggers, and says so when SQL Server still has the name from before a rename. For MySQL it does not mention permissions. PostgreSQL needs version 11 for the lists and 12 for the scripts.
+- See how the server would run a statement, without running it: press **Ctrl+L** or **Plan**. The steps show as a tree with estimated rows and costs, warnings, and the indexes that SQL Server suggests. **Copy plan** copies the server's own answer.
 - **Refresh** keeps the tables open that you had open in the tree.
 - Closing a tab asks about unsaved changes in its file. Quitting does not have to: tabs come back with their files and unsaved text.
 
