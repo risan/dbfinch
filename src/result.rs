@@ -277,6 +277,18 @@ pub fn binary_preview(bytes: &[u8]) -> String {
     preview(&hex, bytes.len())
 }
 
+/// Adds all bytes as hex, for files.
+pub fn push_hex(out: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(2 + bytes.len() * 2);
+    out.push_str("0x");
+
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)].into());
+        out.push(DIGITS[usize::from(byte & 15)].into());
+    }
+}
+
 /// `binary_preview` for bytes already written as hex; reads only what it shows.
 pub fn hex_preview(hex: &str) -> String {
     let shown = hex.get(..PREVIEW_BYTES * 2).unwrap_or(hex);

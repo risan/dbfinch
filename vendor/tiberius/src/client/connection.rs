@@ -73,11 +73,10 @@ where
     /// the same connection fails cleanly instead of appending a second message
     /// after a half-sent one and silently desyncing the server.
     poisoned: bool,
-    /// True from a token's type byte until the token is fully decoded. Dropping
-    /// a result stream in between leaves it set: the next byte is then
-    /// somewhere inside a token, and only whole packets can be skipped safely.
     /// Shared with the result stream, which holds the connection.
-    mid_token: Arc<AtomicBool>,
+    read_state: Arc<ReadState>,
+    /// How far the Attention got that `ReadState::cancel` asked for.
+    attention: Attention,
     /// Set when a `command_timeout` fires mid-response. The tail of the
     /// timed-out response is then still unread on the wire, so the connection is
     /// out of sync with the server and must not be reused. This handle is shared
@@ -88,6 +87,23 @@ where
     ///
     /// [`ensure_not_poisoned`]: Self::ensure_not_poisoned
     command_desync: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReadState {
+    /// True from a token's type byte until the token is fully decoded. Dropping
+    /// a result stream in between leaves it set: the next byte is then
+    /// somewhere inside a token, and only whole packets can be skipped safely.
+    pub(crate) mid_token: AtomicBool,
+    /// Asks the connection to send an Attention before it waits for more data.
+    pub(crate) cancel: AtomicBool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attention {
+    None,
+    Buffered,
+    Sent,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -179,7 +195,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             buf: BytesMut::new(),
             poisoned: false,
-            mid_token: Arc::new(AtomicBool::new(false)),
+            read_state: Arc::default(),
+            attention: Attention::None,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
 
@@ -449,27 +466,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // valid cancellation.
         self.ensure_not_poisoned()?;
 
-        if self.mid_token.load(Ordering::Relaxed) {
+        // From here on it is sent below, and only once.
+        self.read_state.cancel.store(false, Ordering::Relaxed);
+
+        // The server cut the token off when it got the Attention. What follows
+        // is a new message.
+        let mid_token = self.read_state.mid_token.load(Ordering::Relaxed);
+
+        if mid_token && self.attention == Attention::Sent && self.flushed {
+            self.buf.clear();
+            self.set_mid_token(false);
+        }
+
+        if self.read_state.mid_token.load(Ordering::Relaxed) {
             return Err(crate::Error::Protocol(
                 "cannot cancel: the result stream was dropped in the middle of a token".into(),
             ));
         }
 
-        let id = self.context.next_packet_id();
-        let header = PacketHeader::attention(id);
+        if self.attention == Attention::None {
+            let id = self.context.next_packet_id();
+            let header = PacketHeader::attention(id);
 
-        // Mark the connection poisoned across the write, exactly like `send`:
-        // the Attention is a single end-of-message packet, but if the writing
-        // future is dropped mid-flight the header is only partly on the wire and
-        // the connection must not be silently reused. A clean flush clears it.
-        self.poisoned = true;
+            // Mark the connection poisoned across the write, exactly like `send`:
+            // the Attention is a single end-of-message packet, but if the writing
+            // future is dropped mid-flight the header is only partly on the wire and
+            // the connection must not be silently reused. A clean flush clears it.
+            self.poisoned = true;
 
-        // Attention has an empty payload; send just the 8-byte header.
-        self.write_to_wire(header, BytesMut::new()).await?;
-        self.flush_sink().await?;
-        self.poisoned = false;
+            // Attention has an empty payload; send just the 8-byte header.
+            self.write_to_wire(header, BytesMut::new()).await?;
+            self.flush_sink().await?;
+            self.poisoned = false;
+        }
 
-        TokenStream::new(self).flush_done_attention().await
+        let done = TokenStream::new(&mut *self).flush_done_attention().await?;
+        self.attention = Attention::None;
+        Ok(done)
+    }
+
+    /// Sends the Attention that `ReadState::cancel` asks for, once.
+    fn poll_attention(&mut self, cx: &mut task::Context<'_>) -> Poll<crate::Result<()>> {
+        if self.attention == Attention::None {
+            ready!(self.transport.poll_ready_unpin(cx))?;
+            let header = PacketHeader::attention(self.context.next_packet_id());
+            // As in `cancel_request`, until it is on the wire.
+            self.poisoned = true;
+            self.attention = Attention::Buffered;
+            self.transport
+                .start_send_unpin(Packet::new(header, BytesMut::new()))?;
+        }
+
+        if self.attention == Attention::Buffered {
+            ready!(self.transport.poll_flush_unpin(cx))?;
+            self.poisoned = false;
+            self.attention = Attention::Sent;
+        }
+
+        Poll::Ready(Ok(()))
     }
 
     /// Cleans the packet stream from previous use. It is important to use the
@@ -530,11 +584,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     }
 
     pub(crate) fn set_mid_token(&mut self, mid_token: bool) {
-        self.mid_token.store(mid_token, Ordering::Relaxed);
+        self.read_state
+            .mid_token
+            .store(mid_token, Ordering::Relaxed);
     }
 
-    pub(crate) fn mid_token_flag(&self) -> Arc<AtomicBool> {
-        self.mid_token.clone()
+    pub(crate) fn read_state(&self) -> Arc<ReadState> {
+        self.read_state.clone()
     }
 
     /// True if the underlying stream has no more data and is consumed
@@ -923,7 +979,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     flushed: false,
                     buf: BytesMut::new(),
                     poisoned: false,
-                    mid_token: Arc::new(AtomicBool::new(false)),
+                    read_state: Arc::default(),
+                    attention: Attention::None,
                     command_desync,
                 })
             }
@@ -970,7 +1027,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             context: Context::new(),
             buf: BytesMut::new(),
             poisoned,
-            mid_token: Arc::new(AtomicBool::new(false)),
+            read_state: Arc::default(),
+            attention: Attention::None,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1237,6 +1295,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
+        if this.read_state.cancel.load(Ordering::Relaxed) {
+            ready!(this.poll_attention(cx))?;
+        }
+
         match ready!(this.transport.try_poll_next_unpin(cx)) {
             Some(Ok(packet)) => {
                 this.flushed = packet.is_last();
@@ -1257,32 +1319,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
         let mut this = self.get_mut();
         let size = buf.len();
 
-        if this.buf.len() < size {
-            while let Some(item) = ready!(Pin::new(&mut this).try_poll_next(cx)) {
-                match item {
-                    Ok(packet) => {
-                        let (_, payload) = packet.into_parts();
-                        this.buf.extend(payload);
-
-                        if this.buf.len() >= size {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            e.to_string(),
-                        )))
-                    }
-                }
-            }
-
-            // Got EOF before having all the data.
-            if this.buf.len() < size {
+        while this.buf.len() < size {
+            // The rest is not in the next message, which confirms the cancel.
+            if this.attention == Attention::Sent && this.flushed {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "No more packets in the wire",
+                    "The cancelled response ended in the middle of a token",
                 )));
+            }
+
+            match ready!(Pin::new(&mut this).try_poll_next(cx)) {
+                Some(Ok(packet)) => {
+                    let (_, payload) = packet.into_parts();
+                    this.buf.extend(payload);
+                }
+                Some(Err(e)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                // Got EOF before having all the data.
+                None => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "No more packets in the wire",
+                    )))
+                }
             }
         }
 

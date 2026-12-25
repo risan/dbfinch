@@ -9,10 +9,18 @@ pub struct Selection<'a> {
     pub rows: Vec<Vec<Option<&'a str>>>,
 }
 
-fn push_cell(out: &mut String, value: &str, delimiter: char) {
+pub(crate) fn push_cell(out: &mut String, value: &str, delimiter: char) {
     if value.contains([delimiter, '"', '\n', '\r']) {
         out.push('"');
-        out.push_str(&value.replace('"', "\"\""));
+
+        for (index, part) in value.split('"').enumerate() {
+            if index > 0 {
+                out.push_str("\"\"");
+            }
+
+            out.push_str(part);
+        }
+
         out.push('"');
     } else {
         out.push_str(value);
@@ -53,10 +61,12 @@ pub fn to_tsv(selection: &Selection, header: bool) -> String {
     delimited(selection, '\t', header)
 }
 
-/// The text of a CSV file. Excel reads a file as UTF-8 only when it starts with
-/// this mark.
+/// Excel reads a file as UTF-8 only when it starts with this.
+pub(crate) const FILE_MARK: char = '\u{feff}';
+
+/// The text of a CSV file.
 pub fn to_csv_file(selection: &Selection) -> String {
-    format!("\u{feff}{}\r\n", to_csv(selection))
+    format!("{FILE_MARK}{}\r\n", to_csv(selection))
 }
 
 /// Comma-separated values with a header row.

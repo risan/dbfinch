@@ -27,6 +27,10 @@ pub enum Dialog {
         tab: u64,
         count: usize,
     },
+    /// Closing a tab that is saving rows to a file.
+    StopExport {
+        tab: u64,
+    },
     RenameTab {
         tab: u64,
         title: String,
@@ -57,9 +61,11 @@ pub enum Dialog {
     SaveIncomplete {
         tab: u64,
         result: usize,
+        /// The run that gave the result.
+        run: Option<u64>,
         missing: Vec<String>,
-        /// Whether the tab was running when `missing` was made.
-        running: bool,
+        /// Whether rows were still arriving when `missing` was made.
+        loading: bool,
     },
     GoToTable {
         query: String,
@@ -253,6 +259,29 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
 
             Outcome::Close
         }
+        Dialog::StopExport { tab } => {
+            let export = app.tab_index(*tab).and_then(|index| app.tabs[index].exporting());
+
+            // It finished while the question was open.
+            let Some(export) = export else {
+                return Outcome::Close;
+            };
+
+            ui.set_width(420.0);
+            title(ui, "Stop saving?");
+            ui.label(format!(
+                "This tab is still saving rows to {}. If you close it, the file is not saved.",
+                export.file
+            ));
+
+            match answer(ui, &palette, "Stop and close", true) {
+                Some(true) => app.stop_export_and_close(*tab),
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
         Dialog::RenameTab {
             tab,
             title: name,
@@ -312,7 +341,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
         Dialog::Update => update(ui, app),
         Dialog::Quit => {
             ui.set_width(440.0);
-            title(ui, "Quit and lose changes?");
+            title(ui, "Quit with unfinished work?");
             let titles = |lost: fn(&super::app::Tab) -> bool| {
                 let titles: Vec<&str> = app.tabs.iter().filter(|t| lost(t)).map(|t| t.title.as_str()).collect();
                 titles.join(", ")
@@ -326,6 +355,18 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
 
             if !pending.is_empty() {
                 ui.label(format!("Edited but not applied: {pending}"));
+            }
+
+            let files: Vec<&str> = app
+                .tabs
+                .iter()
+                .filter_map(|t| Some(t.exporting()?.file.as_str()))
+                .collect();
+
+            if !files.is_empty() {
+                ui.label(format!("Still being saved, will be stopped: {}", files.join(", ")));
+            } else if open.is_empty() && pending.is_empty() {
+                ui.label("Everything is finished now.");
             }
 
             match answer(ui, &palette, "Quit anyway", true) {
@@ -433,47 +474,75 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
         Dialog::SaveIncomplete {
             tab,
             result,
+            run,
             missing,
-            running,
+            loading,
         } => {
             let Some(shown) = app.tab_index(*tab).map(|index| &app.tabs[index]) else {
                 return Outcome::Close;
             };
 
             // A new run dropped the rows this dialog is about.
-            if shown.results.get(*result).is_none() {
+            if shown.results.get(*result).is_none() || shown.source.as_ref().map(|s| s.run_id) != *run {
                 return Outcome::Close;
             }
 
             // A run that starts or ends behind the dialog changes the reasons.
-            if shown.is_running() != *running {
-                *running = shown.is_running();
+            if shown.is_loading() != *loading {
+                *loading = shown.is_loading();
                 *missing = shown.missing_from_result(*result);
             }
 
             ui.set_width(460.0);
 
-            let save = if missing.is_empty() {
+            if missing.is_empty() {
                 title(ui, "Save the file?");
                 ui.label("The query finished. No rows or values are missing.");
-                "Save"
-            } else {
-                title(ui, "Save an incomplete file?");
 
-                for reason in missing.iter() {
-                    ui.label(format!("•  {reason}"));
+                match answer(ui, &palette, "Save", false) {
+                    Some(true) => super::save_csv(app, *tab, *result),
+                    Some(false) => {}
+                    None => return Outcome::Keep,
                 }
 
-                "Save anyway"
-            };
-
-            match answer(ui, &palette, save, false) {
-                Some(true) => super::save_csv(app, *tab, *result),
-                Some(false) => {}
-                None => return Outcome::Keep,
+                return Outcome::Close;
             }
 
-            Outcome::Close
+            title(ui, "Save an incomplete file?");
+
+            for reason in missing.iter() {
+                ui.label(format!("•  {reason}"));
+            }
+
+            let blocked = app.tab_index(*tab).and_then(|index| app.export_blocked(index));
+
+            if blocked.is_some() {
+                match answer(ui, &palette, "Save anyway", false) {
+                    Some(true) => super::save_csv(app, *tab, *result),
+                    Some(false) => {}
+                    None => return Outcome::Keep,
+                }
+
+                return Outcome::Close;
+            }
+
+            ui.label("Exporting all rows runs the query again and leaves nothing out.");
+            ui.add_space(8.0);
+            let mut outcome = Outcome::Close;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let all = widgets::primary_button(ui, &palette, "Export all rows…").clicked();
+                let loaded = widgets::secondary_button(ui, "Save loaded rows…").clicked();
+                let cancel = widgets::secondary_button(ui, "Cancel").clicked();
+
+                if all {
+                    super::export_all_rows(app, *tab);
+                } else if loaded {
+                    super::save_csv(app, *tab, *result);
+                } else if !cancel {
+                    outcome = Outcome::Keep;
+                }
+            });
+            outcome
         }
         Dialog::GoToTable { query, selected, focus } => go_to_table(ui, app, query, selected, focus),
         Dialog::History { query, focus } => history(ui, app, query, focus),

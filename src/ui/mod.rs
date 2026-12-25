@@ -10,7 +10,7 @@ pub mod tree;
 pub mod widgets;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, RichText, Se
 use egui_phosphor::regular as icon;
 
 use crate::config::EnvTag;
+use crate::csv_file::OtherName;
 use crate::result::{Capped, is_cut};
 use crate::theme::{self, Palette};
 use crate::update::State as UpdateState;
@@ -138,7 +139,9 @@ impl eframe::App for App {
 
 impl App {
     pub fn has_unsaved_work(&self) -> bool {
-        self.tabs.iter().any(|t| t.in_transaction || t.pending_edits() > 0)
+        self.tabs
+            .iter()
+            .any(|t| t.in_transaction || t.pending_edits() > 0 || t.exporting().is_some())
     }
 
     /// Restarts by itself only if the user is still waiting for it and nothing is
@@ -156,7 +159,7 @@ impl App {
     fn save_file(&mut self, path: PathBuf, text: String, rows: usize) {
         let repaint = self.repaint.clone();
         self.saves.push(Save {
-            file: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            file: file_name(&path),
             rows,
             result: csv_file::save(path, text, move || repaint()),
         });
@@ -175,14 +178,7 @@ impl App {
                     toasts.show(format!("Saved {rows} rows"));
                     return false;
                 }
-                Ok(Ok(Some(other))) => (
-                    format!("Saved as {}", other.name),
-                    format!(
-                        "{file} could not be replaced, so it still has its old rows. \
-                         The {rows} rows are in {} in the same folder.\n\n{}",
-                        other.name, other.reason
-                    ),
-                ),
+                Ok(Ok(Some(other))) => other_name_text(file, &format!("{rows} rows"), &other),
                 Ok(Err(error)) => (format!("Could not save {file}"), error),
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => (
@@ -305,9 +301,13 @@ impl App {
             self.dialogs.push(Dialog::Settings(SettingsPage::Shortcuts));
         }
 
-        let completion_open = self.active_tab().is_some_and(|t| t.editor.completion_open());
+        // Esc first leaves what is open on top of the running tab.
+        let other_use = egui::Popup::is_any_open(ctx)
+            || self
+                .active_tab()
+                .is_some_and(|t| t.editor.completion_open() || t.grid.is_editing());
 
-        if escape && !completion_open && self.active_tab().is_some_and(|t| t.is_running()) {
+        if escape && !other_use && self.active_tab().is_some_and(|t| t.is_running()) {
             self.cancel_active();
         }
     }
@@ -458,19 +458,34 @@ fn status_bar(ui: &mut Ui, app: &mut App) {
 
         if let Some(running) = &tab.running {
             ui.add(egui::Spinner::new().size(12.0));
-            let what = if matches!(tab.session_state, SessionState::Opening { .. }) {
-                "Connecting"
-            } else {
-                "Running"
+            let connecting = matches!(tab.session_state, SessionState::Opening { .. });
+            let what = match &running.export {
+                _ if connecting => "Connecting".to_owned(),
+                Some(export) if export.progress.draining => {
+                    "The file could not be written. Reading the rest to keep your transaction".to_owned()
+                }
+                Some(export) => format!("Saving {}", export.file),
+                None => "Running".to_owned(),
             };
             let rows = tab.results.last().map(|r| r.table.row_count()).unwrap_or(0);
             let mut text = format!("{what} · {}", format_elapsed(running.started.elapsed()));
 
-            if rows > 0 {
+            if let Some(export) = &running.export {
+                if export.progress.rows > 0 {
+                    let done = &export.progress;
+                    text.push_str(&format!(
+                        " · {} rows · {}",
+                        format_number(done.rows as usize),
+                        format_size(done.bytes)
+                    ));
+                }
+            } else if rows > 0 {
                 text.push_str(&format!(" · {} rows so far", format_number(rows)));
             }
 
             widgets::muted(ui, &palette, text);
+        } else if let Some(exported) = &tab.exported {
+            widgets::muted(ui, &palette, exported);
         } else if let Some(summary) = &tab.summary {
             let rows = match summary.capped {
                 Some(Capped::RowCap(n)) => format!("{} rows (capped)", format_number(n)),
@@ -542,6 +557,50 @@ fn format_elapsed(elapsed: Duration) -> String {
     } else {
         format!("{}m {:02}s", ms / 60_000, (ms / 1000) % 60)
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Title and text when the chosen file could not be replaced.
+fn other_name_text(file: &str, saved: &str, other: &OtherName) -> (String, String) {
+    (
+        format!("Saved as {}", other.name),
+        format!(
+            "{file} could not be replaced, so it still has its old rows. \
+             The new file is {} in the same folder. It has {saved}.\n\n{}",
+            other.name, other.reason
+        ),
+    )
+}
+
+fn saved_text(rows: u64, bytes: u64) -> String {
+    format!(
+        "{} row{} ({})",
+        format_number(rows as usize),
+        if rows == 1 { "" } else { "s" },
+        format_size(bytes)
+    )
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+
+    // Below what would round up to 1024.
+    while size >= 1023.95 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 pub fn format_number(n: usize) -> String {
@@ -862,6 +921,17 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
             {
                 app.run_request(RunRequest::All);
             }
+
+            if widgets::tool_button(
+                ui,
+                icon::FILE_CSV,
+                "Run to CSV…",
+                "Run the selection, or the statement under the cursor, and save all its rows to a file",
+            )
+            .clicked()
+            {
+                run_to_csv(app);
+            }
         }
 
         if !connected {
@@ -969,7 +1039,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             .min_size(Vec2::new(0.0, 26.0));
 
         if ui
-            .add(apply)
+            .add_enabled(tab.running.is_none(), apply)
             .on_hover_text("Preview the SQL, then run it in one transaction")
             .clicked()
             && let Some(result) = tab.results.first()
@@ -1156,7 +1226,11 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                 ui.add_space(40.0);
                 ui.add(egui::Spinner::new().size(22.0));
                 ui.add_space(8.0);
-                widgets::muted(ui, &palette, "Waiting for the first rows…");
+                let text = match tab.exporting() {
+                    Some(export) => format!("Saving the rows to {}…", export.file),
+                    None => "Waiting for the first rows…".to_owned(),
+                };
+                widgets::muted(ui, &palette, text);
             });
         } else if tab.error.is_none() {
             ui.vertical_centered(|ui| {
@@ -1189,6 +1263,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
             .clone()
             .unwrap_or_else(|| "table_name".to_owned()),
     };
+    let export_blocked = app.export_blocked(index);
     let tab = &mut app.tabs[index];
     let result_index = tab.active_result;
     let editable = result_index == 0;
@@ -1201,6 +1276,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         edit: if editable { tab.edit.as_mut() } else { None },
         engine,
         table_name,
+        export_blocked,
     };
     let actions = grid::show(ui, id, &mut tab.grid, &mut input, &palette);
     let tab_id = tab.id;
@@ -1225,11 +1301,13 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                     app.dialogs.push(Dialog::SaveIncomplete {
                         tab: tab_id,
                         result: result_index,
+                        run: app.tabs[index].source.as_ref().map(|s| s.run_id),
                         missing,
-                        running: app.tabs[index].is_running(),
+                        loading: app.tabs[index].is_loading(),
                     });
                 }
             }
+            grid::GridAction::ExportCsv => export_all_rows(app, tab_id),
         }
     }
 }
@@ -1267,6 +1345,46 @@ fn filter_bar(ui: &mut Ui, app: &mut App, index: usize) -> bool {
     drop.is_some()
 }
 
+fn ask_for_csv(name: &str, title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("CSV", &["csv"])
+        .set_file_name(format!("{name}.csv"))
+        .save_file()
+}
+
+/// Asks for a file, then reads the result again and saves all of its rows.
+fn export_all_rows(app: &mut App, tab_id: u64) {
+    let Some(name) = app.tab_index(tab_id).map(|index| app.tabs[index].title.clone()) else {
+        return;
+    };
+
+    if let Some(path) = ask_for_csv(&name, "Save all rows (runs the query again)") {
+        app.export_all_rows(tab_id, path);
+    }
+}
+
+/// Asks for a file, then runs the current statement and saves its rows.
+fn run_to_csv(app: &mut App) {
+    let Some((sql, first_line)) = app.requested_sql(RunRequest::Current) else {
+        return;
+    };
+
+    if let Some(text) = app.sql_export_blocked(&sql) {
+        app.dialogs.push(Dialog::Notice {
+            title: "This cannot run to a CSV file".into(),
+            text,
+        });
+        return;
+    }
+
+    let name = app.active_tab().map(|tab| tab.title.clone()).unwrap_or_default();
+
+    if let Some(path) = ask_for_csv(&name, "Run the query and save all rows") {
+        app.run_to_file(sql, first_line, path);
+    }
+}
+
 /// Asks where to save the rows that are loaded, and writes them as CSV.
 fn save_csv(app: &mut App, tab: u64, result: usize) {
     let Some(tab) = app.tab_index(tab).map(|index| &app.tabs[index]) else {
@@ -1275,11 +1393,7 @@ fn save_csv(app: &mut App, tab: u64, result: usize) {
     let Some(result) = tab.results.get(result) else {
         return;
     };
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("CSV", &["csv"])
-        .set_file_name(format!("{}.csv", tab.title))
-        .save_file()
-    else {
+    let Some(path) = ask_for_csv(&tab.title, "Save the loaded rows") else {
         return;
     };
 
@@ -1406,6 +1520,15 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(format_size(0), "0 bytes");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_size(96 * 1024 * 1024), "96.0 MB");
+        assert_eq!(saved_text(1, 2048), "1 row (2.0 KB)");
+    }
 
     #[test]
     fn formats_numbers_and_times() {

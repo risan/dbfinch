@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,15 +11,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream};
 use tokio::net::TcpStream;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{AsyncMessage, Client, Row, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, Client, Row, SimpleQueryMessage, SimpleQueryStream};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, TxVerb, check_one_row, is_unreachable_tcp_error,
-    mentions_transaction_control, statement_label, transaction_verb,
+    ExecEvent, ExecOptions, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink, TxVerb, check_one_row,
+    connection_number, export_savepoint, is_unreachable_tcp_error, mentions_transaction_control, settle,
+    statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
+use crate::csv_file::{Cell, CsvOut};
 use crate::result::{Capped, ColKind, ColumnMeta, cut_long, hex_preview};
 use crate::{guard, sqltext};
 
@@ -30,6 +33,8 @@ const DID_NOT_STOP: &str = "The query did not stop in time, so the connection wa
 
 /// SQLSTATE of any command sent to a failed transaction that is still open.
 const FAILED_TRANSACTION: &str = "25P02";
+/// SQLSTATE of a SAVEPOINT outside a transaction.
+const NO_TRANSACTION: &str = "SQLSTATE: 25P01";
 
 pub struct Conn {
     client: Client,
@@ -39,6 +44,7 @@ pub struct Conn {
     tls: Box<Tls>,
     notices: Arc<Mutex<Notices>>,
     in_transaction: bool,
+    number: u64,
 }
 
 const MAX_NOTICES: usize = 1_000;
@@ -160,6 +166,7 @@ impl Conn {
             tls: Box::new(tls),
             notices,
             in_transaction: false,
+            number: connection_number(),
         };
         let version = conn.scalar("SHOW server_version").await?.unwrap_or_default();
         let short = version.split_whitespace().next().unwrap_or("").to_owned();
@@ -168,6 +175,10 @@ impl Conn {
 
     pub fn in_transaction(&self) -> bool {
         self.in_transaction
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     /// This client never reopens its connection by itself.
@@ -463,35 +474,7 @@ impl Conn {
         sink: &mut Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<Ended> {
-        // Prepare first: it gives the column types without running anything.
-        if cancel.is_cancelled() {
-            return Err(DbError::cancelled());
-        }
-
-        let prepared = {
-            let prepare = self.client.prepare(text);
-            tokio::pin!(prepare);
-
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    // It can be waiting for a lock. Until the server answers,
-                    // every later command would wait behind it.
-                    self.cancel_on_server().await;
-
-                    return Err(match tokio::time::timeout(DRAIN_TIMEOUT, prepare).await {
-                        Ok(Err(error)) if self.client.is_closed() => to_error(error, Some(text)),
-                        Ok(_) => DbError::cancelled(),
-                        Err(_) => DbError::lost(DID_NOT_STOP),
-                    });
-                }
-                prepared = &mut prepare => prepared.map_err(|e| to_error(e, Some(text)))?,
-            }
-        };
-
-        let types: Vec<Type> = prepared.columns().iter().map(|c| c.type_().clone()).collect();
-        drop(prepared);
-
+        let types = self.column_types(text, cancel).await?;
         let stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DbError::cancelled()),
@@ -609,28 +592,7 @@ impl Conn {
         if cut_short || interrupted {
             // Stop the server-side query now, then read what is left so the
             // cancel cannot reach a later statement.
-            self.cancel_on_server().await;
-            let drain = async {
-                while let Some(message) = stream.next().await {
-                    if let Err(error) = message {
-                        let error = to_error(error, Some(text));
-                        if error.lost {
-                            return Err(error);
-                        }
-
-                        break;
-                    }
-                }
-
-                Ok(())
-            };
-
-            match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
-                Ok(drained) => drained?,
-                Err(_) => {
-                    return Err(DbError::lost(DID_NOT_STOP));
-                }
-            }
+            self.stop(stream.as_mut()).await?;
         }
 
         if interrupted {
@@ -647,6 +609,155 @@ impl Conn {
             (None, None, Some(capped)) if !runs_on => Ok(Ended::Stopped(capped)),
             (None, None, _) => Ok(Ended::Complete),
         }
+    }
+
+    /// Prepares the statement, which gives its column types without running it.
+    async fn column_types(&self, text: &str, cancel: &CancellationToken) -> DbResult<Vec<Type>> {
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        let prepare = self.client.prepare(text);
+        tokio::pin!(prepare);
+
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // It can be waiting for a lock. Until the server answers,
+                // every later command would wait behind it.
+                self.cancel_on_server().await;
+
+                return Err(match tokio::time::timeout(DRAIN_TIMEOUT, prepare).await {
+                    Ok(Err(error)) if self.client.is_closed() => to_error(error, Some(text)),
+                    Ok(_) => DbError::cancelled(),
+                    Err(_) => DbError::lost(DID_NOT_STOP),
+                });
+            }
+            prepared = &mut prepare => prepared.map_err(|e| to_error(e, Some(text)))?,
+        };
+
+        Ok(prepared.columns().iter().map(|c| c.type_().clone()).collect())
+    }
+
+    /// Stops the running query and reads what is left of it.
+    async fn stop(&self, mut stream: Pin<&mut SimpleQueryStream>) -> DbResult<()> {
+        self.cancel_on_server().await;
+        let drain = async {
+            while let Some(message) = stream.next().await {
+                if let Err(error) = message {
+                    let error = to_error(error, None);
+                    return if error.lost { Err(error) } else { Ok(()) };
+                }
+            }
+
+            Ok(())
+        };
+
+        tokio::time::timeout(DRAIN_TIMEOUT, drain)
+            .await
+            .unwrap_or_else(|_| Err(DbError::lost(DID_NOT_STOP)))
+    }
+
+    pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        // The server knows whether a transaction is open: only then does it
+        // accept a savepoint.
+        let savepoint = export_savepoint();
+        let inside = match settle(self.simple(&format!("SAVEPOINT {savepoint}")), cancel).await {
+            Ok(()) => true,
+            Err(error) if error.message.contains(NO_TRANSACTION) => false,
+            Err(error) => return Err(error),
+        };
+        self.in_transaction = inside;
+
+        let undo = if inside {
+            format!("ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint}")
+        } else {
+            settle(self.simple("BEGIN READ ONLY"), cancel).await?;
+            "ROLLBACK".to_owned()
+        };
+
+        // They last until the rollback.
+        let settings = "SET LOCAL transaction_read_only = on; SET LOCAL bytea_output = 'hex'; \
+                        SET LOCAL client_encoding = 'UTF8'";
+        let outcome = match settle(self.simple(settings), cancel).await {
+            Ok(()) => self.export_rows(sql, inside, out, cancel).await,
+            Err(error) => Err(error),
+        };
+        *self.notices.lock().unwrap() = Notices::default();
+
+        if self.client.is_closed() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return Err(DbError {
+                lost: true,
+                ..outcome.err().unwrap_or_else(|| DbError::lost("Connection closed."))
+            });
+        }
+
+        settle(self.simple(&undo), cancel).await.map_err(|error| {
+            DbError::lost(format!(
+                "The connection was closed, because the export could not be undone: {}",
+                error.message
+            ))
+        })?;
+        outcome
+    }
+
+    async fn export_rows(
+        &self,
+        sql: &str,
+        in_transaction: bool,
+        out: &mut CsvOut,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        let types = self.column_types(sql, cancel).await?;
+        let stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DbError::cancelled()),
+            stream = self.client.simple_query_raw(sql) => stream.map_err(|e| to_error(e, Some(sql)))?,
+        };
+        let mut stream = Box::pin(stream);
+        let mut kinds: Vec<ColKind> = Vec::new();
+
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                message = stream.next() => message,
+                _ = out.writer_failed() => if out.read_on(in_transaction) { continue } else { break },
+            };
+
+            let written = match message {
+                Some(Ok(_)) if out.failure().is_some() => Ok(()),
+                None if out.failure().is_some() => return Err(DbError::cancelled()),
+                None if out.started() => return Ok(()),
+                None => return Err(DbError::new(NO_COLUMNS)),
+                Some(Ok(SimpleQueryMessage::RowDescription(_))) if out.started() => Err(out.fail(ONE_RESULT)),
+                Some(Ok(SimpleQueryMessage::RowDescription(columns))) if columns.is_empty() => {
+                    Err(out.fail(NO_COLUMNS))
+                }
+                Some(Ok(SimpleQueryMessage::RowDescription(columns))) => {
+                    kinds = types.iter().map(|ty| column_meta("", ty).kind).collect();
+                    kinds.resize(columns.len(), ColKind::Text);
+                    out.start(columns.iter().map(|c| c.name()));
+                    Ok(())
+                }
+                Some(Ok(SimpleQueryMessage::Row(row))) => {
+                    out.row(cancel, |i| match row.try_get(i) {
+                        Ok(value) => Ok(value.map(|v| full_text(v, kinds[i]))),
+                        Err(_) => Err("this text is not UTF-8.".to_owned()),
+                    })
+                    .await
+                }
+                Some(Ok(_)) => Ok(()),
+                Some(Err(error)) => return Err(to_error(error, Some(sql))),
+            };
+
+            if written.is_err() && !out.read_on(in_transaction) {
+                break;
+            }
+        }
+
+        self.stop(stream.as_mut()).await?;
+        Err(DbError::cancelled())
     }
 
     fn forward_notices(&mut self, sink: &mut Sink<'_>) {
@@ -900,6 +1011,15 @@ fn column_meta(name: &str, ty: &Type) -> ColumnMeta {
         name: name.to_owned(),
         type_name: ty.name().to_owned(),
         kind,
+    }
+}
+
+/// Text of a value for a file, uncut. Needs `bytea_output = 'hex'`.
+fn full_text(value: &str, kind: ColKind) -> Cell<'_> {
+    match (kind, value.strip_prefix("\\x")) {
+        (ColKind::Bool, _) => Cell::Text(cell_text(value, kind)),
+        (ColKind::Binary, Some(hex)) => Cell::Hex(hex),
+        _ => value.into(),
     }
 }
 

@@ -40,6 +40,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Browse** databases, schemas, tables, views and columns. Sort and filter a table from its header and cells.
 - **Query** in tabs, with highlighting, completion and a searchable history.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
+- **Export every row** of a query to a CSV file of any size, with progress and Cancel.
 - **Copy or save** results as CSV, or copy them as TSV, JSON or `INSERT` statements.
 - **Stay safe.** Connections tagged **Prod** start read-only, and every write asks first.
 
@@ -84,7 +85,7 @@ cargo build --release --locked
 .\target\release\dbfinch.exe
 ```
 
-The SQL Server driver in [vendor/tiberius](vendor/tiberius/DBFINCH.md) is a copy of [tiberius](https://github.com/prisma/tiberius) with two small fixes: stopping a query keeps the connection, its temp tables and its open transaction, and large `money` values are exact. `cargo install dbfinch` builds with the original driver and does not have these fixes, so build from this repository instead.
+The SQL Server driver in [vendor/tiberius](vendor/tiberius/DBFINCH.md) is a copy of [tiberius](https://github.com/prisma/tiberius) with two small fixes: stopping a query keeps the connection, its temp tables and its open transaction, and large `money` values are exact. `cargo install dbfinch` builds with the original driver and does not have these fixes, and it stops with an error when it saves every row of a query that has a `money` value too large to be exact. Build from this repository instead.
 
 See [AGENTS.md](AGENTS.md) for tests and how the code is laid out. Found a problem? [Open an issue](https://github.com/risan/dbfinch/issues).
 

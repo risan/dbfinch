@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+**New**
+
+- Save every row of a result as a CSV file, with no row or memory limit and no shortened values. Right-click a result and choose **Export all rows to CSV…**. DBFinch runs the query again and writes the rows as they arrive, while your loaded rows and edits stay.
+- **Run to CSV…** in the toolbar runs the current query straight to a file, without loading the rows first.
+- You can cancel an export at any time and work in other tabs meanwhile. The file appears only when it is complete.
+- Only a single query that reads can be exported. It runs a second time, and what its functions change in a transaction is undone. Your open transaction, temp tables and settings stay as they are, except that on SQL Server with `XACT_ABORT ON` a cancel rolls the transaction back, as it does for every query.
+
 **Fixed**
 
 - Saving a CSV file can no longer damage the file it replaces. The old file stays until the new one is complete, also when the disk is full or the file is open in Excel. The new file keeps the permissions of the old one, and closing the window waits for it.
@@ -9,7 +16,7 @@
 - SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.
 - SQL Server: cancelling a query that returns many rows is much faster.
 - SQL Server: `money` and `smallmoney` values are exact. Large amounts used to be rounded. They now show four decimals, such as `12.3400`.
-- SQL Server: cancelling keeps the session and its open transaction in two more cases: while a large value arrives over a slow connection, and in a batch that runs many statements.
+- SQL Server: cancelling keeps the session and its open transaction in three more cases: while a large value arrives over a slow connection, in a batch that runs many statements, and when the query has returned some rows and is still looking for more.
 - PostgreSQL: cancelling a query that waits for a locked table stops it on the server, so the next statement runs right away.
 - PostgreSQL: after a result reached the row limit, or a query was cancelled, the next statement could fail with "canceling statement due to user request". It no longer does.
 - PostgreSQL: a write with `RETURNING` always runs to its end when it returns more rows than the limit. It used to be stopped, which could undo it.

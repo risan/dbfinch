@@ -547,6 +547,8 @@ mod tests {
     use futures_util::io::{AsyncRead, AsyncWrite};
     use std::io;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::task::{Context as TaskContext, Poll};
 
     // A mock stream that hands out a fixed byte script to `poll_read` (the raw
@@ -859,15 +861,15 @@ mod tests {
         use futures_util::TryStreamExt;
 
         let mut conn = conn_over_messages(&[&[done_token(DONE_COUNT, 0, 1), done_token(DONE_COUNT, 0, 2)].concat()]);
-        let mid_token = conn.mid_token_flag();
+        let read_state = conn.read_state();
         let tokens = TokenStream::new(&mut conn).try_unfold();
-        let mut stream = crate::QueryStream::new(tokens, mid_token.clone());
+        let mut stream = crate::QueryStream::new(tokens, read_state.clone());
 
         // Between tokens there is nothing to finish.
         stream.finish_token().await.unwrap();
-        mid_token.store(true, std::sync::atomic::Ordering::Relaxed);
+        read_state.mid_token.store(true, std::sync::atomic::Ordering::Relaxed);
         stream.finish_token().await.unwrap();
-        assert!(!mid_token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!read_state.mid_token.load(std::sync::atomic::Ordering::Relaxed));
         drop(stream);
 
         let next = TokenStream::new(&mut conn).try_unfold().try_next().await.unwrap();
@@ -875,6 +877,112 @@ mod tests {
             Some(ReceivedToken::Done(done)) => assert_eq!(done.rows(), 2),
             other => panic!("expected the second DONE, got {other:?}"),
         }
+    }
+
+    // Sends `rest` only after it got something, as a server does that waits for
+    // the next row.
+    struct SilentServer {
+        first: MockStream,
+        rest: MockStream,
+        got: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for SilentServer {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.first.pos < this.first.data.len() {
+                Pin::new(&mut this.first).poll_read(cx, buf)
+            } else if this.got.load(Ordering::Relaxed) == 0 {
+                Poll::Pending
+            } else {
+                Pin::new(&mut this.rest).poll_read(cx, buf)
+            }
+        }
+    }
+
+    impl AsyncWrite for SilentServer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.got.fetch_add(buf.len(), Ordering::Relaxed);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_while_the_server_holds_back_the_end_of_a_token() {
+        use futures_util::{FutureExt, TryStreamExt};
+
+        let token = done_token(DONE_COUNT, 0, 1);
+        let mut first = packet_bytes(&token[..5]);
+        first[1] = 0; // not the end of the message
+        let attention = done_token(DONE_ATTN, 0, 0);
+        let next = packet_bytes(&done_token(DONE_COUNT, 0, 77));
+        let answers = [
+            // The token is finished, and the cancel confirmed after it.
+            packet_bytes(&[&token[5..], &attention[..]].concat()),
+            // The same in a message of its own.
+            [packet_bytes(&token[5..]), packet_bytes(&attention)].concat(),
+            // The token is cut off.
+            [packet_bytes(&token[5..7]), packet_bytes(&attention)].concat(),
+            [packet_bytes(&[]), packet_bytes(&attention)].concat(),
+        ];
+
+        for answer in answers {
+            let got = Arc::new(AtomicUsize::new(0));
+            let server = SilentServer {
+                first: MockStream::new(first.clone()),
+                rest: MockStream::new([answer, next.clone()].concat()),
+                got: got.clone(),
+            };
+            let mut conn = Connection::test_over(server, false);
+            let read_state = conn.read_state();
+            let tokens = TokenStream::new(&mut conn).try_unfold();
+            let mut stream = crate::QueryStream::new(tokens, read_state);
+            assert!(stream.try_next().now_or_never().is_none());
+            assert!(stream.finish_token().now_or_never().is_none());
+            stream.cancel_while_waiting();
+            // Fails if the token was cut off, which does not matter here.
+            let _ = stream.finish_token().now_or_never().expect("an answer");
+            drop(stream);
+
+            let done = conn.cancel_request().now_or_never().expect("no wait");
+            assert!(done.expect("confirmed").is_attention());
+            conn.expect_next_message();
+            let done = TokenStream::new(&mut conn).flush_done().await.unwrap();
+            assert_eq!(done.rows(), 77);
+            assert_eq!(got.load(Ordering::Relaxed), 8, "one packet header");
+
+            // The next cancel is sent again.
+            conn.cancel_request().await.expect_err("nothing left to read");
+            assert_eq!(got.load(Ordering::Relaxed), 16);
+        }
+
+        // Asked for, but there was nothing to wait for.
+        let got = Arc::new(AtomicUsize::new(0));
+        let server = SilentServer {
+            first: MockStream::new(Vec::new()),
+            rest: MockStream::new(packet_bytes(&attention)),
+            got: got.clone(),
+        };
+        let mut conn = Connection::test_over(server, false);
+        conn.read_state().cancel.store(true, Ordering::Relaxed);
+        conn.cancel_request().await.expect("confirmed");
+        assert_eq!(got.load(Ordering::Relaxed), 8);
     }
 
     // --- (b) get_env_change packet-size bound ------------------------------

@@ -7,11 +7,13 @@ pub mod pg;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Connection, Engine};
+use crate::csv_file::{CsvError, CsvOut, OtherName, Progress};
 use crate::result::{Capped, ColumnMeta, ResultTable};
 use crate::sqltext::strip_leading_comments;
 
@@ -116,6 +118,36 @@ impl std::fmt::Display for DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 const CANCELLED: &str = "Cancelled.";
+const NO_COLUMNS: &str = "The query returned no columns, so there is nothing to save.";
+const ONE_RESULT: &str = "The query returned more than one result. Only one can be saved to a file.";
+
+/// Gives every connection to a server its own number.
+fn connection_number() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The savepoint around an export. MySQL replaces an older savepoint of the
+/// same name, so this one must never be the user's.
+fn export_savepoint() -> String {
+    format!("dbfinch_export_{}", crate::config::new_id())
+}
+
+/// Waits for a short command around an export. A cancel does not cut it off at
+/// once, because the session would be lost with it.
+async fn settle<T>(work: impl Future<Output = DbResult<T>>, cancel: &CancellationToken) -> DbResult<T> {
+    const AFTER_CANCEL: Duration = Duration::from_secs(5);
+    let give_up = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(AFTER_CANCEL).await;
+    };
+
+    tokio::select! {
+        biased;
+        done = work => done,
+        () = give_up => Err(DbError::lost("The server did not answer, so the connection was closed.")),
+    }
+}
 
 /// Streamed results of one run.
 #[derive(Debug)]
@@ -174,6 +206,30 @@ pub struct ColumnInfo {
 pub struct ParamStatement {
     pub sql: String,
     pub params: Vec<Option<String>>,
+}
+
+/// A finished CSV file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exported {
+    pub rows: u64,
+    pub bytes: u64,
+    /// Set when the chosen file could not be replaced.
+    pub other: Option<OtherName>,
+}
+
+/// What to tell the user: first what went wrong with the file, then with the
+/// query.
+fn file_error(file: CsvError, query: Option<DbError>) -> DbError {
+    match (file, query) {
+        (CsvError::Cancelled, None) => DbError::cancelled(),
+        (CsvError::Cancelled, Some(query)) => query,
+        (CsvError::Failed(file), None) => DbError::new(file),
+        (CsvError::Failed(file), Some(query)) if query.is_cancelled() => DbError::new(file),
+        (CsvError::Failed(file), Some(query)) => DbError {
+            message: format!("{file}\n{}", query.message),
+            ..query
+        },
+    }
 }
 
 pub enum DbClient {
@@ -236,6 +292,59 @@ impl DbClient {
             DbClient::SqlServer(c) => c.execute(sql, options, sink, cancel).await,
             DbClient::Postgres(c) => c.execute(sql, options, sink, cancel).await,
             DbClient::MySql(c) => c.execute(sql, options, sink, cancel).await,
+        }
+    }
+
+    /// Runs one query and writes every row to `out`, whatever limits the
+    /// session has. It undoes everything that the query may have changed in a
+    /// transaction, and keeps the user's own transaction. An error also means
+    /// that `out` has failed; `CsvOut::failure` tells the two apart.
+    pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        match self {
+            DbClient::SqlServer(c) => c.export(sql, out, cancel).await,
+            DbClient::Postgres(c) => c.export(sql, out, cancel).await,
+            DbClient::MySql(c) => c.export(sql, out, cancel).await,
+        }
+    }
+
+    /// Runs one query and saves its rows as a CSV file, which appears only when
+    /// it is complete. Returns what happened to the query and to the file.
+    pub async fn export_to_file(
+        &mut self,
+        sql: &str,
+        target: PathBuf,
+        cancel: &CancellationToken,
+        report: impl FnMut(Progress) + Send + 'static,
+    ) -> (DbResult<()>, DbResult<Exported>) {
+        let mut out = match CsvOut::open(target, cancel, report).await {
+            Ok(out) => out,
+            Err(error) => return (Ok(()), Err(file_error(error, None))),
+        };
+
+        match self.export(sql, &mut out, cancel).await {
+            Ok(()) => {
+                let saved = out.publish(cancel).await;
+                let exported = saved.map(|(progress, other)| Exported {
+                    rows: progress.rows,
+                    bytes: progress.bytes,
+                    other,
+                });
+                (Ok(()), exported.map_err(|error| file_error(error, None)))
+            }
+            Err(error) => {
+                let discarded = out.discard().await;
+                (Err(error.clone()), Err(file_error(discarded, Some(error))))
+            }
+        }
+    }
+
+    /// Another number means another connection, without the temporary tables
+    /// and settings of the old one.
+    pub fn connection_number(&self) -> u64 {
+        match self {
+            DbClient::SqlServer(c) => c.number(),
+            DbClient::Postgres(c) => c.number(),
+            DbClient::MySql(c) => c.number(),
         }
     }
 

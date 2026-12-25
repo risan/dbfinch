@@ -3,16 +3,19 @@
 //! after each event, so the UI never polls.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::csv_file::Progress;
 use crate::db::{
-    ColumnInfo, ConnectRequest, DbClient, DbError, DbObject, DbResult, ExecEvent, ExecOptions, ParamStatement,
-    ServerInfo,
+    ColumnInfo, ConnectRequest, DbClient, DbError, DbObject, DbResult, ExecEvent, ExecOptions, Exported,
+    ParamStatement, ServerInfo,
 };
+use crate::guard;
 
 pub type SessionId = u64;
 
@@ -59,6 +62,15 @@ pub enum Command {
         options: ExecOptions,
         /// Open a transaction first if none is open (Manual mode).
         manual: bool,
+    },
+    /// Runs a query that only reads, and saves all its rows as a CSV file.
+    Export {
+        session: SessionId,
+        run_id: u64,
+        sql: String,
+        target: PathBuf,
+        /// Refuse on any other connection than this one.
+        connection: Option<u64>,
     },
     Cancel {
         session: SessionId,
@@ -120,6 +132,22 @@ pub enum Event {
         result: Result<(), DbError>,
         elapsed: Duration,
         in_transaction: bool,
+        /// The number of the connection it ran on, once it had one.
+        connection: Option<u64>,
+    },
+    ExportProgress {
+        session: SessionId,
+        run_id: u64,
+        progress: Progress,
+    },
+    ExportFinished {
+        session: SessionId,
+        run_id: u64,
+        result: Result<Exported, DbError>,
+        elapsed: Duration,
+        in_transaction: bool,
+        /// The server rolled back the transaction that was open.
+        transaction_lost: bool,
     },
     TransactionEnded {
         session: SessionId,
@@ -238,6 +266,13 @@ enum SessionCommand {
         manual: bool,
         token: CancellationToken,
     },
+    Export {
+        run_id: u64,
+        sql: String,
+        target: PathBuf,
+        connection: Option<u64>,
+        token: CancellationToken,
+    },
     EndTransaction(TxAction),
     LoadDatabases,
     LoadSchemas,
@@ -325,6 +360,25 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
                     });
                 }
             }
+            Command::Export {
+                session,
+                run_id,
+                sql,
+                target,
+                connection,
+            } => {
+                if let Some(handle) = sessions.get_mut(&session) {
+                    let token = handle.closed.child_token();
+                    handle.latest_run = Some(token.clone());
+                    let _ = handle.commands.send(SessionCommand::Export {
+                        run_id,
+                        sql,
+                        target,
+                        connection,
+                        token,
+                    });
+                }
+            }
             Command::EndTransaction { session, action } => {
                 forward(&sessions, session, SessionCommand::EndTransaction(action))
             }
@@ -362,6 +416,8 @@ struct Session {
     /// The connection dropped while a transaction was open; told to the UI
     /// with the next reconnect.
     transaction_lost: bool,
+    /// The number of the connection that the last run used.
+    run_connection: Option<u64>,
     outbox: Outbox,
 }
 
@@ -458,6 +514,7 @@ async fn session_task(
         last_used: Instant::now(),
         in_transaction: false,
         transaction_lost: false,
+        run_connection: None,
         outbox: outbox.clone(),
     };
 
@@ -493,6 +550,7 @@ async fn session_task(
                 token,
             } => {
                 let started = Instant::now();
+                session.run_connection = None;
 
                 let result = run_batch(&mut session, run_id, &sql, &options, manual, &token).await;
                 session.check(&result);
@@ -520,6 +578,36 @@ async fn session_task(
                     result,
                     elapsed: started.elapsed(),
                     in_transaction: session.in_transaction,
+                    connection: session.run_connection,
+                });
+            }
+            SessionCommand::Export {
+                run_id,
+                sql,
+                target,
+                connection,
+                token,
+            } => {
+                let started = Instant::now();
+                let (query, result) = run_export(&mut session, run_id, &sql, target, connection, &token).await;
+                let mut transaction_lost = false;
+
+                if let Some(client) = session.client.as_mut() {
+                    transaction_lost = client.take_lost_transaction();
+                    session.in_transaction = client.in_transaction();
+                }
+
+                let open = session.in_transaction;
+                session.check(&query);
+                transaction_lost |= open && !session.in_transaction;
+
+                outbox.send(Event::ExportFinished {
+                    session: id,
+                    run_id,
+                    result,
+                    elapsed: started.elapsed(),
+                    in_transaction: session.in_transaction,
+                    transaction_lost,
                 });
             }
             SessionCommand::EndTransaction(action) => {
@@ -612,27 +700,7 @@ async fn run_batch(
     let outbox = session.outbox.clone();
 
     if !session.in_transaction {
-        // A ping or reconnect can hang on a dead network: Cancel stops the wait.
-        let prepare = async {
-            session.ensure_alive().await?;
-
-            if manual {
-                session.client()?.begin().await?;
-                session.in_transaction = true;
-            }
-
-            Ok::<_, DbError>(())
-        };
-
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => {
-                // A half-sent ping or BEGIN leaves the connection out of step.
-                session.client = None;
-                return Err(DbError::cancelled());
-            }
-            prepared = prepare => prepared?,
-        }
+        make_ready(session, manual, token).await?;
     }
 
     let mut sink = move |event: ExecEvent| {
@@ -643,8 +711,82 @@ async fn run_batch(
         });
     };
 
+    session.run_connection = session.client.as_ref().map(DbClient::connection_number);
     session.client()?.execute(sql, options, &mut sink, token).await
 }
+
+/// Makes sure that the connection works, and opens a transaction if asked.
+async fn make_ready(session: &mut Session, begin: bool, token: &CancellationToken) -> DbResult<()> {
+    // A ping or reconnect can hang on a dead network: Cancel stops the wait.
+    let prepare = async {
+        session.ensure_alive().await?;
+
+        if begin {
+            session.client()?.begin().await?;
+            session.in_transaction = true;
+        }
+
+        Ok(())
+    };
+
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            // A half-sent ping or BEGIN leaves the connection out of step.
+            session.client = None;
+            Err(DbError::cancelled())
+        }
+        prepared = prepare => prepared,
+    }
+}
+
+/// Returns what happened to the query, for the state of the session, and to
+/// the file, for the user. It never runs the query a second time by itself.
+async fn run_export(
+    session: &mut Session,
+    run_id: u64,
+    sql: &str,
+    target: PathBuf,
+    connection: Option<u64>,
+    token: &CancellationToken,
+) -> (DbResult<()>, DbResult<Exported>) {
+    if token.is_cancelled() {
+        return (Ok(()), Err(DbError::cancelled()));
+    }
+
+    if let Err(reason) = guard::check_export(session.request.connection.engine, sql) {
+        return (Ok(()), Err(DbError::new(reason)));
+    }
+
+    if !session.in_transaction
+        && let Err(error) = make_ready(session, false, token).await
+    {
+        return (Err(error.clone()), Err(error));
+    }
+
+    let id = session.id;
+    let outbox = session.outbox.clone();
+    let client = match session.client() {
+        Ok(client) => client,
+        Err(error) => return (Err(error.clone()), Err(error)),
+    };
+
+    if connection.is_some_and(|number| number != client.connection_number()) {
+        return (Ok(()), Err(DbError::new(OTHER_CONNECTION)));
+    }
+
+    let report = move |progress| {
+        outbox.send(Event::ExportProgress {
+            session: id,
+            run_id,
+            progress,
+        });
+    };
+    client.export_to_file(sql, target, token, report).await
+}
+
+const OTHER_CONNECTION: &str = "The connection was replaced since this query ran, so its temporary tables and \
+                                settings are gone. Run the query again, then export.";
 
 /// Checks the ports now and every few seconds; sleeps while there are none.
 async fn probe_loop(mut probes: watch::Receiver<Vec<Probe>>, outbox: Outbox) {
@@ -733,6 +875,7 @@ mod tests {
             last_used: Instant::now(),
             in_transaction: true,
             transaction_lost: false,
+            run_connection: None,
             outbox: Outbox {
                 events,
                 repaint: Arc::new(|| {}),

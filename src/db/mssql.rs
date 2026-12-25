@@ -20,10 +20,11 @@ use tokio_util::sync::CancellationToken;
 use super::mssql_messages::MessageCapture;
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, check_one_row, is_unreachable_tcp_error,
-    mentions_transaction_control, statement_label,
+    ExecEvent, ExecOptions, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink, check_one_row, connection_number,
+    is_unreachable_tcp_error, mentions_transaction_control, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
+use crate::csv_file::{Cell, CsvOut};
 use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
 use crate::sqltext;
 
@@ -94,11 +95,25 @@ async fn while_receiving<T>(
     }
 }
 
+/// Reads to the end of a row that has partly arrived, because the driver can
+/// stop a query only between rows. `cancel_query` must follow.
+async fn finish_row(stream: &mut tiberius::QueryStream<'_>, received: &AtomicU64) {
+    let finished = while_receiving(stream.finish_token(), received, ROW_TIMEOUT, STOP_LIMIT).await;
+
+    if finished.is_none() {
+        // The server sends the end of this row with the next ones, and it may
+        // look for those for a long time.
+        stream.cancel_while_waiting();
+        while_receiving(stream.finish_token(), received, ATTENTION_TIMEOUT, STOP_LIMIT).await;
+    }
+}
+
 /// `cargo install` builds with the original driver, which cannot tell whether a
-/// row has partly arrived. The patched driver's own `finish_token` comes first.
+/// row has partly arrived. The patched driver's own methods come first.
 #[allow(dead_code)]
 trait FinishToken {
     async fn finish_token(&mut self);
+    fn cancel_while_waiting(&mut self) {}
 }
 
 impl FinishToken for tiberius::QueryStream<'_> {
@@ -118,6 +133,7 @@ pub struct Conn {
     request: ConnectRequest,
     in_transaction: bool,
     lost_transaction: bool,
+    number: u64,
 }
 
 impl Conn {
@@ -129,6 +145,7 @@ impl Conn {
             request: request.clone(),
             in_transaction: false,
             lost_transaction: false,
+            number: connection_number(),
         };
         let product = conn.product().await?;
         Ok((conn, product))
@@ -172,6 +189,10 @@ impl Conn {
 
     pub async fn close(self) {
         let _ = self.client.close().await;
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -235,7 +256,10 @@ impl Conn {
 
     /// After an interrupted read the stream can be out of step; start over.
     async fn reconnect(&mut self) -> DbResult<()> {
-        (self.client, self.received) = open(&self.request).await?;
+        (self.client, self.received) = tokio::time::timeout(self.request.timeout, open(&self.request))
+            .await
+            .map_err(|_| DbError::lost("Timed out while reconnecting."))??;
+        self.number = connection_number();
         // The server rolls back what the old connection had open.
         self.lost_transaction |= self.in_transaction;
         self.in_transaction = false;
@@ -403,8 +427,7 @@ impl Conn {
                 let item = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        // The driver can stop a query only between rows.
-                        while_receiving(stream.finish_token(), &self.received, ROW_TIMEOUT, STOP_LIMIT).await;
+                        finish_row(&mut stream, &self.received).await;
 
                         interrupted = true;
                         break;
@@ -468,6 +491,145 @@ impl Conn {
 
         match failure {
             Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a transaction is open, and whether the driver reads `money`
+    /// exactly. The original one reads it as a float.
+    async fn session_state(&mut self) -> DbResult<(bool, bool)> {
+        let row = self
+            .client
+            .simple_query("SELECT @@TRANCOUNT, CAST(0 AS money)")
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+        let state = |row: tiberius::Row| {
+            let count: i32 = row.get(0)?;
+            let (_, money) = row.cells().nth(1)?;
+            Some((count > 0, matches!(money, ColumnData::Numeric(_))))
+        };
+        row.and_then(state)
+            .ok_or_else(|| DbError::new("The server did not say whether a transaction is open."))
+    }
+
+    pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        // `GO` is not SQL: the server must not see it.
+        let batches = sqltext::split_go_batches(sql);
+        let [batch] = batches.as_slice() else {
+            return Err(DbError::new(ONE_RESULT));
+        };
+        let first_line = sqltext::line_of(sql, batch.start);
+        let sql = &sql[batch.clone()];
+
+        let (open, exact_money) = settle(self.session_state(), cancel).await?;
+        self.in_transaction = open;
+        let number = self.number;
+
+        // sp_executesql, which `query` uses, puts the settings back when it
+        // returns. All on the first line, so that line numbers stay right.
+        let implicit = if self.in_transaction {
+            ""
+        } else {
+            "SET IMPLICIT_TRANSACTIONS OFF; "
+        };
+        let text = format!("SET ROWCOUNT 0; SET TEXTSIZE -1; {implicit}{sql}");
+        let outcome = self
+            .export_rows(&text, exact_money, out, cancel)
+            .await
+            .map_err(|error| error.with_line_offset(first_line));
+
+        // A new connection has no transaction: `reconnect` took note of that.
+        if self.number != number || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        // With XACT_ABORT on, a query that was stopped or failed ended it.
+        let (left, _) = settle(self.session_state(), cancel)
+            .await
+            .map_err(|error| DbError { lost: true, ..error })?;
+        self.lost_transaction |= open && !left;
+        self.in_transaction = left;
+        outcome
+    }
+
+    async fn export_rows(
+        &mut self,
+        text: &str,
+        exact_money: bool,
+        out: &mut CsvOut,
+        cancel: &CancellationToken,
+    ) -> DbResult<()> {
+        let in_transaction = self.in_transaction;
+        let mut stopped = false;
+        let mut failure = None;
+
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        'read: {
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                stream = self.client.query(text, &[]) => Some(stream),
+            };
+            let Some(stream) = stream else {
+                stopped = true;
+                break 'read;
+            };
+            let mut stream = stream.map_err(to_error)?;
+
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    item = stream.try_next() => Some(item),
+                    _ = out.writer_failed() => if out.read_on(in_transaction) { continue } else { None },
+                };
+                let Some(item) = item else {
+                    finish_row(&mut stream, &self.received).await;
+                    stopped = true;
+                    break;
+                };
+
+                let written = match item {
+                    Ok(None) => break,
+                    Ok(Some(_)) if out.failure().is_some() => Ok(()),
+                    Ok(Some(QueryItem::Metadata(_))) if out.started() => Err(out.fail(ONE_RESULT)),
+                    Ok(Some(QueryItem::Metadata(meta))) => {
+                        out.start(meta.columns().iter().map(|c| c.name()));
+                        Ok(())
+                    }
+                    Ok(Some(QueryItem::Row(row))) => {
+                        let cells: Vec<_> = row.cells().collect();
+                        out.row(cancel, |i| file_text(cells[i].0.column_type(), cells[i].1, exact_money))
+                            .await
+                    }
+                    Err(error) => {
+                        failure = Some(to_error(error));
+                        break;
+                    }
+                };
+
+                if written.is_err() && !out.read_on(in_transaction) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if stopped {
+            self.stop_running(in_transaction).await?;
+            return Err(DbError::cancelled());
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None if out.failure().is_some() => Err(DbError::cancelled()),
+            None if !out.started() => Err(DbError::new(NO_COLUMNS)),
             None => Ok(()),
         }
     }
@@ -921,6 +1083,47 @@ pub fn cell_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
     }
 }
 
+/// A value for a file: uncut, and never a wrong or missing one.
+fn file_text<'a>(
+    column: ColumnType,
+    data: &'a ColumnData<'static>,
+    exact_money: bool,
+) -> Result<Option<Cell<'a>>, String> {
+    /// 2^39. From here on, floats are more than 0.0001 apart.
+    const EXACT_MONEY: f64 = 549_755_813_888.0;
+
+    match data {
+        ColumnData::Binary(Some(bytes)) => return Ok(Some(Cell::Bytes(bytes))),
+        // In a `sql_variant`, it can be money too.
+        ColumnData::F64(Some(amount))
+            if !exact_money
+                && matches!(column, ColumnType::Money | ColumnType::Money4 | ColumnType::SSVariant)
+                && amount.abs() >= EXACT_MONEY =>
+        {
+            return Err("this build cannot read such a large money value exactly. Cast it to decimal(19, 4).".into());
+        }
+        _ => {}
+    }
+
+    let text = full_text(data);
+    let unreadable = text.is_none()
+        && matches!(
+            data,
+            ColumnData::DateTime(Some(_))
+                | ColumnData::SmallDateTime(Some(_))
+                | ColumnData::DateTime2(Some(_))
+                | ColumnData::Date(Some(_))
+                | ColumnData::Time(Some(_))
+                | ColumnData::DateTimeOffset(Some(_))
+        );
+
+    if unreadable {
+        return Err("this date or time cannot be read.".into());
+    }
+
+    Ok(text.map(Cell::Text))
+}
+
 /// Display text for one cell, uncut.
 pub fn full_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
     let owned = |text: String| Some(Cow::Owned(text));
@@ -1015,6 +1218,40 @@ pub(crate) fn to_error(error: tiberius::error::Error) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_that_was_rounded_is_refused() {
+        let text = |column, amount: f64, exact| match file_text(column, &ColumnData::F64(Some(amount)), exact) {
+            Ok(Some(Cell::Text(text))) => Some(text.into_owned()),
+            Ok(_) => panic!("no text"),
+            Err(_) => None,
+        };
+        // As the original driver reads it.
+        let money = |units: i64| units as f64 / 1e4;
+        let last = 5_497_558_138_879_999;
+
+        for column in [ColumnType::Money, ColumnType::SSVariant] {
+            assert_eq!(text(column, money(last), false).unwrap(), "549755813887.9999");
+            assert_eq!(text(column, money(-last), false).unwrap(), "-549755813887.9999");
+            assert_eq!(text(column, money(last + 1), false), None);
+            assert_eq!(text(column, money(-last - 1), false), None);
+        }
+
+        assert_eq!(money(6_000_000_000_000_002), money(6_000_000_000_000_003), "why");
+        // A real float, with a driver that reads money exactly.
+        assert_eq!(text(ColumnType::SSVariant, 6e11, true).unwrap(), "600000000000");
+        assert_eq!(text(ColumnType::Floatn, 6e11, false).unwrap(), "600000000000");
+    }
+
+    #[test]
+    fn a_date_that_cannot_be_read_is_not_left_empty() {
+        let never = ColumnData::Date(Some(tiberius::time::Date::new(u32::MAX >> 8)));
+        assert!(file_text(ColumnType::Daten, &never, true).is_err());
+        assert!(matches!(
+            file_text(ColumnType::Daten, &ColumnData::Date(None), true),
+            Ok(None)
+        ));
+    }
 
     #[tokio::test]
     async fn waits_only_while_the_server_keeps_sending() {
