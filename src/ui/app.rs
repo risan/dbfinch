@@ -26,6 +26,7 @@ use super::files::{Looking, Opening, Saving, TabFile};
 use super::find_bar::FindBar;
 use super::grid::{GridState, TableEdit};
 use super::widgets::Toasts;
+use super::window_place::WindowPlace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxMode {
@@ -423,6 +424,7 @@ pub struct App {
     /// tabs and in table tabs.
     pub results_height: [Option<f32>; 2],
     pub results_limited: [bool; 2],
+    pub window_place: WindowPlace,
     pub opening: Vec<Opening>,
     pub looking: Looking,
     /// The user quits although some text cannot be stored.
@@ -486,6 +488,7 @@ impl App {
             find: FindBar::default(),
             results_height: [None; 2],
             results_limited: [false; 2],
+            window_place: WindowPlace::default(),
             opening: Vec::new(),
             looking: Looking::default(),
             lose_text: false,

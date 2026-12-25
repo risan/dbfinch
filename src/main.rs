@@ -8,6 +8,7 @@ use dbfinch::config::{APP_ID, APP_NAME, AppDirs};
 use dbfinch::csv_file;
 use dbfinch::theme::{self, Palette};
 use dbfinch::ui::App;
+use dbfinch::ui::window_place::WindowPlace;
 
 fn main() -> eframe::Result {
     let restart = Arc::new(AtomicBool::new(false));
@@ -52,6 +53,7 @@ fn run(restart: Arc<AtomicBool>) -> eframe::Result {
             theme::apply(&cc.egui_ctx, &Palette::dark());
             theme::apply(&cc.egui_ctx, &Palette::light());
             let mut app = App::new(&cc.egui_ctx, dirs);
+            app.window_place = WindowPlace::restored(cc.storage);
             app.updater.restart = restart;
             app.updater.start(app.settings.check_updates);
             if let Some(error) = migration_error {
