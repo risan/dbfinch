@@ -10,21 +10,23 @@ pub mod tree;
 pub mod widgets;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, RichText, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
 use crate::config::EnvTag;
-use crate::export;
 use crate::result::{Capped, is_cut};
 use crate::theme::{self, Palette};
 use crate::update::State as UpdateState;
 use crate::worker::TxAction;
+use crate::{csv_file, export};
 
 pub use app::App;
-use app::{SessionState, TabKind, TxMode};
+use app::{Save, SessionState, TabKind, TxMode};
 use dialogs::{Dialog, SettingsPage};
 use editor::RunRequest;
 
@@ -33,6 +35,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_events();
         self.follow_update(&ctx);
+        self.follow_saves(&ctx);
 
         let dark = ui.visuals().dark_mode;
 
@@ -150,6 +153,64 @@ impl App {
         }
     }
 
+    fn save_file(&mut self, path: PathBuf, text: String, rows: usize) {
+        let repaint = self.repaint.clone();
+        self.saves.push(Save {
+            file: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            rows,
+            result: csv_file::save(path, text, move || repaint()),
+        });
+    }
+
+    /// Reports the files that were written since the last frame.
+    fn follow_saves(&mut self, ctx: &egui::Context) {
+        let mut notices = Vec::new();
+        let toasts = &mut self.toasts;
+        self.saves.retain(|save| {
+            let file = &save.file;
+            let rows = format_number(save.rows);
+            // Only good news may disappear by itself.
+            let (title, text) = match save.result.try_recv() {
+                Ok(Ok(None)) => {
+                    toasts.show(format!("Saved {rows} rows"));
+                    return false;
+                }
+                Ok(Ok(Some(other))) => (
+                    format!("Saved as {}", other.name),
+                    format!(
+                        "{file} could not be replaced, so it still has its old rows. \
+                         The {rows} rows are in {} in the same folder.\n\n{}",
+                        other.name, other.reason
+                    ),
+                ),
+                Ok(Err(error)) => (format!("Could not save {file}"), error),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => (
+                    format!("Could not save {file}"),
+                    "The save stopped unexpectedly.".to_owned(),
+                ),
+            };
+            notices.push(Dialog::Notice { title, text });
+            false
+        });
+        let waiting = self.dialogs.iter().position(|d| matches!(d, Dialog::FinishingSaves));
+
+        if let Some(index) = waiting
+            && self.saves.is_empty()
+        {
+            self.dialogs.remove(index);
+
+            // Stay open to show what went wrong.
+            if notices.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.updater.restart.store(false, Ordering::Relaxed);
+            }
+        }
+
+        self.dialogs.extend(notices);
+    }
+
     /// Closes the window like the user would, so unsaved work is still asked about.
     pub fn restart(&self, ctx: &egui::Context) {
         self.updater.restart.store(true, Ordering::Relaxed);
@@ -161,12 +222,22 @@ impl App {
             return;
         }
 
-        if self.has_unsaved_work() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // First the files: unsaved work is asked about when they are done.
+        let question = if !self.saves.is_empty() {
+            Dialog::FinishingSaves
+        } else if self.has_unsaved_work() {
+            Dialog::Quit
+        } else {
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let asked = self
+            .dialogs
+            .last()
+            .is_some_and(|d| std::mem::discriminant(d) == std::mem::discriminant(&question));
 
-            if !matches!(self.dialogs.last(), Some(Dialog::Quit)) {
-                self.dialogs.push(Dialog::Quit);
-            }
+        if !asked {
+            self.dialogs.push(question);
         }
     }
 
@@ -1212,13 +1283,9 @@ fn save_csv(app: &mut App, tab: u64, result: usize) {
         return;
     };
 
-    // Excel reads a file as UTF-8 only when it starts with this mark.
-    let text = format!("\u{feff}{}\r\n", export::to_csv(&grid::all_rows(&result.table)));
-    let rows = format_number(result.table.row_count());
-    app.toasts.show(match std::fs::write(&path, text) {
-        Ok(()) => format!("Saved {rows} rows"),
-        Err(error) => format!("Could not save the file: {error}"),
-    });
+    let text = export::to_csv_file(&grid::all_rows(&result.table));
+    let rows = result.table.row_count();
+    app.save_file(path, text, rows);
 }
 
 fn messages(ui: &mut Ui, palette: &Palette, messages: &[String]) {

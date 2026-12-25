@@ -2,14 +2,19 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dbfinch::config::{APP_ID, APP_NAME, AppDirs};
+use dbfinch::csv_file;
 use dbfinch::theme::{self, Palette};
 use dbfinch::ui::App;
 
 fn main() -> eframe::Result {
     let restart = Arc::new(AtomicBool::new(false));
     let result = run(restart.clone());
+
+    // Lets an unfinished file be deleted. The window waited for the others.
+    csv_file::wait_for_writers(Duration::from_secs(3));
 
     // Only now are the open tabs and settings saved for the new program to read.
     if restart.load(Ordering::Relaxed)
