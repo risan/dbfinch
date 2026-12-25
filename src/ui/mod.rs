@@ -159,6 +159,11 @@ impl App {
 
         self.guard_close(ctx);
         self.shortcuts(ctx);
+
+        // The grid of a tab in the background is not drawn.
+        let active = self.active;
+        let hidden = self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != active);
+        hidden.for_each(|(_, tab)| tab.finish_cell());
     }
 
     /// A minimized window draws no frames, but its taskbar button can close it.
@@ -270,6 +275,8 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
+
+        self.tabs.iter_mut().for_each(app::Tab::finish_cell);
 
         // First the files: unsaved work is asked about when they are done.
         let question = if !self.allow_close && !self.saves.is_empty() {
@@ -1328,6 +1335,13 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         .connection(&app.tabs[index].connection)
         .is_some_and(|c| c.env == EnvTag::Prod);
     let tab = &mut app.tabs[index];
+    let table = tab.results.first().map(|result| &result.table);
+    // The buttons are drawn before the grid, which has not ended an open cell yet.
+    let finish_cell = |grid: &mut grid::GridState, edit: &mut grid::TableEdit| {
+        if let Some(table) = table {
+            grid.finish_edit(table, Some(edit));
+        }
+    };
 
     let Some(edit) = tab.edit.as_mut() else {
         if let Some(note) = &tab.edit_note {
@@ -1346,6 +1360,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     });
 
     if add.inner.clicked() {
+        finish_cell(&mut tab.grid, edit);
         edit.added.push(BTreeMap::new());
         let rows = tab.results.first().map(|r| r.table.row_count()).unwrap_or(0) + edit.added.len() - 1;
         tab.grid.scroll_to_row(rows);
@@ -1362,6 +1377,8 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         .clicked()
         && let Some(rows) = rows
     {
+        // First, because this can take a new row away and move the others.
+        finish_cell(&mut tab.grid, edit);
         let table_rows = tab.results.first().map(|r| r.table.row_count()).unwrap_or(0);
         edit.toggle_delete(rows, table_rows);
     }
@@ -1381,6 +1398,14 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             .clicked()
             && let Some(result) = tab.results.first()
         {
+            finish_cell(&mut tab.grid, edit);
+            let pending = edit.pending();
+
+            // The open cell took back the only change.
+            if pending == 0 {
+                return;
+            }
+
             let statements = crate::editsql::apply_statements(&edit.target, &edit.row_edits(&result.table));
             let preview = crate::editsql::preview(&statements);
             let tab_id = tab.id;
@@ -1398,6 +1423,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             .on_hover_text("Drop the pending changes")
             .clicked()
         {
+            finish_cell(&mut tab.grid, edit);
             edit.clear();
         }
     } else {

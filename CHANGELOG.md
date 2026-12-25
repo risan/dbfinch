@@ -21,6 +21,7 @@
 
 **Fixed**
 
+- Text in a cell that you are still editing is no longer lost when you click **Run**, a filter or **Show more rows**, switch tabs, or close the tab or the window. **Apply** always shows it in its preview. It could be sent without being shown there.
 - Windows Credential Manager can lose a change without an error, for example a deleted password. DBFinch now checks each change, tries again, and tells you if that did not work.
 - Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
 - The window opens where it was, and as large, when DBFinch was closed while minimized. It used to come back small, in a corner of the screen.

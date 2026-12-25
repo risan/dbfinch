@@ -186,6 +186,14 @@ impl GridState {
     pub fn finish_edit(&mut self, table: &ResultTable, edit: Option<&mut TableEdit>) {
         if let (Some(cell), Some(target)) = (self.editing.take(), edit) {
             let value = (!cell.is_null || !cell.buffer.is_empty()).then_some(cell.buffer);
+            let new_row = cell.row.checked_sub(table.row_count());
+            let values = new_row.and_then(|row| target.added.get(row));
+
+            // Opened and left alone: the column keeps its default.
+            if value.is_none() && values.is_some_and(|values| !values.contains_key(&cell.col)) {
+                return;
+            }
+
             target.set(table, cell.row, cell.col, value);
         }
     }
@@ -1250,7 +1258,7 @@ mod tests {
 
     use crate::db::TableDetail;
     use crate::ui::app::{Detail, TabKind};
-    use crate::ui::test_window::Window;
+    use crate::ui::test_window::{NONE, Window};
 
     /// The tab of `users (id, name)` with one row, whose names are foreign keys.
     fn users(keys: Vec<ForeignKey>) -> Window {
@@ -1326,6 +1334,115 @@ mod tests {
         window.menu_at(window.place("id").center() + vec2(0.0, HEADER_HEIGHT));
         assert!(!window.texts.iter().any(|(text, _)| text.contains("Go to people")));
         assert!(window.texts.iter().any(|(text, _)| text.contains("Go to pairs")));
+    }
+
+    /// The table tab, with `Zoë!` typed into the cell that has `Zoë`.
+    fn typing() -> Window {
+        let mut window = users(Vec::new());
+        window.click_at(window.place("Zoë").center());
+        window.press(NONE, Key::F2);
+        window.press(NONE, Key::End);
+        window.type_text("!");
+        let tab = &window.app.tabs[0];
+        assert!(tab.grid.is_editing() && tab.pending_edits() == 0);
+        while window.commands.try_recv().is_ok() {}
+        window
+    }
+
+    fn change(window: &Window) -> Option<&str> {
+        let edit = window.app.tabs[0].edit.as_ref().unwrap();
+        edit.changes.get(&(0, 1)).and_then(|value| value.as_deref())
+    }
+
+    #[test]
+    fn a_click_in_the_toolbar_keeps_the_open_cell() {
+        let mut window = typing();
+        let run = window.place("  Run").center();
+        window.click_at(run);
+        assert_eq!(change(&window), Some("Zoë!"));
+        assert_eq!(window.app.toasts.last(), Some("Apply or revert your changes first"));
+        assert!(!window.app.tabs[0].is_running() && window.commands.try_recv().is_err());
+
+        // What Apply shows is what it sends.
+        window.app.tabs[0].edit.as_mut().unwrap().clear();
+        let new = BTreeMap::from([(1, Some("new".into()))]);
+        window.app.tabs[0].edit.as_mut().unwrap().added.push(new);
+        window.wait();
+        window.click_at(window.place("Zoë").center());
+        window.press(NONE, Key::F2);
+        window.type_text("?");
+        let apply = window.place("Apply (1)").center();
+        window.click_at(apply);
+        let Some(crate::ui::dialogs::Dialog::ApplyPreview { preview, count, .. }) = window.app.dialogs.last() else {
+            panic!("no preview");
+        };
+        assert!(*count == 2 && preview.contains('?'), "{preview}");
+        assert_eq!(window.app.tabs[0].pending_edits(), 2);
+    }
+
+    #[test]
+    fn revert_and_delete_end_the_open_cell_first() {
+        let mut window = typing();
+        let new = BTreeMap::from([(1, Some("new".into()))]);
+        window.app.tabs[0].edit.as_mut().unwrap().added.push(new);
+        window.wait();
+        let revert = window.place("Revert").center();
+        window.click_at(revert);
+        assert!(!window.app.tabs[0].grid.is_editing());
+        assert_eq!(window.app.tabs[0].pending_edits(), 0);
+
+        // The first of two new rows goes, and its open cell with it.
+        let tab = &mut window.app.tabs[0];
+        let rows = tab.results[0].table.row_count();
+        let edit = tab.edit.as_mut().unwrap();
+        edit.added = vec![
+            BTreeMap::from([(1, Some("new".into()))]),
+            BTreeMap::from([(1, Some("second".into()))]),
+        ];
+        tab.grid.select_for_test(rows, 1);
+        tab.grid.edit_for_test(rows, 1);
+        window.wait();
+        let delete = window.place("Delete row").center();
+        window.click_at(delete);
+        let added = &window.app.tabs[0].edit.as_ref().unwrap().added;
+        assert_eq!(added[..], [BTreeMap::from([(1, Some("second".into()))])]);
+    }
+
+    #[test]
+    fn closing_or_leaving_the_tab_keeps_the_open_cell() {
+        let mut window = typing();
+        window.app.close_tab(0, crate::ui::app::Answered::Nothing);
+        assert!(matches!(
+            window.app.dialogs.last(),
+            Some(crate::ui::dialogs::Dialog::DiscardEdits { count: 1, .. })
+        ));
+
+        let mut window = typing();
+        window.app.activate(1);
+        window.wait();
+        assert_eq!(change(&window), Some("Zoë!"));
+
+        let mut window = typing();
+        assert!(!window.close(), "it asks first");
+        assert_eq!(change(&window), Some("Zoë!"));
+
+        // One that was only opened is no change, also in a new row.
+        let mut window = users(Vec::new());
+        window.click_at(window.place("Zoë").center());
+        let tab = &mut window.app.tabs[0];
+        tab.edit.as_mut().unwrap().added.push(BTreeMap::new());
+        tab.grid.select_for_test(tab.results[0].table.row_count(), 1);
+        window.wait();
+        window.press(NONE, Key::F2);
+        assert!(window.app.tabs[0].grid.is_editing());
+        window.press(NONE, Key::Enter);
+        assert!(!window.app.tabs[0].grid.is_editing());
+        assert_eq!(window.app.tabs[0].pending_edits(), 0);
+        window.click_at(window.place("Zoë").center());
+        window.press(NONE, Key::F2);
+        window.app.activate(1);
+        window.wait();
+        assert_eq!(window.app.tabs[0].pending_edits(), 0);
     }
 
     #[test]

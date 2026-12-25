@@ -1257,9 +1257,11 @@ impl App {
     }
 
     pub fn close_tab(&mut self, index: usize, answered: Answered) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+
+        tab.finish_cell();
 
         if tab.exporting().is_some() {
             self.dialogs.push(Dialog::StopExport { tab: tab.id });
@@ -1322,6 +1324,7 @@ impl App {
 
     /// Closes the other tabs, except those with work that would be lost.
     pub fn close_other_tabs(&mut self, id: u64) {
+        self.tabs.iter_mut().for_each(Tab::finish_cell);
         let others: Vec<u64> = self
             .tabs
             .iter()
@@ -1542,6 +1545,8 @@ impl App {
 
     /// A new run replaces the rows that pending edits belong to.
     fn refuse_with_pending_edits(&mut self, index: usize) -> bool {
+        // A click in the toolbar comes before the grid sees that it lost the focus.
+        self.tabs[index].finish_cell();
         let pending = self.tabs[index].pending_edits() > 0;
 
         if pending {
