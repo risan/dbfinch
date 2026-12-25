@@ -176,6 +176,21 @@ pub struct GridState {
 }
 
 impl GridState {
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn edit_for_test(&mut self, row: usize, col: usize) {
+        self.editing = Some(CellEdit {
+            row,
+            col,
+            buffer: String::new(),
+            is_null: false,
+            focus: false,
+        });
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -230,7 +245,10 @@ pub enum GridAction {
     Sort(Option<(String, bool)>),
     /// Show only the rows that match a condition.
     Filter(String),
+    /// Save the loaded rows.
     SaveCsv,
+    /// Read all rows again and save them.
+    ExportCsv,
 }
 
 pub struct GridInput<'a> {
@@ -241,6 +259,8 @@ pub struct GridInput<'a> {
     pub table_name: String,
     /// Set when the table can be sorted and filtered on the server.
     pub view: Option<&'a TableView>,
+    /// Why all rows of this result cannot be exported now.
+    pub export_blocked: Option<String>,
 }
 
 fn display<'a>(input: &'a GridInput<'_>, row: usize, col: usize) -> Option<&'a str> {
@@ -1027,6 +1047,19 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
         .clicked()
     {
         actions.push(GridAction::SaveCsv);
+        ui.close();
+    }
+
+    let export = ui
+        .add_enabled(
+            input.export_blocked.is_none(),
+            egui::Button::new(format!("{}  Export all rows to CSV…", icon::FILE_CSV)),
+        )
+        .on_hover_text("Runs the query again and saves every row and every full value")
+        .on_disabled_hover_text(input.export_blocked.as_deref().unwrap_or_default());
+
+    if export.clicked() {
+        actions.push(GridAction::ExportCsv);
         ui.close();
     }
 

@@ -1,13 +1,14 @@
 //! App state, worker events and the actions the screens call.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use crate::config::{self, APP_NAME, AppDirs, Connection, Engine, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
-use crate::csv_file;
-use crate::db::{ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, ServerInfo};
+use crate::csv_file::{self, Progress};
+use crate::db::{ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, Exported, ServerInfo};
 use crate::editsql::{EditTarget, TableView};
 use crate::guard;
 use crate::history::History;
@@ -61,7 +62,65 @@ pub struct Running {
     pub run_id: u64,
     pub started: Instant,
     pub sql: String,
+    /// Set when the rows go to a file and the loaded ones stay.
+    pub export: Option<Exporting>,
 }
+
+pub struct Exporting {
+    pub file: String,
+    pub progress: Progress,
+    /// Where the query starts in the editor, when it was run from there.
+    first_line: Option<u32>,
+    /// What the user must know about the finished file.
+    note: Option<&'static str>,
+}
+
+/// What waits for the session to open.
+pub enum Pending {
+    Query {
+        sql: String,
+        /// Its first line in the editor.
+        first_line: u32,
+    },
+    Export(ExportJob),
+}
+
+pub struct ExportJob {
+    pub sql: String,
+    pub target: PathBuf,
+    /// Refuse on any other connection than this one.
+    pub connection: Option<u64>,
+    pub first_line: Option<u32>,
+    pub note: Option<&'static str>,
+}
+
+impl ExportJob {
+    fn exporting(&self) -> Exporting {
+        Exporting {
+            file: super::file_name(&self.target),
+            progress: Progress::default(),
+            first_line: self.first_line,
+            note: self.note,
+        }
+    }
+}
+
+/// How the loaded rows were read, to read all of them again.
+pub struct ResultSource {
+    session: SessionId,
+    pub sql: String,
+    connection: Option<u64>,
+    /// A table tab names its table, so any connection of its session will do.
+    table: bool,
+    note: Option<&'static str>,
+    /// Why this query cannot be saved to a file.
+    refused: Option<String>,
+}
+
+const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
+                         of its own, the limit was kept.";
+const TOO_LONG_FOR_EXCEL: &str = "Excel opens only the first 1,048,576 lines of a file, so it does not show all rows.";
+const EXCEL_ROWS: u64 = 1_048_575;
 
 pub struct Tab {
     pub id: u64,
@@ -72,8 +131,8 @@ pub struct Tab {
     pub editor: EditorState,
     pub session: Option<SessionId>,
     pub session_state: SessionState,
-    /// SQL to run once the session is open: (sql, first line in the editor).
-    pub pending: Option<(String, u32)>,
+    /// What to run once the session is open.
+    pub pending: Option<Pending>,
     pub running: Option<Running>,
     pub run_first_line: u32,
     /// The SQL of the last run, for "Run again" and the re-run after Apply.
@@ -81,6 +140,9 @@ pub struct Tab {
     /// The table the last run read from, for "Copy as INSERT".
     pub source_table: Option<String>,
     pub results: Vec<ResultView>,
+    pub source: Option<ResultSource>,
+    /// The last file with all rows, for the status bar.
+    pub exported: Option<String>,
     pub messages: Vec<String>,
     pub error: Option<DbError>,
     pub active_result: usize,
@@ -103,11 +165,21 @@ pub struct Tab {
     /// The value panel's last text and how it is shown (indented JSON).
     pub shown_value: (String, String),
     pub close_after_transaction: bool,
+    pub close_after_export: bool,
 }
 
 impl Tab {
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub fn exporting(&self) -> Option<&Exporting> {
+        self.running.as_ref()?.export.as_ref()
+    }
+
+    /// A run that replaces the loaded rows.
+    pub fn is_loading(&self) -> bool {
+        self.is_running() && self.exporting().is_none()
     }
 
     /// Still opening its session: no query has reached the server yet.
@@ -139,7 +211,7 @@ impl Tab {
         let rows = result.table.row_count();
         let last = index + 1 == self.results.len();
 
-        if last && self.is_running() {
+        if last && self.is_loading() {
             missing.push("The query is still running, so more rows may arrive.".to_owned());
         } else if last && self.summary.as_ref().is_some_and(|s| s.interrupted) {
             missing.push("The query was stopped before it finished, so rows may be missing.".to_owned());
@@ -811,6 +883,11 @@ impl App {
             return;
         };
 
+        if tab.exporting().is_some() && !force {
+            self.dialogs.push(Dialog::StopExport { tab: tab.id });
+            return;
+        }
+
         if tab.in_transaction && !force {
             self.dialogs.push(Dialog::CloseTab { tab: tab.id });
             return;
@@ -840,6 +917,21 @@ impl App {
         // The tree follows the tab that is shown now.
         self.activate(self.active);
         self.save_state();
+    }
+
+    /// Stops the export of a tab, then closes the tab. The file must be gone
+    /// first, and an open transaction is still asked about.
+    pub fn stop_export_and_close(&mut self, tab_id: u64) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+
+        if self.tabs[index].exporting().is_some() {
+            self.tabs[index].close_after_export = true;
+            self.cancel_tab(index);
+        } else {
+            self.close_tab(index, false);
+        }
     }
 
     /// Closes the other tabs, except those with work that would be lost.
@@ -997,17 +1089,18 @@ impl App {
 
     /// Runs the selection or statement under the cursor, or the whole tab.
     pub fn run_request(&mut self, request: RunRequest) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-
-        if tab.is_running() {
-            return;
+        if let Some((sql, first_line)) = self.requested_sql(request) {
+            self.run_sql(sql, first_line, true);
         }
+    }
+
+    /// The SQL to run in the active tab, and its first line in the editor.
+    pub fn requested_sql(&mut self, request: RunRequest) -> Option<(String, u32)> {
+        let tab = self.active_tab().filter(|tab| !tab.is_running())?;
 
         let Some(connection) = self.connection(&tab.connection) else {
             self.toasts.show("Pick a connection first.");
-            return;
+            return None;
         };
         let engine = connection.engine;
         let text = &tab.editor.text;
@@ -1020,19 +1113,15 @@ impl App {
                 .or_else(|| sqltext::statement_at(engine, text, tab.editor.cursor_byte())),
         };
 
-        let Some(range) = range else {
-            return;
-        };
-
-        let sql = text[range.clone()].trim().to_owned();
+        let range = range?;
+        let sql = text[range.clone()].trim();
 
         if sql.is_empty() {
-            return;
+            return None;
         }
 
         let leading = text[range.clone()].len() - text[range.clone()].trim_start().len();
-        let first_line = sqltext::line_of(text, range.start + leading);
-        self.run_sql(sql, first_line, true);
+        Some((sql.to_owned(), sqltext::line_of(text, range.start + leading)))
     }
 
     /// Checks the read-only guard and the danger rules, then runs.
@@ -1084,6 +1173,10 @@ impl App {
     }
 
     pub fn start_run(&mut self, tab_id: u64, sql: String, first_line: u32) {
+        self.start(tab_id, Pending::Query { sql, first_line });
+    }
+
+    fn start(&mut self, tab_id: u64, work: Pending) {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
@@ -1111,17 +1204,253 @@ impl App {
             }
 
             tab.session_state = SessionState::Opening { since: Instant::now() };
-            tab.pending = Some((sql, first_line));
             tab.error = None;
             tab.running = Some(Running {
                 run_id: 0,
                 started: Instant::now(),
                 sql: String::new(),
+                export: match &work {
+                    Pending::Query { .. } => None,
+                    Pending::Export(job) => Some(job.exporting()),
+                },
             });
+            tab.pending = Some(work);
             return;
         }
 
-        self.send_run(index, sql, first_line);
+        self.send(index, work);
+    }
+
+    fn send(&mut self, index: usize, work: Pending) {
+        match work {
+            Pending::Query { sql, first_line } => self.send_run(index, sql, first_line),
+            Pending::Export(job) => self.send_export(index, job),
+        }
+    }
+
+    // ----- All rows to a file -----
+
+    /// Why all rows of the loaded result cannot be saved now.
+    pub fn export_blocked(&self, index: usize) -> Option<String> {
+        let tab = &self.tabs[index];
+
+        if tab.is_running() {
+            return Some("Wait until the query has finished.".into());
+        }
+
+        let Some(source) = &tab.source else {
+            return Some("Run the query first.".into());
+        };
+
+        if let Some(reason) = &source.refused {
+            return Some(reason.clone());
+        }
+
+        let known = source.table || source.connection.is_some();
+
+        if tab.session != Some(source.session) || !matches!(tab.session_state, SessionState::Ready) || !known {
+            return Some("The connection was closed or changed. Run the query again first.".into());
+        }
+
+        self.tab_busy(index)
+    }
+
+    /// Why no export can start in this tab now, whatever the query is.
+    fn tab_busy(&self, index: usize) -> Option<String> {
+        let tab = &self.tabs[index];
+        let read_only = self.connection(&tab.connection).is_none_or(|c| c.read_only);
+
+        if read_only && tab.in_transaction {
+            Some("Commit or roll back the open transaction first.".into())
+        } else if self.apply_runs.values().any(|id| *id == tab.id) {
+            Some("Wait until your changes are applied.".into())
+        } else {
+            None
+        }
+    }
+
+    /// Why this SQL of the active tab cannot be saved to a file.
+    pub fn sql_export_blocked(&self, sql: &str) -> Option<String> {
+        let engine = self.connection(&self.active_tab()?.connection)?.engine;
+        guard::check_export(engine, sql).err().or(self.tab_busy(self.active))
+    }
+
+    /// Reads the loaded result again and saves all of its rows.
+    pub fn export_all_rows(&mut self, tab_id: u64, target: PathBuf) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+
+        // It may have changed while the file dialog was open.
+        if let Some(reason) = self.export_blocked(index) {
+            self.toasts.show(reason);
+            return;
+        }
+
+        if let Some(source) = &self.tabs[index].source {
+            let job = ExportJob {
+                sql: source.sql.clone(),
+                target,
+                connection: source.connection.filter(|_| !source.table),
+                first_line: None,
+                note: source.note,
+            };
+            self.start(tab_id, Pending::Export(job));
+        }
+    }
+
+    /// Runs a query of the active tab and saves its rows without showing them.
+    pub fn run_to_file(&mut self, sql: String, first_line: u32, target: PathBuf) {
+        let Some(tab) = self.active_tab().filter(|t| !t.is_running()) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let engine = self.connection(&tab.connection).map(|c| c.engine);
+        let (sql, note) = match (&tab.kind, engine) {
+            // The limit is ours, for the grid, and not the user's.
+            (TabKind::Table { schema, table }, Some(engine)) if sql == tab.view_sql => (
+                tab.view.select_all(engine, &qualified_name(engine, schema, table)),
+                None,
+            ),
+            (TabKind::Table { .. }, _) => (sql, Some(OWN_LIMIT)),
+            (TabKind::Query, _) => (sql, None),
+        };
+        let job = ExportJob {
+            sql,
+            target,
+            connection: None,
+            first_line: Some(first_line),
+            note,
+        };
+        self.start(tab_id, Pending::Export(job));
+    }
+
+    fn send_export(&mut self, index: usize, job: ExportJob) {
+        let run_id = self.next_id();
+        let tab = &mut self.tabs[index];
+        let Some(session) = tab.session else {
+            return;
+        };
+
+        tab.exported = None;
+        tab.running = Some(Running {
+            run_id,
+            started: Instant::now(),
+            sql: job.sql.clone(),
+            export: Some(job.exporting()),
+        });
+        self.worker.send(Command::Export {
+            session,
+            run_id,
+            sql: job.sql,
+            target: job.target,
+            connection: job.connection,
+        });
+    }
+
+    fn on_exported(
+        &mut self,
+        session: SessionId,
+        run_id: u64,
+        result: Result<Exported, DbError>,
+        elapsed: Duration,
+        in_transaction: bool,
+    ) {
+        let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        let Some(running) = tab.running.take_if(|r| r.run_id == run_id) else {
+            return;
+        };
+        let Some(export) = running.export else {
+            return;
+        };
+
+        let rolled_back = tab.in_transaction && !in_transaction;
+        tab.in_transaction = in_transaction;
+        let file = export.file;
+        let ok = result.is_ok();
+        let mut notes: Vec<String> = Vec::new();
+        let mut title = None;
+
+        if rolled_back {
+            title = Some("The transaction was rolled back".to_owned());
+            notes.push("The server rolled back the open transaction when the query was stopped or failed.".into());
+        }
+
+        match result {
+            Ok(done) => {
+                let saved = super::saved_text(done.rows, done.bytes);
+                tab.exported = Some(match &done.other {
+                    Some(other) => format!("Saved {saved} to {}", other.name),
+                    None => format!("Saved {saved} to {file}"),
+                });
+
+                if done.rows > EXCEL_ROWS {
+                    notes.push(TOO_LONG_FOR_EXCEL.into());
+                }
+
+                notes.extend(export.note.map(str::to_owned));
+
+                if export.first_line.is_none() && tab.pending_edits() > 0 {
+                    notes.push("Your changes that are not applied yet are not in the file.".into());
+                }
+
+                if let Some(other) = &done.other {
+                    let (heading, text) = super::other_name_text(&file, &saved, other);
+                    title = Some(heading);
+                    notes.insert(0, text);
+                } else {
+                    let saved = format!("Saved {saved} to {file}");
+
+                    if notes.is_empty() {
+                        self.toasts.show(saved);
+                    } else {
+                        title.get_or_insert(format!("Saved {file}"));
+                        notes.insert(0, format!("{saved}."));
+                    }
+                }
+            }
+            Err(error) if error.is_cancelled() => {
+                self.toasts.show(format!("Cancelled. {file} was not saved."));
+            }
+            Err(error) => {
+                let error = match export.first_line {
+                    Some(line) => error.with_line_offset(line),
+                    None => error,
+                };
+
+                if export.first_line.is_some() {
+                    tab.editor.error_line = error.line;
+                }
+
+                title = Some(format!("Could not save {file}"));
+                notes.insert(0, error.message.clone());
+
+                if error.lost {
+                    tab.session_state = SessionState::Failed(error);
+                }
+            }
+        }
+
+        if let Some(title) = title {
+            self.dialogs.push(Dialog::Notice {
+                title,
+                text: notes.join("\n\n"),
+            });
+        }
+
+        let tab = &self.tabs[index];
+
+        if export.first_line.is_some() && tab.kind == TabKind::Query {
+            let (connection, database) = (tab.connection.clone(), tab.database.clone());
+            self.history.add(&connection, &database, &running.sql, ok, elapsed);
+        }
+
+        if std::mem::take(&mut self.tabs[index].close_after_export) {
+            self.close_tab(index, false);
+        }
     }
 
     fn send_run(&mut self, index: usize, sql: String, first_line: u32) {
@@ -1139,6 +1468,7 @@ impl App {
             return;
         };
 
+        tab.exported = None;
         tab.results.clear();
         tab.messages.clear();
         tab.error = None;
@@ -1154,6 +1484,24 @@ impl App {
         tab.run_first_line = first_line;
         tab.last_sql.clone_from(&sql);
         tab.run_limit = (!sql.is_empty() && sql == tab.view_sql).then_some(tab.view.limit);
+        tab.source = engine.map(|engine| {
+            let (sql, note) = match &tab.kind {
+                TabKind::Table { schema, table } if tab.run_limit.is_some() => (
+                    tab.view.select_all(engine, &qualified_name(engine, schema, table)),
+                    None,
+                ),
+                TabKind::Table { .. } => (sql.clone(), Some(OWN_LIMIT)),
+                TabKind::Query => (sql.clone(), None),
+            };
+            ResultSource {
+                session,
+                refused: guard::check_export(engine, &sql).err(),
+                sql,
+                connection: None,
+                table: tab.run_limit.is_some(),
+                note,
+            }
+        });
         tab.source_table = match &tab.kind {
             TabKind::Query => engine.and_then(|e| crate::export::source_table(e, &sql)),
             TabKind::Table { .. } => None,
@@ -1162,6 +1510,7 @@ impl App {
             run_id,
             started: Instant::now(),
             sql: sql.clone(),
+            export: None,
         });
 
         let manual = tab.tx_mode == TxMode::Manual && !read_only;
@@ -1179,7 +1528,11 @@ impl App {
     }
 
     pub fn cancel_active(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        self.cancel_tab(self.active);
+    }
+
+    fn cancel_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
 
@@ -1193,6 +1546,10 @@ impl App {
             tab.pending = None;
             tab.running = None;
             tab.messages.push("Cancelled before the connection opened.".into());
+
+            if std::mem::take(&mut tab.close_after_export) {
+                self.close_tab(index, false);
+            }
         } else if tab.is_running()
             && let Some(session) = tab.session
         {
@@ -1370,6 +1727,11 @@ impl App {
             return;
         };
 
+        if tab.is_running() {
+            self.toasts.show("Wait until the rows are saved.");
+            return;
+        }
+
         let key: Vec<Option<String>> = edit
             .key_cols
             .iter()
@@ -1418,7 +1780,38 @@ impl App {
                 result,
                 elapsed,
                 in_transaction,
-            } => self.on_finished(session, run_id, result, elapsed, in_transaction),
+                connection,
+            } => {
+                let run = |t: &Tab| t.running.as_ref().is_some_and(|r| r.run_id == run_id);
+
+                if let Some(tab) = self.tab_by_session(session)
+                    && run(tab)
+                    && let Some(source) = tab.source.as_mut()
+                {
+                    source.connection = connection;
+                }
+
+                self.on_finished(session, run_id, result, elapsed, in_transaction);
+            }
+            Event::ExportProgress {
+                session,
+                run_id,
+                progress,
+            } => {
+                if let Some(running) = self.tab_by_session(session).and_then(|t| t.running.as_mut())
+                    && running.run_id == run_id
+                    && let Some(export) = running.export.as_mut()
+                {
+                    export.progress = progress;
+                }
+            }
+            Event::ExportFinished {
+                session,
+                run_id,
+                result,
+                elapsed,
+                in_transaction,
+            } => self.on_exported(session, run_id, result, elapsed, in_transaction),
             Event::TransactionEnded {
                 session,
                 action,
@@ -1641,8 +2034,8 @@ impl App {
                     self.toasts.show("Reconnected");
                 }
 
-                if let Some((sql, first_line)) = tab.pending.take() {
-                    self.send_run(index, sql, first_line);
+                if let Some(work) = tab.pending.take() {
+                    self.send(index, work);
                 } else if tab.is_connecting() {
                     tab.running = None;
                 }
@@ -1952,6 +2345,8 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
         last_sql: String::new(),
         source_table: None,
         results: Vec::new(),
+        source: None,
+        exported: None,
         messages: Vec::new(),
         error: None,
         active_result: 0,
@@ -1970,6 +2365,7 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
         show_value_panel: false,
         shown_value: Default::default(),
         close_after_transaction: false,
+        close_after_export: false,
     }
 }
 
@@ -2367,7 +2763,7 @@ mod tests {
                 tab: tab.id,
                 result: 0,
                 missing: tab.missing_from_result(0),
-                running: tab.is_running(),
+                loading: tab.is_loading(),
             };
             app.dialogs.push(dialog);
         };
@@ -2397,6 +2793,342 @@ mod tests {
         app.run_sql("SELECT 1".into(), 1, false);
         frame(&mut app);
         assert!(app.dialogs.is_empty());
+    }
+
+    /// The export that was sent last: its run, SQL and connection.
+    fn sent_export(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+    ) -> Option<(SessionId, u64, String, Option<u64>)> {
+        let mut sent = None;
+
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Export {
+                session,
+                run_id,
+                sql,
+                connection,
+                ..
+            } = command
+            {
+                sent = Some((session, run_id, sql, connection));
+            }
+        }
+
+        sent
+    }
+
+    fn end_export(app: &mut App, session: SessionId, run_id: u64, result: Result<u64, DbError>, in_transaction: bool) {
+        app.handle_event(Event::ExportFinished {
+            session,
+            run_id,
+            result: result.map(|rows| Exported {
+                rows,
+                bytes: 2048,
+                other: None,
+            }),
+            elapsed: Duration::ZERO,
+            in_transaction,
+        });
+    }
+
+    fn notice(app: &mut App) -> (String, String) {
+        match app.dialogs.pop() {
+            Some(Dialog::Notice { title, text }) => (title, text),
+            _ => panic!("no notice"),
+        }
+    }
+
+    /// A query tab with a result that came over connection 5.
+    fn app_with_query(app: &mut App, sql: &str) {
+        app.new_query_tab(sql.into());
+        app.run_sql(sql.into(), 1, false);
+        finish_run(app);
+        let source = app.active_tab_mut().unwrap().source.as_mut().unwrap();
+        assert_eq!(source.connection, None);
+        source.connection = Some(5);
+    }
+
+    #[test]
+    fn a_table_is_exported_whole_and_the_loaded_rows_stay() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app.change_table_view(0, |view| {
+            view.filters.push("\"id\" > '1'".into());
+            view.sort = Some(("name".into(), true));
+        });
+        finish_run(&mut app);
+        change_name(&mut app);
+        // Text typed after the run does not count.
+        app.active_tab_mut().unwrap().editor.set_text("DELETE FROM x".into());
+        let tab_id = app.active_tab().unwrap().id;
+        assert_eq!(app.export_blocked(0), None);
+        app.export_all_rows(tab_id, "C:/files/users.csv".into());
+
+        let (session, run_id, sql, connection) = sent_export(&mut commands).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM \"public\".\"users\" WHERE \"id\" > '1' ORDER BY \"name\" DESC"
+        );
+        assert_eq!(connection, None, "a table can be read over any connection");
+        let tab = app.active_tab().unwrap();
+        assert_eq!(tab.exporting().unwrap().file, "users.csv");
+        assert!(!tab.is_loading() && tab.missing_from_result(0).is_empty());
+        assert!(app.export_blocked(0).is_some());
+
+        // Events of another run are not for this one.
+        let progress = Progress {
+            rows: 10,
+            ..Default::default()
+        };
+        for (run_id, rows) in [(run_id + 100, 0), (run_id, 10)] {
+            app.handle_event(Event::ExportProgress {
+                session,
+                run_id,
+                progress,
+            });
+            assert_eq!(app.active_tab().unwrap().exporting().unwrap().progress.rows, rows);
+        }
+        end_export(&mut app, session, run_id + 100, Ok(1), false);
+        assert!(app.active_tab().unwrap().is_running());
+
+        end_export(&mut app, session, run_id, Ok(1_048_576), false);
+        let (title, text) = notice(&mut app);
+        assert_eq!(title, "Saved users.csv");
+        assert!(text.starts_with("Saved 1,048,576 rows (2.0 KB) to users.csv."));
+        assert!(text.contains("Excel") && text.contains("not applied yet"), "{text}");
+        let tab = app.active_tab().unwrap();
+        assert!(!tab.is_running());
+        assert_eq!((tab.pending_edits(), tab.results[0].table.row_count()), (1, 1));
+
+        // Good news without remarks is a short message.
+        app.active_tab_mut().unwrap().edit.as_mut().unwrap().clear();
+        app.export_all_rows(tab_id, "users.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        end_export(&mut app, session, run_id, Ok(1), false);
+        assert!(app.dialogs.is_empty());
+        assert_eq!(app.toasts.last(), Some("Saved 1 row (2.0 KB) to users.csv"));
+    }
+
+    #[test]
+    fn a_changed_table_query_is_exported_as_written() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let sql = "SELECT * FROM public.users LIMIT 7";
+        app.run_sql(sql.into(), 1, false);
+        finish_run(&mut app);
+        app.active_tab_mut().unwrap().source.as_mut().unwrap().connection = Some(5);
+        let tab_id = app.active_tab().unwrap().id;
+        app.export_all_rows(tab_id, "users.csv".into());
+        let (session, run_id, sent, connection) = sent_export(&mut commands).unwrap();
+        assert_eq!((sent.as_str(), connection), (sql, Some(5)));
+        end_export(&mut app, session, run_id, Ok(7), false);
+        assert!(notice(&mut app).1.contains("limit was kept"));
+    }
+
+    #[test]
+    fn a_result_is_exported_only_where_it_came_from() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let blocked = |app: &App| app.export_blocked(app.active).unwrap_or_default();
+
+        for sql in ["DELETE FROM t", "SELECT 1; SELECT 2"] {
+            app_with_query(&mut app, sql);
+            assert!(blocked(&app).starts_with("Only "), "{}", blocked(&app));
+        }
+
+        app_with_query(&mut app, "SELECT 1");
+        assert_eq!(blocked(&app), "");
+        let tab_id = app.active_tab().unwrap().id;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let (session, run_id, _, connection) = sent_export(&mut commands).unwrap();
+        assert_eq!(connection, Some(5));
+        end_export(&mut app, session, run_id, Err(DbError::cancelled()), false);
+        assert_eq!(app.toasts.last(), Some("Cancelled. a.csv was not saved."));
+
+        // The number comes with the end of the run.
+        app.run_sql("SELECT 1".into(), 1, false);
+        let run_id = app.active_tab().unwrap().running.as_ref().unwrap().run_id;
+        assert!(blocked(&app).contains("has finished"));
+        app.handle_event(Event::RunFinished {
+            session,
+            run_id,
+            result: Ok(()),
+            elapsed: Duration::ZERO,
+            in_transaction: false,
+            connection: Some(6),
+        });
+        assert_eq!(app.active_tab().unwrap().source.as_ref().unwrap().connection, Some(6));
+        assert_eq!(blocked(&app), "");
+
+        // A connection that became read-only cannot run inside the transaction.
+        app.connections[0].read_only = true;
+        assert_eq!(blocked(&app), "");
+        app.active_tab_mut().unwrap().in_transaction = true;
+        assert!(blocked(&app).contains("Commit or roll back"));
+        assert!(
+            app.sql_export_blocked("SELECT 1")
+                .unwrap()
+                .contains("Commit or roll back")
+        );
+        app.active_tab_mut().unwrap().in_transaction = false;
+
+        // Another database, or a connection that was edited.
+        let connection = app.active_tab().unwrap().connection.clone();
+        app.rebind_active_tab(connection, "other".into());
+        assert!(blocked(&app).contains("closed or changed"));
+        app.export_all_rows(tab_id, "a.csv".into());
+        assert!(sent_export(&mut commands).is_none());
+    }
+
+    #[test]
+    fn a_new_tab_can_run_straight_to_a_file() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app.new_query_tab("\n\nSELECT 1".into());
+        let (sql, line) = app.requested_sql(RunRequest::Current).unwrap();
+        assert_eq!((sql.as_str(), line), ("SELECT 1", 3));
+        app.run_to_file(sql.clone(), line, "a.csv".into());
+        assert!(app.active_tab().unwrap().is_connecting());
+        assert!(sent_export(&mut commands).is_none(), "waits for the session");
+
+        // Cancel before the connection opens.
+        app.cancel_active();
+        assert!(!app.active_tab().unwrap().is_running());
+
+        app.run_to_file(sql, line, "a.csv".into());
+        let session = app.active_tab().unwrap().session.unwrap();
+        let info = ServerInfo {
+            product: String::new(),
+            elapsed: Duration::ZERO,
+            database: "db".into(),
+        };
+        app.on_opened(session, Ok(info), None);
+        let (_, run_id, _, connection) = sent_export(&mut commands).unwrap();
+        assert_eq!(connection, None);
+
+        // An error is shown at its line in the editor.
+        let error = DbError {
+            line: Some(1),
+            ..DbError::new("no such table")
+        };
+        end_export(&mut app, session, run_id, Err(error), false);
+        assert_eq!(app.active_tab().unwrap().editor.error_line, Some(3));
+        assert_eq!(
+            notice(&mut app),
+            ("Could not save a.csv".into(), "no such table".into())
+        );
+    }
+
+    #[test]
+    fn a_table_tab_runs_to_a_file_without_the_limit_of_the_grid() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let (sql, line) = app.requested_sql(RunRequest::Current).unwrap();
+        assert!(sql.ends_with("LIMIT 100"));
+        app.run_to_file(sql, line, "a.csv".into());
+        let (session, run_id, sql, _) = sent_export(&mut commands).unwrap();
+        assert_eq!(sql, "SELECT * FROM \"public\".\"users\"");
+        end_export(&mut app, session, run_id, Ok(1), false);
+        assert!(app.dialogs.is_empty());
+
+        let own = "SELECT * FROM public.users LIMIT 7";
+        app.run_to_file(own.into(), 1, "a.csv".into());
+        let (session, run_id, sql, _) = sent_export(&mut commands).unwrap();
+        assert_eq!(sql, own);
+        end_export(&mut app, session, run_id, Ok(7), false);
+        assert!(notice(&mut app).1.contains("limit was kept"));
+    }
+
+    #[test]
+    fn escape_in_a_cell_does_not_stop_an_export() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let tab_id = app.active_tab().unwrap().id;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let ctx = egui::Context::default();
+        let mut escape = |app: &mut App| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.shortcuts(ui.ctx()));
+            output.textures_delta.clear();
+            let mut cancelled = false;
+            while let Ok(command) = commands.try_recv() {
+                cancelled |= matches!(command, Command::Cancel { .. });
+            }
+            cancelled
+        };
+
+        app.active_tab_mut().unwrap().grid.edit_for_test(0, 1);
+        assert!(!escape(&mut app));
+        app.active_tab_mut().unwrap().grid = GridState::default();
+        assert!(escape(&mut app));
+    }
+
+    #[test]
+    fn a_lost_transaction_is_told_after_an_export() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app_with_query(&mut app, "SELECT 1");
+        let tab_id = app.active_tab().unwrap().id;
+        app.active_tab_mut().unwrap().in_transaction = true;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        end_export(&mut app, session, run_id, Err(DbError::cancelled()), false);
+        assert!(!app.active_tab().unwrap().in_transaction);
+        assert_eq!(notice(&mut app).0, "The transaction was rolled back");
+
+        app.active_tab_mut().unwrap().in_transaction = true;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        end_export(&mut app, session, run_id, Err(DbError::lost("Gone.")), false);
+        let (title, text) = notice(&mut app);
+        assert_eq!(title, "Could not save a.csv");
+        assert!(text.starts_with("Gone.") && text.contains("rolled back"));
+        assert!(matches!(
+            app.active_tab().unwrap().session_state,
+            SessionState::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn closing_during_an_export_asks_first() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app_with_query(&mut app, "SELECT 1");
+        let tab_id = app.active_tab().unwrap().id;
+        app.active_tab_mut().unwrap().in_transaction = true;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        assert!(app.has_unsaved_work(), "quitting asks too");
+
+        app.close_tab(app.active, false);
+        assert!(matches!(app.dialogs.pop(), Some(Dialog::StopExport { tab }) if tab == tab_id));
+        // The user looks at another tab before answering.
+        app.activate(0);
+        app.stop_export_and_close(tab_id);
+        assert!(app.tab_index(tab_id).is_some(), "waits until the file is gone");
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel { session: id }) if id == session));
+
+        // Then the open transaction is still asked about.
+        end_export(&mut app, session, run_id, Err(DbError::cancelled()), true);
+        assert!(matches!(app.dialogs.pop(), Some(Dialog::CloseTab { tab }) if tab == tab_id));
+
+        app.active_tab_mut().unwrap();
+        let index = app.tab_index(tab_id).unwrap();
+        app.tabs[index].in_transaction = false;
+        app.export_all_rows(tab_id, "a.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        app.stop_export_and_close(tab_id);
+        end_export(&mut app, session, run_id, Err(DbError::cancelled()), false);
+        assert!(app.tab_index(tab_id).is_none());
     }
 
     #[test]

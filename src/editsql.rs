@@ -28,9 +28,17 @@ pub struct TableView {
 impl TableView {
     /// The query for these rows of a table (its quoted name).
     pub fn select(&self, engine: Engine, table: &str) -> String {
-        let limit = self.limit;
-        let mut sql = match engine {
-            Engine::SqlServer => format!("SELECT TOP ({limit}) * FROM {table}"),
+        self.query(engine, table, Some(self.limit))
+    }
+
+    /// The same without the limit.
+    pub fn select_all(&self, engine: Engine, table: &str) -> String {
+        self.query(engine, table, None)
+    }
+
+    fn query(&self, engine: Engine, table: &str, limit: Option<usize>) -> String {
+        let mut sql = match limit {
+            Some(limit) if engine == Engine::SqlServer => format!("SELECT TOP ({limit}) * FROM {table}"),
             _ => format!("SELECT * FROM {table}"),
         };
 
@@ -48,7 +56,9 @@ impl TableView {
             }
         }
 
-        if engine != Engine::SqlServer {
+        if let Some(limit) = limit
+            && engine != Engine::SqlServer
+        {
             sql.push_str(&format!(" LIMIT {limit}"));
         }
 

@@ -14,7 +14,7 @@ fn main() -> eframe::Result {
     let result = run(restart.clone());
 
     // Lets an unfinished file be deleted. The window waited for the others.
-    csv_file::wait_for_writers(Duration::from_secs(3));
+    csv_file::wait_for_writers(Duration::from_secs(10));
 
     // Only now are the open tabs and settings saved for the new program to read.
     if restart.load(Ordering::Relaxed)

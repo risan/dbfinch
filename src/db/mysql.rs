@@ -11,10 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, Budget, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent, ExecOptions,
-    ObjectKind, ParamStatement, Sink, check_one_row, is_unreachable_tcp_error, statement_label,
+    NO_COLUMNS, ObjectKind, ParamStatement, Sink, check_one_row, connection_number, export_savepoint,
+    is_unreachable_tcp_error, settle, statement_label,
 };
 use crate::config::{RDS_BUNDLE_PEM, TlsMode};
-use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
+use crate::csv_file::CsvOut;
+use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long, hex_text};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -31,6 +33,48 @@ pub struct Conn {
     opts: Opts,
     in_transaction: bool,
     lost_transaction: bool,
+    number: u64,
+}
+
+/// Stops the running query on the server after a cancel, and keeps waiting for
+/// its answer: dropping a half-read reply puts the connection out of step.
+struct Stopper {
+    opts: Opts,
+    connection_id: u32,
+    kill: Option<tokio::task::JoinHandle<bool>>,
+    give_up: Option<Instant>,
+}
+
+impl Stopper {
+    /// None means that the server did not answer in time.
+    async fn wait<T>(&mut self, work: impl Future<Output = T>, cancel: &CancellationToken) -> Option<T> {
+        tokio::pin!(work);
+
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return Some(done),
+                _ = cancel.cancelled(), if self.kill.is_none() => self.stop(),
+                _ = super::sleep_until(self.give_up) => return None,
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.kill.is_none() {
+            self.kill = Some(spawn_kill(self.opts.clone(), self.connection_id));
+            self.give_up = Some(Instant::now() + STOP_TIMEOUT);
+        }
+    }
+}
+
+/// How the rows of an export ended.
+enum ExportEnd {
+    Finished(DbResult<()>),
+    /// Rows may be left to read.
+    Stopped,
+    /// The server did not answer.
+    OutOfStep,
 }
 
 /// How a value is shown.
@@ -59,6 +103,7 @@ impl Conn {
             opts,
             in_transaction: false,
             lost_transaction: false,
+            number: connection_number(),
         };
         let version: Option<String> = me.conn()?.query_first("SELECT VERSION()").await.map_err(to_error)?;
         let version = version.unwrap_or_default();
@@ -83,6 +128,7 @@ impl Conn {
         self.lost_transaction |= self.in_transaction;
         self.in_transaction = false;
         self.conn = Some(MyConn::new(self.opts.clone()).await.map_err(to_error)?);
+        self.number = connection_number();
         Ok(())
     }
 
@@ -90,6 +136,10 @@ impl Conn {
         if let Some(conn) = self.conn.take() {
             let _ = conn.disconnect().await;
         }
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -398,6 +448,115 @@ impl Conn {
         }
     }
 
+    pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        const NO_LIMIT: u64 = u64::MAX;
+
+        // Only the server knows whether a transaction is open.
+        settle(self.simple("DO 0"), cancel).await?;
+        let status = self.conn()?.last_ok_packet().map(|ok| ok.status_flags());
+        let Some(status) = status else {
+            return Err(DbError::new(
+                "The server did not say whether a transaction is open, so nothing was exported.",
+            ));
+        };
+        self.in_transaction = status.contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+
+        let limit = async {
+            // Its own LIMIT, because the session's can be 0.
+            let query = "SELECT @@SESSION.sql_select_limit LIMIT 1";
+            self.conn()?.query_first::<u64, _>(query).await.map_err(to_error)
+        };
+        let limit = settle(limit, cancel)
+            .await?
+            .ok_or_else(|| DbError::new("The server did not say how many rows it returns."))?;
+
+        let mut scope: Vec<String> = Vec::new();
+        let mut undo = Vec::new();
+
+        if self.in_transaction {
+            let savepoint = export_savepoint();
+            scope.push(format!("SAVEPOINT {savepoint}"));
+            undo.push(format!("ROLLBACK TO SAVEPOINT {savepoint}"));
+            undo.push(format!("RELEASE SAVEPOINT {savepoint}"));
+        } else {
+            // The query opens the transaction itself. START TRANSACTION would
+            // release the user's LOCK TABLES.
+            if status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
+                scope.push("SET SESSION autocommit = 0".to_owned());
+            }
+
+            scope.push("SET TRANSACTION READ ONLY".to_owned());
+            // `completion_type` can add a CHAIN or RELEASE to a plain ROLLBACK.
+            undo.push("ROLLBACK AND NO CHAIN NO RELEASE".to_owned());
+
+            if status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
+                undo.push("SET SESSION autocommit = 1".to_owned());
+            }
+        }
+
+        if limit != NO_LIMIT {
+            scope.push(format!("SET SESSION sql_select_limit = {NO_LIMIT}"));
+            undo.push(format!("SET SESSION sql_select_limit = {limit}"));
+        }
+
+        for (index, sql) in scope.iter().enumerate() {
+            // Half a scope cannot be undone, so the connection goes.
+            settle(self.simple(sql), cancel).await.map_err(|error| DbError {
+                lost: error.lost || index > 0,
+                ..error
+            })?;
+        }
+
+        let number = self.number;
+        let outcome = self.export_rows(sql, out, cancel).await;
+
+        // A new connection has nothing to undo.
+        if self.number != number || self.conn.is_none() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        for sql in undo {
+            if let Err(error) = settle(self.simple(&sql), cancel).await {
+                return Err(DbError::lost(format!(
+                    "The connection was closed, because the export could not be undone: {}",
+                    error.message
+                )));
+            }
+        }
+
+        outcome
+    }
+
+    async fn export_rows(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        let conn = self.conn.as_mut().ok_or_else(|| DbError::lost("Connection closed."))?;
+        let mut stopper = Stopper {
+            opts: self.opts.clone(),
+            connection_id: conn.id(),
+            kill: None,
+            give_up: None,
+        };
+
+        match read_export(conn, sql, self.in_transaction, out, &mut stopper, cancel).await {
+            ExportEnd::Finished(result) => return result,
+            ExportEnd::Stopped => {
+                stopper.stop();
+
+                if let Some(kill) = stopper.kill.take() {
+                    self.finish_kill(kill).await;
+                }
+            }
+            ExportEnd::OutOfStep => {
+                if let Some(kill) = stopper.kill.take() {
+                    let _ = kill.await;
+                }
+
+                let _ = self.reconnect().await;
+            }
+        }
+
+        Err(DbError::cancelled())
+    }
+
     /// Wait for the side connection's bounded kill attempt before proceeding.
     async fn finish_kill(&mut self, kill: tokio::task::JoinHandle<bool>) {
         if matches!(kill.await, Ok(true)) {
@@ -545,6 +704,89 @@ impl Conn {
             let kind = row.columns_ref().first().map(value_kind).unwrap_or(ValueKind::Text);
             value_text(row.as_ref(0), kind, false).map(Cow::into_owned)
         }))
+    }
+}
+
+async fn read_export(
+    conn: &mut MyConn,
+    sql: &str,
+    in_transaction: bool,
+    out: &mut CsvOut,
+    stopper: &mut Stopper,
+    cancel: &CancellationToken,
+) -> ExportEnd {
+    /// The answer, unless the query was stopped or failed.
+    macro_rules! answer {
+        ($work:expr) => {
+            match stopper.wait($work, cancel).await {
+                None => return ExportEnd::OutOfStep,
+                Some(_) if stopper.kill.is_some() => return ExportEnd::Stopped,
+                Some(Err(error)) => return ExportEnd::Finished(Err(to_error(error))),
+                Some(Ok(done)) => done,
+            }
+        };
+    }
+
+    if cancel.is_cancelled() {
+        return ExportEnd::Finished(Err(DbError::cancelled()));
+    }
+
+    // The server prepares only a single statement, whatever `sql_mode` says
+    // about quotes. Its rows then come as text, like those of a normal run.
+    let statement = answer!(conn.prep(sql));
+    answer!(async { conn.close(statement).await });
+    let mut result = answer!(conn.query_iter(sql));
+
+    let columns = result.columns().map(|c| c.to_vec()).unwrap_or_default();
+    let kinds: Vec<ValueKind> = columns.iter().map(value_kind).collect();
+
+    if columns.is_empty() {
+        drop(result);
+        return ExportEnd::Finished(Err(DbError::new(NO_COLUMNS)));
+    }
+
+    match columns.iter().map(|c| std::str::from_utf8(c.name_ref())).collect() {
+        Ok::<Vec<&str>, _>(names) => out.start(names),
+        Err(_) => {
+            out.fail("The name of a column is not UTF-8.");
+
+            if !out.read_on(in_transaction) {
+                return ExportEnd::Stopped;
+            }
+        }
+    }
+
+    while let Some(row) = answer!(result.next()) {
+        // Rows that are always ready would hide a cancel from `wait`.
+        if cancel.is_cancelled() {
+            return ExportEnd::Stopped;
+        }
+
+        if out.failure().is_some() {
+            continue;
+        }
+
+        let written = out.row(cancel, |i| full_text(row.as_ref(i), kinds[i])).await;
+
+        if written.is_err() && !out.read_on(in_transaction) {
+            return ExportEnd::Stopped;
+        }
+    }
+
+    ExportEnd::Finished(match out.failure() {
+        Some(_) => Err(DbError::cancelled()),
+        None => Ok(()),
+    })
+}
+
+/// Text of a value for a file, uncut.
+fn full_text(value: Option<&Value>, kind: ValueKind) -> Result<Option<Cow<'_, str>>, String> {
+    match (value, kind) {
+        (Some(Value::Bytes(bytes)), ValueKind::Binary) => Ok(Some(Cow::Owned(hex_text(bytes)))),
+        (Some(Value::Bytes(bytes)), ValueKind::Text) => std::str::from_utf8(bytes)
+            .map(|text| Some(Cow::Borrowed(text)))
+            .map_err(|_| "this text is not UTF-8.".to_owned()),
+        _ => Ok(value_text(value, kind, false)),
     }
 }
 

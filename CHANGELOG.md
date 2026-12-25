@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+**New**
+
+- Save every row of a result as a CSV file, with no row or memory limit and no shortened values. Right-click a result and choose **Export all rows to CSV…**. DBFinch runs the query again and writes the rows as they arrive, while your loaded rows and edits stay.
+- **Run to CSV…** in the toolbar runs the current query straight to a file, without loading the rows first.
+- You can cancel an export at any time and work in other tabs meanwhile. The file appears only when it is complete.
+- Only a single query that reads can be exported. Your open transaction, temp tables and settings stay as they are.
+
 **Fixed**
 
 - Saving a CSV file can no longer damage the file it replaces. The old file stays until the new one is complete, also when the disk is full or the file is open in Excel. The new file keeps the permissions of the old one, and closing the window waits for it.

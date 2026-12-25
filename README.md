@@ -40,6 +40,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Browse** databases, schemas, tables, views and columns. Sort and filter a table from its header and cells.
 - **Query** in tabs, with highlighting, completion and a searchable history.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
+- **Export every row** of a query to a CSV file of any size, with progress and Cancel.
 - **Copy or save** results as CSV, or copy them as TSV, JSON or `INSERT` statements.
 - **Stay safe.** Connections tagged **Prod** start read-only, and every write asks first.
 

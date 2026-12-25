@@ -107,6 +107,27 @@ pub fn check_read_only(engine: Engine, sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks that `sql` is one query that only reads: saving its rows to a file
+/// runs it again. `Err` holds the reason to show the user.
+pub fn check_export(engine: Engine, sql: &str) -> Result<(), String> {
+    check_read_only(engine, sql).map_err(|reason| {
+        reason
+            .strip_prefix("Read-only connection: ")
+            .map_or(reason.clone(), |rest| {
+                format!("Only a query that reads can be saved to a file: {rest}")
+            })
+    })?;
+    let batches = batches(engine, sql);
+    let one = batches.len() == 1
+        && Parser::parse_sql(dialect(engine).as_ref(), batches[0]).is_ok_and(|statements| statements.len() == 1);
+
+    if one {
+        Ok(())
+    } else {
+        Err("Only one query at a time can be saved to a file.".into())
+    }
+}
+
 /// The parts of a script the server receives one by one.
 fn batches(engine: Engine, sql: &str) -> Vec<&str> {
     match engine {
@@ -351,6 +372,26 @@ mod tests {
 
     fn allowed(engine: Engine, sql: &str) -> bool {
         check_read_only(engine, sql).is_ok()
+    }
+
+    #[test]
+    fn exports_one_query_that_reads() {
+        for engine in Engine::ALL {
+            assert_eq!(check_export(engine, "SELECT 1 AS a;"), Ok(()));
+            assert!(
+                check_export(engine, "SELECT 1; SELECT 2")
+                    .unwrap_err()
+                    .contains("one query")
+            );
+            let write = check_export(engine, "DELETE FROM t").unwrap_err();
+            assert!(
+                write.starts_with("Only a query that reads can be saved to a file: "),
+                "{write}"
+            );
+        }
+
+        assert!(check_export(Engine::SqlServer, "SELECT 1\nGO\nSELECT 2").is_err());
+        assert!(check_export(Engine::SqlServer, "SELECT 1 SELECT 2").is_err());
     }
 
     #[test]

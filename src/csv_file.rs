@@ -3,14 +3,18 @@
 //! The data goes to a new file next to the target, which takes the target's
 //! place once it is complete and on the disk.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_WRITE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW};
@@ -21,6 +25,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{DELETE, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::core::HSTRING;
+
+use crate::export::{FILE_MARK, push_cell};
 
 #[derive(Default)]
 struct InUse {
@@ -83,7 +89,8 @@ pub fn wait_for_writers(limit: Duration) {
 }
 
 /// The file system calls that can fail, so that tests can make them fail.
-trait Disk {
+#[doc(hidden)]
+pub trait Disk {
     fn write(&self, file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)
     }
@@ -169,16 +176,20 @@ impl<D: Disk> PartFile<D> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let file = self.file.as_mut().expect("open until it is published");
+        let file = self.file.as_mut().expect("open until it is complete");
         self.disk.write(file, bytes)
     }
 
-    /// Puts the file in its place.
-    fn publish(mut self) -> io::Result<Option<OtherName>> {
-        let file = self.file.take().expect("open until it is published");
-        self.disk.sync(&file)?;
-        // Windows does not rename an open file.
-        drop(file);
+    /// Makes sure that all of it is on the disk.
+    fn complete(&mut self) -> io::Result<()> {
+        let file = self.file.take().expect("open until it is complete");
+        self.disk.sync(&file)
+        // Closed here: Windows does not rename an open file.
+    }
+
+    /// Puts the complete file in its place.
+    fn publish(self) -> io::Result<Option<OtherName>> {
+        debug_assert!(self.file.is_none());
 
         let Err(reason) = self.disk.rename(&self.part, &self.target, self.replace) else {
             return Ok(None);
@@ -354,12 +365,362 @@ pub fn save(target: PathBuf, text: String, notify: impl FnOnce() + Send + 'stati
         let _writer = writer;
         let saved = PartFile::create(&target, RealDisk).and_then(|mut part| {
             part.write(text.as_bytes())?;
+            part.complete()?;
             part.publish()
         });
         let _ = sender.send(saved.map_err(|e| e.to_string()));
         notify();
     });
     receiver
+}
+
+/// A chunk goes to the writer when it has this many bytes.
+const CHUNK: usize = 1024 * 1024;
+/// How many bytes may wait for the disk. A larger chunk waits alone.
+const ROOM: usize = 8 * CHUNK;
+/// How long to wait for a disk that does not answer after a cancel.
+const DISK_TIMEOUT: Duration = Duration::from_secs(2);
+const REPORT_EVERY: Duration = Duration::from_millis(250);
+
+enum Message {
+    /// The permit frees its room when the bytes are written.
+    Chunk(String, OwnedSemaphorePermit),
+    Publish,
+}
+
+/// Reading must stop: the user cancelled, or the file has failed
+/// (`CsvOut::failure`).
+#[derive(Debug)]
+pub struct Stopped;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CsvError {
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub rows: u64,
+    pub bytes: u64,
+    /// The file has failed, and the rest is only read to keep a transaction.
+    pub draining: bool,
+}
+
+/// A CSV file that is written while its rows arrive. A thread does the disk
+/// work, so that a slow disk holds up this query and nothing else. The file
+/// appears only after `publish`.
+pub struct CsvOut {
+    sender: Option<Sender<Message>>,
+    room: Arc<Semaphore>,
+    /// How the writer ended. None once that is known.
+    outcome: Option<oneshot::Receiver<Saved>>,
+    /// Set once a cancel can no longer stop the file from appearing.
+    placing: Arc<AtomicBool>,
+    /// Ends the writer without the chunks that still wait for it.
+    abandon: Option<DropGuard>,
+    buffer: String,
+    columns: Vec<String>,
+    progress: Progress,
+    report: Box<dyn FnMut(Progress) + Send>,
+    reported: Instant,
+    failure: Option<String>,
+}
+
+impl CsvOut {
+    /// Creates the unfinished file. `report` gets the progress a few times a
+    /// second.
+    pub async fn open(
+        target: PathBuf,
+        cancel: &CancellationToken,
+        report: impl FnMut(Progress) + Send + 'static,
+    ) -> Result<Self, CsvError> {
+        Self::open_on(target, RealDisk, cancel, report).await
+    }
+
+    #[doc(hidden)]
+    pub async fn open_on(
+        target: PathBuf,
+        disk: impl Disk + Send + 'static,
+        cancel: &CancellationToken,
+        report: impl FnMut(Progress) + Send + 'static,
+    ) -> Result<Self, CsvError> {
+        let (sender, messages) = channel();
+        let (ready, created) = oneshot::channel();
+        let (ended, outcome) = oneshot::channel();
+        let room = Arc::new(Semaphore::new(ROOM));
+        let placing = Arc::new(AtomicBool::new(false));
+        let stop = cancel.child_token();
+        let abandon = stop.clone().drop_guard();
+        let work = WriterThread {
+            messages,
+            stop,
+            placing: placing.clone(),
+        };
+        let writer = Writer::new();
+        let thread_room = room.clone();
+
+        std::thread::spawn(move || {
+            let _writer = writer;
+            let saved = match PartFile::create(&target, disk) {
+                Ok(part) => {
+                    let _ = ready.send(Ok(()));
+                    work.run(part)
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let _ = ended.send(saved);
+            // Wakes a reader that waits for room.
+            thread_room.close();
+        });
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CsvError::Cancelled),
+            created = created => match created {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(CsvError::Failed(error)),
+                Err(_) => return Err(CsvError::Failed(NO_ANSWER.into())),
+            },
+        }
+
+        Ok(Self {
+            sender: Some(sender),
+            room,
+            outcome: Some(outcome),
+            placing,
+            abandon: Some(abandon),
+            buffer: String::new(),
+            columns: Vec::new(),
+            progress: Progress::default(),
+            report: Box::new(report),
+            reported: Instant::now(),
+            failure: None,
+        })
+    }
+
+    /// Writes the header.
+    pub fn start(&mut self, columns: impl IntoIterator<Item = impl Into<String>>) {
+        self.columns = columns.into_iter().map(Into::into).collect();
+        self.buffer.push(FILE_MARK);
+
+        for (index, name) in self.columns.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push(',');
+            }
+
+            push_cell(&mut self.buffer, name, ',');
+        }
+
+        self.buffer.push_str("\r\n");
+    }
+
+    pub fn started(&self) -> bool {
+        !self.columns.is_empty()
+    }
+
+    /// Writes one row. `cell` gives the text of a column, or why it has none.
+    pub async fn row<'a>(
+        &mut self,
+        cancel: &CancellationToken,
+        cell: impl Fn(usize) -> Result<Option<Cow<'a, str>>, String>,
+    ) -> Result<(), Stopped> {
+        for index in 0..self.columns.len() {
+            if index > 0 {
+                self.buffer.push(',');
+            }
+
+            let text = match cell(index) {
+                Ok(text) => text.unwrap_or_default(),
+                Err(reason) => {
+                    self.failure = Some(format!(
+                        "Row {}, column \"{}\": {reason}",
+                        self.progress.rows + 1,
+                        self.columns[index]
+                    ));
+                    return Err(Stopped);
+                }
+            };
+            push_cell(&mut self.buffer, &text, ',');
+
+            if text.len() > CHUNK {
+                // Let the other sessions run between large values.
+                drop(text);
+                tokio::task::yield_now().await;
+            }
+        }
+
+        self.buffer.push_str("\r\n");
+        self.progress.rows += 1;
+
+        if self.reported.elapsed() >= REPORT_EVERY {
+            self.report();
+        }
+
+        if self.buffer.len() >= CHUNK {
+            self.deliver(cancel).await?;
+        }
+
+        Ok(())
+    }
+
+    fn report(&mut self) {
+        self.reported = Instant::now();
+        let mut progress = self.progress;
+        progress.bytes += self.buffer.len() as u64;
+        (self.report)(progress);
+    }
+
+    /// Whether to read the rest without writing it, now that `row` has stopped.
+    /// Stopping a query can cost the open transaction, and a file that failed
+    /// is no reason for that. A cancel is.
+    pub fn read_on(&mut self, in_transaction: bool) -> bool {
+        let read_on = in_transaction && self.failure.is_some();
+
+        if read_on {
+            self.progress.draining = true;
+            self.report();
+        }
+
+        read_on
+    }
+
+    /// Hands the buffer to the writer, and waits while too much is waiting.
+    async fn deliver(&mut self, cancel: &CancellationToken) -> Result<(), Stopped> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+
+        let size = self.buffer.len().min(ROOM) as u32;
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Stopped),
+            permit = self.room.clone().acquire_many_owned(size) => permit,
+        };
+        let sent = match (permit, &self.sender) {
+            (Ok(permit), Some(sender)) => {
+                self.progress.bytes += self.buffer.len() as u64;
+                sender
+                    .send(Message::Chunk(std::mem::take(&mut self.buffer), permit))
+                    .is_ok()
+            }
+            _ => false,
+        };
+
+        if !sent {
+            let ended = match self.outcome.take() {
+                Some(outcome) => outcome.await.ok(),
+                None => None,
+            };
+            self.failure = Some(match ended {
+                Some(Err(error)) => error,
+                _ => NO_ANSWER.to_owned(),
+            });
+            return Err(Stopped);
+        }
+
+        // A fast query must not keep the other sessions waiting.
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Records why the file cannot be complete.
+    pub fn fail(&mut self, reason: impl Into<String>) -> Stopped {
+        self.failure.get_or_insert(reason.into());
+        Stopped
+    }
+
+    /// Puts the file in its place, once every row is in it.
+    pub async fn publish(mut self, cancel: &CancellationToken) -> Result<(Progress, Option<OtherName>), CsvError> {
+        if self.deliver(cancel).await.is_err() {
+            return Err(self.discard().await);
+        }
+
+        let (Some(sender), Some(mut outcome)) = (self.sender.take(), self.outcome.take()) else {
+            return Err(self.discard().await);
+        };
+        let _ = sender.send(Message::Publish);
+
+        let saved = tokio::select! {
+            biased;
+            saved = &mut outcome => saved,
+            _ = cancel.cancelled() => {
+                match tokio::time::timeout(DISK_TIMEOUT, &mut outcome).await {
+                    Ok(saved) => saved,
+                    // Whether it appears is only known once the rename is over.
+                    Err(_) if self.placing.load(Ordering::SeqCst) => outcome.await,
+                    Err(_) => return Err(CsvError::Failed(NO_ANSWER.into())),
+                }
+            }
+        };
+
+        match saved {
+            Ok(Ok(other)) => Ok((self.progress, other)),
+            Ok(Err(_)) if cancel.is_cancelled() => Err(CsvError::Cancelled),
+            Ok(Err(error)) => Err(CsvError::Failed(error)),
+            Err(_) => Err(CsvError::Failed(NO_ANSWER.into())),
+        }
+    }
+
+    /// Deletes the unfinished file. Returns why there is no file.
+    pub async fn discard(mut self) -> CsvError {
+        self.sender = None;
+        self.abandon = None;
+        let deleted = match self.outcome.take() {
+            Some(outcome) => tokio::time::timeout(DISK_TIMEOUT, outcome).await.is_ok(),
+            None => true,
+        };
+
+        match self.failure {
+            Some(failure) => CsvError::Failed(failure),
+            None if !deleted => CsvError::Failed(NO_ANSWER.into()),
+            None => CsvError::Cancelled,
+        }
+    }
+}
+
+const NO_ANSWER: &str = "The disk does not answer, so an unfinished .part file may be left next to the chosen file.";
+
+struct WriterThread {
+    messages: Receiver<Message>,
+    stop: CancellationToken,
+    placing: Arc<AtomicBool>,
+}
+
+impl WriterThread {
+    /// Returning drops `part`, which deletes a file that was not published.
+    fn run(self, mut part: PartFile<impl Disk>) -> Saved {
+        let failed = |error: io::Error| error.to_string();
+
+        while let Ok(message) = self.messages.recv() {
+            if self.stop.is_cancelled() {
+                break;
+            }
+
+            match message {
+                Message::Chunk(text, _permit) => part.write(text.as_bytes()).map_err(failed)?,
+                Message::Publish => {
+                    part.complete().map_err(failed)?;
+                    self.placing.store(true, Ordering::SeqCst);
+
+                    if self.stop.is_cancelled() {
+                        break;
+                    }
+
+                    return part.publish().map_err(failed);
+                }
+            }
+        }
+
+        Err("Cancelled.".into())
+    }
 }
 
 #[cfg(test)]
@@ -391,6 +752,11 @@ mod tests {
                 .collect();
             files.sort();
             files
+        }
+
+        /// Does not read the files, which may be deleted meanwhile.
+        fn is_empty(&self) -> bool {
+            fs::read_dir(&self.0).unwrap().next().is_none()
         }
 
         /// Asserts what is in the folder: name, text, name, text.
@@ -440,6 +806,7 @@ mod tests {
     fn write_with(disk: &BadDisk, target: &Path) -> io::Result<Option<OtherName>> {
         let mut part = PartFile::create(target, disk)?;
         part.write(b"new")?;
+        part.complete()?;
         part.publish()
     }
 
@@ -451,6 +818,7 @@ mod tests {
         part.write(b"new ").unwrap();
         assert_eq!(fs::read_to_string(folder.target()).unwrap(), "old");
         part.write(b"rows").unwrap();
+        part.complete().unwrap();
         part.publish().unwrap();
         folder.holds(&[("people.csv", "new rows")]);
     }
@@ -542,6 +910,7 @@ mod tests {
         let mut part = PartFile::create(&folder.target(), RealDisk).unwrap();
         part.write(b"new").unwrap();
         fs::write(folder.target(), "other").unwrap();
+        part.complete().unwrap();
         assert_eq!(part.publish().unwrap().unwrap().name, "people (2).csv");
         folder.holds(&[("people (2).csv", "new"), ("people.csv", "other")]);
     }
@@ -583,6 +952,7 @@ mod tests {
             let plain = part.part.to_string_lossy().replace(r"\\?\", "");
             assert_eq!(icacls(Path::new(&plain), &[]), set);
             part.write(b"new").unwrap();
+            part.complete().unwrap();
             part.publish().unwrap();
             assert_eq!(icacls(&folder.target(), &[]), set);
             folder.holds(&[("people.csv", "new")]);
@@ -614,5 +984,267 @@ mod tests {
 
         let saved = save(folder.0.join("missing").join("a.csv"), String::new(), || {});
         assert!(saved.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    }
+
+    /// A disk that can be made to stop, or to fail at a call.
+    #[derive(Clone, Default)]
+    struct SlowDisk {
+        stalled: Arc<AtomicBool>,
+        full: Arc<AtomicBool>,
+        written: Arc<AtomicU64>,
+        /// Stops in the rename instead of in the writes.
+        stall_rename: bool,
+    }
+
+    impl SlowDisk {
+        fn wait(&self) {
+            while self.stalled.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    impl Disk for SlowDisk {
+        fn write(&self, file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+            if !self.stall_rename {
+                self.wait();
+            }
+            if self.full.load(Ordering::SeqCst) {
+                return Err(full());
+            }
+            self.written.fetch_add(1, Ordering::SeqCst);
+            file.write_all(bytes)
+        }
+
+        fn rename(&self, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+            if self.stall_rename {
+                self.wait();
+            }
+            RealDisk.rename(from, to, replace)
+        }
+    }
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    async fn open(folder: &Folder, disk: &SlowDisk, cancel: &CancellationToken) -> CsvOut {
+        let mut out = CsvOut::open_on(folder.target(), disk.clone(), cancel, |_| {})
+            .await
+            .unwrap();
+        out.start(["id", "text"]);
+        out
+    }
+
+    async fn add(out: &mut CsvOut, cancel: &CancellationToken, text: &str) -> Result<(), Stopped> {
+        out.row(cancel, |i| {
+            Ok(Some(if i == 0 { "1".into() } else { text.to_owned().into() }))
+        })
+        .await
+    }
+
+    #[test]
+    fn streams_the_same_file_as_a_save() {
+        let folder = Folder::new();
+        run(async {
+            let cancel = CancellationToken::new();
+            let (sent, reports) = channel();
+            let mut out = CsvOut::open(folder.target(), &cancel, move |p| sent.send(p).unwrap())
+                .await
+                .unwrap();
+            out.start(["a,b", "c"]);
+            let rows = [[Some("say \"hi\""), None], [Some(""), Some("日本\r\n")]];
+
+            for row in rows {
+                out.row(&cancel, |i| Ok(row[i].map(Cow::Borrowed))).await.unwrap();
+            }
+
+            // More than fits in the room at once.
+            let large = "x".repeat(CHUNK + 1);
+            for _ in 0..12 {
+                out.row(&cancel, |_| Ok(Some(Cow::Borrowed(large.as_str()))))
+                    .await
+                    .unwrap();
+            }
+
+            folder
+                .0
+                .join("people.csv")
+                .try_exists()
+                .unwrap()
+                .then(|| panic!("too early"));
+            std::thread::sleep(REPORT_EVERY);
+            out.row(&cancel, |_| Ok(None)).await.unwrap();
+            let (done, other) = out.publish(&cancel).await.unwrap();
+            assert_eq!((done.rows, other), (15, None));
+
+            let text = fs::read_to_string(folder.target()).unwrap();
+            assert_eq!(text.len() as u64, done.bytes);
+            assert!(text.starts_with("\u{feff}\"a,b\",c\r\n\"say \"\"hi\"\"\",\r\n,\"日本\r\n\"\r\nxxx"));
+            assert!(text.ends_with("xxx\r\n,\r\n"));
+            assert_eq!(reports.try_iter().last().unwrap().rows, 15);
+        });
+        assert_eq!(folder.files().len(), 1);
+    }
+
+    #[test]
+    fn a_stalled_disk_holds_up_only_its_own_query() {
+        let folder = Folder::new();
+        let disk = SlowDisk::default();
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &disk, &cancel).await;
+            disk.stalled.store(true, Ordering::SeqCst);
+            let large = "x".repeat(CHUNK);
+            let mut accepted = 0;
+            let filling = async {
+                while add(&mut out, &cancel, &large).await.is_ok() {
+                    accepted += 1;
+                }
+            };
+            let others = async {
+                // Runs although the writer is stuck, and stops the wait.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            };
+            let started = Instant::now();
+            tokio::join!(filling, others);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!((6..=8).contains(&accepted), "{accepted}");
+            assert_eq!(out.failure(), None);
+            disk.stalled.store(false, Ordering::SeqCst);
+            assert_eq!(out.discard().await, CsvError::Cancelled);
+        });
+        folder.holds(&[]);
+    }
+
+    #[test]
+    fn a_full_disk_stops_the_rows() {
+        let folder = Folder::new();
+        fs::write(folder.target(), "old").unwrap();
+        let disk = SlowDisk::default();
+        disk.full.store(true, Ordering::SeqCst);
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &disk, &cancel).await;
+            let large = "x".repeat(CHUNK);
+            while add(&mut out, &cancel, &large).await.is_ok() {}
+            let failure = out.failure().unwrap().to_owned();
+            assert_eq!(out.discard().await, CsvError::Failed(failure));
+
+            // Noticed only at the end.
+            let mut out = open(&folder, &disk, &cancel).await;
+            add(&mut out, &cancel, "small").await.unwrap();
+            assert!(matches!(out.publish(&cancel).await, Err(CsvError::Failed(_))));
+        });
+        folder.holds(&[("people.csv", "old")]);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_written_names_its_place() {
+        let folder = Folder::new();
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &SlowDisk::default(), &cancel).await;
+            add(&mut out, &cancel, "fine").await.unwrap();
+            let bad = |i| if i == 0 { Ok(None) } else { Err("not a date".to_owned()) };
+            out.row(&cancel, bad).await.unwrap_err();
+            let error = CsvError::Failed("Row 2, column \"text\": not a date".into());
+            assert_eq!(out.discard().await, error);
+        });
+        folder.holds(&[]);
+    }
+
+    #[test]
+    fn a_cancel_counts_until_the_file_is_placed() {
+        let folder = Folder::new();
+        run(async {
+            // Before the last check.
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &SlowDisk::default(), &cancel).await;
+            add(&mut out, &cancel, "a").await.unwrap();
+            cancel.cancel();
+            assert_eq!(out.publish(&cancel).await, Err(CsvError::Cancelled));
+            folder.holds(&[]);
+
+            // The disk hangs in a write.
+            let cancel = CancellationToken::new();
+            let disk = SlowDisk::default();
+            let mut out = open(&folder, &disk, &cancel).await;
+            add(&mut out, &cancel, "a").await.unwrap();
+            disk.stalled.store(true, Ordering::SeqCst);
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            };
+            let (saved, ()) = tokio::join!(out.publish(&cancel), stop);
+            assert_eq!(saved, Err(CsvError::Failed(NO_ANSWER.into())));
+            // Its file is still claimed, and goes once the disk answers.
+            let again = CsvOut::open(folder.target(), &CancellationToken::new(), |_| {}).await;
+            assert!(matches!(again, Err(CsvError::Failed(_))));
+            disk.stalled.store(false, Ordering::SeqCst);
+            while !folder.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // In the rename: too late, so the answer is the truth.
+            let cancel = CancellationToken::new();
+            let disk = SlowDisk {
+                stall_rename: true,
+                ..Default::default()
+            };
+            let mut out = open(&folder, &disk, &cancel).await;
+            add(&mut out, &cancel, "a").await.unwrap();
+            disk.stalled.store(true, Ordering::SeqCst);
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+                tokio::time::sleep(DISK_TIMEOUT + Duration::from_millis(100)).await;
+                disk.stalled.store(false, Ordering::SeqCst);
+            };
+            let (saved, ()) = tokio::join!(out.publish(&cancel), stop);
+            assert!(saved.is_ok());
+        });
+        folder.holds(&[("people.csv", "\u{feff}id,text\r\n1,a\r\n")]);
+    }
+
+    #[test]
+    fn a_dropped_output_does_not_write_what_is_waiting() {
+        let folder = Folder::new();
+        let disk = SlowDisk::default();
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &disk, &cancel).await;
+            disk.stalled.store(true, Ordering::SeqCst);
+            for _ in 0..5 {
+                add(&mut out, &cancel, &"x".repeat(CHUNK)).await.unwrap();
+            }
+        });
+        // Only the write that was going on ends.
+        let written = disk.written.clone();
+        disk.stalled.store(false, Ordering::SeqCst);
+        while !folder.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(written.load(Ordering::SeqCst) <= 1);
+    }
+
+    #[test]
+    fn dropping_the_output_deletes_the_file() {
+        let folder = Folder::new();
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &SlowDisk::default(), &cancel).await;
+            add(&mut out, &cancel, "a").await.unwrap();
+        });
+        let started = Instant::now();
+        while !folder.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

@@ -20,11 +20,12 @@ use tokio_util::sync::CancellationToken;
 use super::mssql_messages::MessageCapture;
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ObjectKind, ParamStatement, Sink, check_one_row, is_unreachable_tcp_error,
-    mentions_transaction_control, statement_label,
+    ExecEvent, ExecOptions, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink, check_one_row, connection_number,
+    is_unreachable_tcp_error, mentions_transaction_control, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
-use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
+use crate::csv_file::CsvOut;
+use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long, hex_text};
 use crate::sqltext;
 
 type TdsClient = Client<Compat<Counted>>;
@@ -118,6 +119,7 @@ pub struct Conn {
     request: ConnectRequest,
     in_transaction: bool,
     lost_transaction: bool,
+    number: u64,
 }
 
 impl Conn {
@@ -129,6 +131,7 @@ impl Conn {
             request: request.clone(),
             in_transaction: false,
             lost_transaction: false,
+            number: connection_number(),
         };
         let product = conn.product().await?;
         Ok((conn, product))
@@ -172,6 +175,10 @@ impl Conn {
 
     pub async fn close(self) {
         let _ = self.client.close().await;
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -236,6 +243,7 @@ impl Conn {
     /// After an interrupted read the stream can be out of step; start over.
     async fn reconnect(&mut self) -> DbResult<()> {
         (self.client, self.received) = open(&self.request).await?;
+        self.number = connection_number();
         // The server rolls back what the old connection had open.
         self.lost_transaction |= self.in_transaction;
         self.in_transaction = false;
@@ -468,6 +476,126 @@ impl Conn {
 
         match failure {
             Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn open_transactions(&mut self) -> DbResult<i32> {
+        let row = self
+            .client
+            .simple_query("SELECT @@TRANCOUNT")
+            .await
+            .map_err(to_error)?
+            .into_row()
+            .await
+            .map_err(to_error)?;
+        row.and_then(|row| row.get(0))
+            .ok_or_else(|| DbError::new("The server did not say whether a transaction is open."))
+    }
+
+    pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        // `GO` is not SQL: the server must not see it.
+        let batches = sqltext::split_go_batches(sql);
+        let [batch] = batches.as_slice() else {
+            return Err(DbError::new(ONE_RESULT));
+        };
+        let first_line = sqltext::line_of(sql, batch.start);
+        let sql = &sql[batch.clone()];
+
+        self.in_transaction = settle(self.open_transactions(), cancel).await? > 0;
+        let number = self.number;
+
+        // sp_executesql, which `query` uses, puts the settings back when it
+        // returns. All on the first line, so that line numbers stay right.
+        let implicit = if self.in_transaction {
+            ""
+        } else {
+            "SET IMPLICIT_TRANSACTIONS OFF; "
+        };
+        let text = format!("SET ROWCOUNT 0; SET TEXTSIZE -1; {implicit}{sql}");
+        let outcome = self
+            .export_rows(&text, out, cancel)
+            .await
+            .map_err(|error| error.with_line_offset(first_line));
+
+        // A new connection has no transaction: `reconnect` took note of that.
+        if self.number != number || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        // With XACT_ABORT on, a query that was stopped or failed ended it.
+        self.in_transaction = settle(self.open_transactions(), cancel).await? > 0;
+        outcome
+    }
+
+    async fn export_rows(&mut self, text: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
+        let in_transaction = self.in_transaction;
+        let mut stopped = false;
+        let mut failure = None;
+
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        'read: {
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                stream = self.client.query(text, &[]) => Some(stream),
+            };
+            let Some(stream) = stream else {
+                stopped = true;
+                break 'read;
+            };
+            let mut stream = stream.map_err(to_error)?;
+
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        // The driver can stop a query only between rows.
+                        while_receiving(stream.finish_token(), &self.received, ROW_TIMEOUT, STOP_LIMIT).await;
+                        stopped = true;
+                        break;
+                    }
+                    item = stream.try_next() => item,
+                };
+
+                let written = match item {
+                    Ok(None) => break,
+                    Ok(Some(_)) if out.failure().is_some() => Ok(()),
+                    Ok(Some(QueryItem::Metadata(_))) if out.started() => Err(out.fail(ONE_RESULT)),
+                    Ok(Some(QueryItem::Metadata(meta))) => {
+                        out.start(meta.columns().iter().map(|c| c.name()));
+                        Ok(())
+                    }
+                    Ok(Some(QueryItem::Row(row))) => {
+                        let cells: Vec<_> = row.cells().collect();
+                        out.row(cancel, |i| file_text(cells[i].0.column_type(), cells[i].1))
+                            .await
+                    }
+                    Err(error) => {
+                        failure = Some(to_error(error));
+                        break;
+                    }
+                };
+
+                if written.is_err() && !out.read_on(in_transaction) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if stopped {
+            self.stop_running(in_transaction).await?;
+            return Err(DbError::cancelled());
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None if out.failure().is_some() => Err(DbError::cancelled()),
+            None if !out.started() => Err(DbError::new(NO_COLUMNS)),
             None => Ok(()),
         }
     }
@@ -919,6 +1047,41 @@ pub fn cell_text<'a>(data: &'a ColumnData<'static>) -> Option<Cow<'a, str>> {
         ColumnData::Binary(Some(bytes)) => Some(Cow::Owned(binary_preview(bytes))),
         other => full_text(other),
     }
+}
+
+/// Text of a value for a file: uncut, and never a wrong or missing value.
+fn file_text<'a>(column: ColumnType, data: &'a ColumnData<'static>) -> Result<Option<Cow<'a, str>>, String> {
+    /// Larger amounts do not fit in a float with four decimals.
+    const EXACT_MONEY: f64 = 900_719_925_474.0;
+
+    match data {
+        ColumnData::Binary(Some(bytes)) => return Ok(Some(Cow::Owned(hex_text(bytes)))),
+        // Only the original driver reads money as a float.
+        ColumnData::F64(Some(amount))
+            if matches!(column, ColumnType::Money | ColumnType::Money4) && amount.abs() > EXACT_MONEY =>
+        {
+            return Err("this build cannot read such a large money value exactly. Cast it to decimal(19, 4).".into());
+        }
+        _ => {}
+    }
+
+    let text = full_text(data);
+    let unreadable = text.is_none()
+        && matches!(
+            data,
+            ColumnData::DateTime(Some(_))
+                | ColumnData::SmallDateTime(Some(_))
+                | ColumnData::DateTime2(Some(_))
+                | ColumnData::Date(Some(_))
+                | ColumnData::Time(Some(_))
+                | ColumnData::DateTimeOffset(Some(_))
+        );
+
+    if unreadable {
+        return Err("this date or time cannot be read.".into());
+    }
+
+    Ok(text)
 }
 
 /// Display text for one cell, uncut.
