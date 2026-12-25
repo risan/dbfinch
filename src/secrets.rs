@@ -148,15 +148,15 @@ pub fn migrate_password(connection_id: &str, user: &str) -> Result<(), String> {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
     use super::*;
 
-    /// Windows can lose a deletion while another thread changes the vault. The
-    /// app changes it from one thread only.
-    fn take_turns() -> MutexGuard<'static, ()> {
-        static VAULT: Mutex<()> = Mutex::new(());
-        VAULT.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Windows can lose a change while another thread or program changes the
+    /// vault, such as a second run of these tests. The app has one thread for it.
+    fn take_turns() -> std::fs::File {
+        let path = std::env::temp_dir().join("dbfinch-vault-tests.lock");
+        let file = std::fs::File::create(path).unwrap();
+        file.lock().unwrap();
+        file
     }
 
     #[test]

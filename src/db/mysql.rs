@@ -577,6 +577,21 @@ impl Conn {
             return Err(DbError::new(OPEN_TRANSACTION));
         }
 
+        // In these modes a text can end before the place where the guard saw its
+        // end, and what follows can be a call.
+        if sql.contains('\\') {
+            let mode = settle(self.setting("sql_mode"), cancel).await?.unwrap_or_default();
+
+            if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"]
+                .into_iter()
+                .find(|m| mode.contains(m))
+            {
+                return Err(DbError::new(format!(
+                    "A plan is not possible with a backslash in the statement while sql_mode has {mode}."
+                )));
+            }
+        }
+
         // The server refuses the plan of a write in a read-only transaction.
         let (scope, mut undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));
         self.open_scope(&scope, cancel).await?;
@@ -591,20 +606,12 @@ impl Conn {
             return Err(DbError::cancelled());
         }
 
-        // The server can run a function to plan with its result. Not all it
-        // does can be undone: rows in MyISAM tables, locks, variables.
-        if let Some(function) = settle(self.stored_function_in(sql), cancel).await? {
-            return Err(DbError::new(format!(
-                "A plan is not possible with {function}, because MySQL can run a stored function while it plans."
-            )));
-        }
-
         let tree = self.ask_explain("TREE", sql, cancel).await.map_err(|error| {
             if error.message.starts_with("ERROR 1791 ") {
                 return DbError::new("Query plans need MySQL 8.0.18 or newer.");
             }
 
-            // Without a function in the text, it is in a view.
+            // The guard lets no such function through, so it is in a view.
             if error.message.starts_with("ERROR 1792 ") && guard::is_query(Engine::MySql, sql) {
                 let reason = "Without a transaction, DBFinch asks for the plan of a query read-only, and this query \
                               calls a function that writes.";
@@ -631,34 +638,16 @@ impl Conn {
 
     /// The format of plans as JSON. Servers before 8.3 have only one.
     async fn json_version(&mut self) -> DbResult<Option<String>> {
-        let sql = "SHOW SESSION VARIABLES LIKE 'explain_json_format_version'";
-        let row: Option<Row> = self.conn()?.query_first(sql).await.map_err(to_error)?;
-        row.map_or(Ok(None), |row| read(&row, 1))
+        match self.setting("explain_json_format_version").await {
+            Err(error) if error.message.starts_with("ERROR 1193 ") => Ok(None),
+            version => version,
+        }
     }
 
-    /// The first stored function that the text calls itself.
-    async fn stored_function_in(&mut self, sql: &str) -> DbResult<Option<String>> {
-        let names = guard::called_names(sql);
-
-        if names.is_empty() {
-            return Ok(None);
-        }
-
-        let mut either = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-
-        for (database, name) in names {
-            either.push("(routine_schema = COALESCE(?, DATABASE()) AND routine_name = ?)");
-            values.push(database.into());
-            values.push(name.into());
-        }
-
-        let query = format!(
-            "SELECT CONCAT(routine_schema, '.', routine_name) FROM information_schema.routines \
-             WHERE routine_type = 'FUNCTION' AND ({}) LIMIT 1",
-            either.join(" OR ")
-        );
-        let row: Option<Row> = self.conn()?.exec_first(query, values).await.map_err(to_error)?;
+    async fn setting(&mut self, name: &str) -> DbResult<Option<String>> {
+        // Without LIMIT, `sql_select_limit = 0` hides the row.
+        let sql = format!("SELECT CAST(@@SESSION.{name} AS CHAR) LIMIT 1");
+        let row: Option<Row> = self.conn()?.query_first(sql).await.map_err(to_error)?;
         row.map_or(Ok(None), |row| read(&row, 0))
     }
 

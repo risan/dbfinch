@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use dbfinch::config::Engine;
 use dbfinch::db::{ConnectRequest, DbClient, DbError, ExecOptions};
-use dbfinch::guard::check_plan;
+use dbfinch::guard::{MYSQL_FUNCTIONS, MYSQL_WORDS, MYSQL_WORDS_WITHOUT_SPACE, check_plan};
 use dbfinch::plan::Plan;
-use dbfinch::worker::{Command, Event};
+use dbfinch::worker::{Command, Event, WorkerHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::common::*;
@@ -624,7 +624,11 @@ pub async fn mysql(request: &ConnectRequest) {
     let (rows, _) = run_with(&mut client, version, ExecOptions::default(), &CancellationToken::new()).await;
 
     if rows.results.iter().any(|result| result.table.row_count() > 0) {
-        run(&mut client, "SET SESSION explain_json_format_version = 2").await;
+        run(
+            &mut client,
+            "SET SESSION explain_json_format_version = 2, sql_select_limit = 0",
+        )
+        .await;
         let plan = explain(&mut client, "DELETE FROM plan_rows WHERE id = 1")
             .await
             .unwrap();
@@ -633,12 +637,32 @@ pub async fn mysql(request: &ConnectRequest) {
             "{}",
             plan.raw
         );
+        run(&mut client, "SET SESSION sql_select_limit = DEFAULT").await;
         let now = scalar(&mut client, "SELECT @@explain_json_format_version").await;
         assert_eq!(now.as_deref(), Some("2"));
     }
 
     assert_eq!(client.connection_number(), number);
-    through_the_worker(&MYSQL, request);
+    let kill = "SELECT CAST(MAX(id) AS CHAR) FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID()";
+    let worker = through_the_worker(&MYSQL, request);
+    let id = scalar(&mut client, kill).await.expect("the connection of the worker");
+    run(&mut client, &format!("KILL {id}")).await;
+    // The tab must learn that its settings and temporary tables are gone.
+    worker.send(Command::Explain {
+        session: 1,
+        run_id: 7,
+        sql: "SELECT 1".into(),
+        read_only: false,
+    });
+
+    loop {
+        let event = worker.events.recv_timeout(Duration::from_secs(20)).expect("an event");
+
+        if let Event::Explained { new_connection, .. } = event {
+            assert!(new_connection);
+            break;
+        }
+    }
 }
 
 /// MySQL runs a function while it plans when that gives it a constant. What
@@ -647,33 +671,65 @@ async fn functions_of_mysql(client: &mut DbClient) {
     for sql in [
         "CREATE FUNCTION plan_lock() RETURNS int DETERMINISTIC RETURN GET_LOCK('plan_lock', 0)",
         "CREATE FUNCTION plan_variable() RETURNS int DETERMINISTIC BEGIN SET @plan = 1; RETURN 1; END",
-        "CREATE TABLE plan_parts (id int NOT NULL PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 4",
         "CREATE VIEW plan_view AS SELECT id FROM plan_rows WHERE id IN (plan_write(), 2)",
+        "CREATE FUNCTION `count`(a int) RETURNS int DETERMINISTIC BEGIN SET @plan = a; RETURN 1; END",
+        "CREATE FUNCTION `upper`(a text) RETURNS int DETERMINISTIC BEGIN SET @plan = 3; RETURN 1; END",
         "SET @plan = NULL",
     ] {
         run(client, sql).await;
     }
 
-    for sql in [
-        "UPDATE plan_rows SET note = 'x' WHERE id IN (plan_write(), 2)",
-        "DELETE FROM plan_rows WHERE id IN (plan_write(), 2)",
-        "DELETE FROM plan_rows WHERE id IN (jbdb_scratch . `plan_write` /* a */ (), 2)",
-        "DELETE FROM plan_rows WHERE id IN (PLAN_WRITE(), 2)",
-        "INSERT INTO plan_parts (id) VALUES (plan_write())",
-        "INSERT INTO plan_rows (id) SELECT id FROM plan_rows WHERE id IN (plan_variable(), 2)",
-        "INSERT INTO plan_log SELECT plan_write() FROM plan_rows",
-        "SELECT id FROM plan_rows WHERE id IN (plan_lock(), 2)",
-        "SELECT id FROM plan_rows WHERE id IN (plan_variable(), 2)",
-        "SELECT plan_write() FROM plan_rows",
-    ] {
-        let error = explain(client, sql).await.unwrap_err();
+    // The guard lets only names through that this server has itself.
+    let known = MYSQL_FUNCTIONS.iter().map(|name| format!("`{name}`()"));
+    let words = MYSQL_WORDS.iter().chain(MYSQL_WORDS_WITHOUT_SPACE);
+
+    for call in known.chain(words.map(|name| format!("{name}()"))) {
+        let sql = format!("SELECT {call}");
+        let (_, end) = run_with(client, &sql, ExecOptions::default(), &CancellationToken::new()).await;
+        let message = end.err().map(|error| error.message).unwrap_or_default();
+        let unknown = ["ERROR 1305", "ERROR 1630", "ERROR 1046"];
         assert!(
-            error.message.contains("can run a stored function"),
-            "{sql}: {}",
-            error.message
+            !unknown.iter().any(|code| message.starts_with(code)),
+            "{sql}: {message}"
         );
+    }
+
+    // So a stored function does not run, whatever its name.
+    explain(
+        client,
+        "SELECT id FROM plan_rows WHERE note IN (UPPER('a'), upper ('b'), `upper`('c'))",
+    )
+    .await
+    .unwrap();
+    assert_eq!(scalar(client, "SELECT @plan").await, None);
+
+    for sql in ["SELECT `count`(7)", "SELECT count (7)"] {
+        assert!(check_plan(Engine::MySql, sql, false).is_err());
+        run(client, sql).await;
+        assert_eq!(scalar(client, "SELECT @plan").await.as_deref(), Some("7"), "{sql}");
+        run(client, "SET @plan = NULL").await;
+    }
+
+    // In these modes the guard and the server can see different texts.
+    let hidden = "DELETE FROM plan_rows WHERE note <> '\\' AND id IN (plan_write(), 2) -- '";
+    let quoted = "SELECT 1 AS \"\\\", id FROM plan_rows WHERE id IN (plan_variable(), 2) -- \"";
+
+    for (mode, sql) in [("NO_BACKSLASH_ESCAPES", hidden), ("ANSI_QUOTES", quoted)] {
+        assert_eq!(check_plan(Engine::MySql, sql, false), Ok(()));
+        run(
+            client,
+            &format!("SET SESSION sql_mode = '{mode}', sql_select_limit = 0"),
+        )
+        .await;
+        let error = explain(client, sql).await.unwrap_err();
+        run(client, "SET SESSION sql_mode = DEFAULT, sql_select_limit = DEFAULT").await;
+        assert!(error.message.contains(mode), "{}", error.message);
         MYSQL.check(client, "3-0-2", sql).await;
     }
+
+    explain(client, "SELECT * FROM plan_rows WHERE note = 'a\\'b'")
+        .await
+        .unwrap();
 
     // Inside a view it is not found, but a query cannot write.
     let error = explain(client, "SELECT * FROM plan_view").await.unwrap_err();
@@ -688,7 +744,7 @@ async fn functions_of_mysql(client: &mut DbClient) {
 }
 
 /// The guard is checked again there, and a plan opens no transaction.
-fn through_the_worker(dialect: &Dialect, request: &ConnectRequest) {
+fn through_the_worker(dialect: &Dialect, request: &ConnectRequest) -> WorkerHandle {
     let delete = dialect.text("DELETE FROM {rows}");
     let select = dialect.text("SELECT * FROM {rows}");
     let worker = dbfinch::worker::start(std::sync::Arc::new(|| {}));
@@ -750,4 +806,5 @@ fn through_the_worker(dialect: &Dialect, request: &ConnectRequest) {
     let (plan, open) = answer(6);
     assert_eq!(plan.unwrap_err().message, OPEN);
     assert!(open);
+    worker
 }
