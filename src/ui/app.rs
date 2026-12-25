@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use crate::config::{self, APP_NAME, AppDirs, Connection, Engine, EnvTag, SavedState, SavedTab, Settings, ThemeChoice};
+use crate::csv_file;
 use crate::db::{ColumnInfo, ConnectRequest, DbError, DbObject, ExecEvent, ExecOptions, ServerInfo};
 use crate::editsql::{EditTarget, TableView};
 use crate::guard;
@@ -282,6 +284,13 @@ pub struct TestState {
     pub result: Option<Result<ServerInfo, DbError>>,
 }
 
+/// A CSV file that is being written.
+pub struct Save {
+    pub file: String,
+    pub rows: usize,
+    pub result: Receiver<csv_file::Saved>,
+}
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -309,6 +318,8 @@ pub struct App {
     pub value_requests: HashMap<u64, (u64, usize, usize)>,
     pub apply_runs: HashMap<u64, u64>,
     pub updater: Updater,
+    pub saves: Vec<Save>,
+    pub repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl App {
@@ -334,7 +345,7 @@ impl App {
         let repaint_ctx = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
         let worker = worker::start(repaint.clone());
-        let updater = Updater::new(dirs.clone(), repaint);
+        let updater = Updater::new(dirs.clone(), repaint.clone());
         let history = History::new(dirs.clone());
 
         let mut app = Self {
@@ -363,6 +374,8 @@ impl App {
             value_requests: HashMap::new(),
             apply_runs: HashMap::new(),
             updater,
+            saves: Vec::new(),
+            repaint,
         };
 
         app.apply_theme_choice(ctx);
@@ -1962,6 +1975,8 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::config::TestDir;
 
@@ -2246,6 +2261,93 @@ mod tests {
         assert!(missing(&app)[0].contains("still running"));
         app.on_finished(session, run_id, Err(DbError::cancelled()), Duration::ZERO, false);
         assert!(missing(&app)[0].contains("stopped before it finished"));
+    }
+
+    #[test]
+    fn a_saved_file_is_reported_once_it_is_written() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let ctx = egui::Context::default();
+        let mut save = |path: PathBuf| {
+            app.save_file(path, "id\r\n1\r\n".into(), 1_204);
+            let started = Instant::now();
+
+            while !app.saves.is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+                app.follow_saves(&ctx);
+            }
+
+            match app.dialogs.pop() {
+                Some(Dialog::Notice { title, .. }) => title,
+                _ => app.toasts.last().unwrap().to_owned(),
+            }
+        };
+        let path = temp.dirs().root.join("users.csv");
+        assert_eq!(save(path.clone()), "Saved 1,204 rows");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "id\r\n1\r\n");
+
+        let nowhere = temp.dirs().root.join("missing").join("users.csv");
+        assert_eq!(save(nowhere), "Could not save users.csv");
+    }
+
+    #[test]
+    fn closing_the_window_waits_for_a_file() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let ctx = egui::Context::default();
+        let start = |app: &mut App| {
+            let (finish, result) = std::sync::mpsc::channel();
+            app.saves.push(Save {
+                file: "users.csv".into(),
+                rows: 1,
+                result,
+            });
+            finish
+        };
+        // One frame; returns whether the window may close, and asked to.
+        let frame = |app: &mut App, close: bool| {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.events.extend(close.then_some(egui::ViewportEvent::Close));
+            let mut output = ctx.run_ui(input, |ui| {
+                app.follow_saves(ui.ctx());
+                app.guard_close(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            let held = commands.contains(&egui::ViewportCommand::CancelClose);
+            (close && !held, commands.contains(&egui::ViewportCommand::Close))
+        };
+
+        assert_eq!(frame(&mut app, true), (true, false), "nothing to wait for");
+
+        let finish = start(&mut app);
+        assert_eq!(frame(&mut app, true), (false, false));
+        assert!(matches!(app.dialogs[..], [Dialog::FinishingSaves]));
+        assert_eq!(frame(&mut app, false), (false, false));
+        finish.send(Ok(None)).unwrap();
+        assert_eq!(frame(&mut app, false), (false, true), "closes by itself");
+        assert!(app.dialogs.is_empty());
+
+        // A failure keeps the window open, and no update restarts it later.
+        let finish = start(&mut app);
+        app.updater.restart.store(true, std::sync::atomic::Ordering::Relaxed);
+        frame(&mut app, true);
+        finish.send(Err("The disk is full.".into())).unwrap();
+        assert_eq!(frame(&mut app, false), (false, false));
+        assert!(matches!(&app.dialogs[..], [Dialog::Notice { text, .. }] if text == "The disk is full."));
+        assert!(!app.updater.restart.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Unsaved work is still asked about after the file.
+        app.dialogs.clear();
+        let finish = start(&mut app);
+        app.active_tab_mut().unwrap().in_transaction = true;
+        frame(&mut app, true);
+        finish.send(Ok(None)).unwrap();
+        frame(&mut app, false);
+        assert_eq!(frame(&mut app, true), (false, false));
+        assert!(matches!(app.dialogs[..], [Dialog::Quit]));
     }
 
     #[test]

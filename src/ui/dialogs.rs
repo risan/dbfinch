@@ -33,6 +33,13 @@ pub enum Dialog {
         focus: bool,
     },
     Quit,
+    /// The window closes by itself once the files are written.
+    FinishingSaves,
+    /// Something the user must not miss.
+    Notice {
+        title: String,
+        text: String,
+    },
     ConfirmRun {
         tab: u64,
         sql: String,
@@ -153,7 +160,13 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     }
 
     // Staying open after all: a later, ordinary quit must not start the app again.
-    if !keep && matches!(dialog, Dialog::Quit) && !app.allow_close {
+    let stays_open = match dialog {
+        Dialog::Quit => !app.allow_close,
+        Dialog::FinishingSaves => !app.saves.is_empty(),
+        _ => false,
+    };
+
+    if !keep && stays_open {
         app.updater.restart.store(false, Ordering::Relaxed);
     }
 
@@ -325,6 +338,38 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             }
 
             Outcome::Close
+        }
+        Dialog::FinishingSaves => {
+            ui.set_width(440.0);
+            title(ui, "Finishing a file");
+            let files: Vec<&str> = app.saves.iter().map(|save| save.file.as_str()).collect();
+            ui.label(format!(
+                "Still saving {}. DBFinch closes when it is done.",
+                files.join(", ")
+            ));
+
+            match answer(ui, &palette, "Close without it", true) {
+                Some(true) => {
+                    // Closing still asks about other unsaved work.
+                    app.saves.clear();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::Notice { title: heading, text } => {
+            ui.set_width(440.0);
+            title(ui, heading);
+            ui.label(text.as_str());
+            ui.add_space(8.0);
+            let close = ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                widgets::primary_button(ui, &palette, "OK").clicked()
+            });
+
+            if close.inner { Outcome::Close } else { Outcome::Keep }
         }
         Dialog::ConfirmRun {
             tab,

@@ -119,6 +119,11 @@ impl Toasts {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> Option<&str> {
+        self.items.last().map(|toast| toast.text.as_str())
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context, palette: &Palette) {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);

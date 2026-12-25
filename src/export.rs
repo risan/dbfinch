@@ -53,6 +53,12 @@ pub fn to_tsv(selection: &Selection, header: bool) -> String {
     delimited(selection, '\t', header)
 }
 
+/// The text of a CSV file. Excel reads a file as UTF-8 only when it starts with
+/// this mark.
+pub fn to_csv_file(selection: &Selection) -> String {
+    format!("\u{feff}{}\r\n", to_csv(selection))
+}
+
 /// Comma-separated values with a header row.
 pub fn to_csv(selection: &Selection) -> String {
     delimited(selection, ',', true)
@@ -349,6 +355,28 @@ mod tests {
     fn csv_has_header() {
         let columns = columns();
         assert_eq!(to_csv(&selection(&columns)), "id,name\r\n1,\"a\tb \"\"q\"\"\"\r\n2,");
+    }
+
+    #[test]
+    fn csv_files_open_in_excel() {
+        let text = ColumnMeta {
+            name: "a,b".into(),
+            type_name: "text".into(),
+            kind: ColKind::Text,
+        };
+        let sel = Selection {
+            columns: vec![&text],
+            rows: vec![
+                vec![Some("line\r\nbreak")],
+                vec![Some("")],
+                vec![None],
+                vec![Some("日本")],
+            ],
+        };
+        assert_eq!(
+            to_csv_file(&sel),
+            "\u{feff}\"a,b\"\r\n\"line\r\nbreak\"\r\n\r\n\r\n日本\r\n"
+        );
     }
 
     #[test]
