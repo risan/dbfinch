@@ -395,6 +395,10 @@ pub struct App {
     pub updater: Updater,
     pub saves: Vec<Save>,
     pub find: FindBar,
+    /// The height of the results before the find bar took some of it: in query
+    /// tabs and in table tabs.
+    pub results_height: [Option<f32>; 2],
+    pub results_limited: [bool; 2],
     pub repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -452,6 +456,8 @@ impl App {
             updater,
             saves: Vec::new(),
             find: FindBar::default(),
+            results_height: [None; 2],
+            results_limited: [false; 2],
             repaint,
         };
 

@@ -239,6 +239,15 @@ impl EditorState {
         char_to_byte(&self.text, self.cursor.0)
     }
 
+    /// Treats the selection as a match of the find bar. False if it was one already.
+    pub fn mark_found(&mut self) -> bool {
+        self.found.replace(self.cursor) != Some(self.cursor)
+    }
+
+    pub fn forget_found(&mut self) {
+        self.found = None;
+    }
+
     /// Byte range to run: the selection, or the statement under the cursor. A match
     /// of the find bar only marks a place, so its whole statement runs.
     pub fn run_range(&self, engine: Engine) -> Option<std::ops::Range<usize>> {
@@ -398,7 +407,9 @@ pub fn show(
             }
 
             // The same words selected by hand later are a selection like any other.
-            if changed || state.found != Some(state.cursor) {
+            let select_all = has_focus && ui.input(|i| i.modifiers.command && i.key_pressed(Key::A));
+
+            if changed || select_all || state.found != Some(state.cursor) {
                 state.found = None;
             }
 

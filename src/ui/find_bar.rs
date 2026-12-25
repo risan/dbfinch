@@ -44,6 +44,8 @@ pub struct FindBar {
     had_focus: bool,
     /// Tab and character where typing in the field starts to search.
     from: (u64, usize),
+    /// The tab and the selection by the user that the search was taken from.
+    own: Option<(u64, (usize, usize))>,
     cache: Option<Cache>,
 }
 
@@ -106,7 +108,7 @@ fn selection_start(editor: &EditorState) -> usize {
 impl App {
     /// Opens the bar, or goes back to it, and searches for the selected words.
     pub fn open_find(&mut self, ctx: &egui::Context, replacing: bool) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
 
@@ -115,6 +117,12 @@ impl App {
 
             if !selected.contains('\n') && selected.chars().count() <= LONGEST_SEED {
                 self.find.query.text = selected.to_owned();
+
+                // While the bar is open it is a match like every other: what runs
+                // must not depend on how it was selected.
+                if tab.editor.mark_found() {
+                    self.find.own = Some((tab.id, tab.editor.cursor));
+                }
             }
         }
 
@@ -141,10 +149,22 @@ impl App {
             return false;
         }
 
-        self.find.open = false;
+        self.close_find();
         self.find.had_focus = false;
         self.find.focus = Some(Place::Editor);
         true
+    }
+
+    fn close_find(&mut self) {
+        self.find.open = false;
+
+        // What the user selected is a selection again.
+        if let Some((id, cursor)) = self.find.own.take()
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && tab.editor.cursor == cursor
+        {
+            tab.editor.forget_found();
+        }
     }
 
     /// Selects the next or the previous match.
@@ -173,14 +193,18 @@ impl App {
     }
 
     /// After the search changed: the first match from where the search began.
-    fn search_again(&mut self, ctx: &egui::Context) {
+    /// If there is none, the cursor goes back there while the user types.
+    fn search_again(&mut self, ctx: &egui::Context, typed: bool) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
         let from = self.find.from.1;
         let found = self.find.matches(&tab.editor.text);
-        let chars = find::next(found, (from, from)).map_or(from..from, |index| found[index].chars.clone());
-        self.select_match(ctx, chars);
+        let chars = find::next(found, (from, from)).map(|index| found[index].chars.clone());
+
+        if let Some(chars) = chars.or(typed.then_some(from..from)) {
+            self.select_match(ctx, chars);
+        }
     }
 
     /// Replaces the selected match and goes to the next one. If none is selected, only goes.
@@ -249,7 +273,8 @@ pub fn show(ui: &mut Ui, app: &mut App, index: usize) {
     let palette = app.palette;
     let tab = &app.tabs[index];
 
-    if app.find.from.0 != tab.id {
+    // While the user works in the editor, the next search begins there.
+    if app.find.from.0 != tab.id || ctx.memory(|m| m.has_focus(editor_id(tab.id))) {
         app.find.from = (tab.id, selection_start(&tab.editor));
     }
 
@@ -276,12 +301,16 @@ pub fn show(ui: &mut Ui, app: &mut App, index: usize) {
     let mut next = in_find.1;
     let mut replace = in_replace.1;
     let mut replace_all = false;
+    let mut typed = false;
     let mut again = false;
     let mut close = false;
-    // A click beside the buttons takes the keyboard away too.
+    // A click beside the buttons takes the keyboard away too. Not one in a dialog
+    // or a list that lies over the bar.
     let area = ui.max_rect();
-    let mut clicked =
-        ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| area.contains(p)));
+    let on_bar = |pos| area.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id());
+    let mut clicked = ctx
+        .input(|i| i.pointer.interact_pos().filter(|_| i.pointer.primary_clicked()))
+        .is_some_and(on_bar);
     let mut had_focus = false;
 
     ui.spacing_mut().item_spacing = Vec2::splat(GAP);
@@ -294,7 +323,7 @@ pub fn show(ui: &mut Ui, app: &mut App, index: usize) {
         ui.vertical(|ui| {
             ui.set_width(width);
             let response = field(ui, find_id(), &mut app.find.query.text, "Find", width);
-            again |= response.changed();
+            typed = response.changed();
             had_focus |= response.has_focus();
 
             if response.gained_focus() {
@@ -385,8 +414,8 @@ pub fn show(ui: &mut Ui, app: &mut App, index: usize) {
         });
     });
 
-    if again {
-        app.search_again(&ctx);
+    if typed || again {
+        app.search_again(&ctx, typed);
     }
 
     if previous {
@@ -406,11 +435,16 @@ pub fn show(ui: &mut Ui, app: &mut App, index: usize) {
     }
 
     if clicked {
-        app.find.focus_later = Some(if close { Place::Editor } else { app.find.field });
+        // After Replace all, Ctrl+Z takes it back at once.
+        let to_editor = close || replace_all;
+        app.find.focus_later = Some(if to_editor { Place::Editor } else { app.find.field });
         ctx.request_repaint();
     }
 
-    app.find.open = !close;
+    if close {
+        app.close_find();
+    }
+
     app.find.had_focus = had_focus && !close;
 }
 
@@ -480,6 +514,8 @@ mod tests {
         time: f64,
         /// Every text of the last frame, and where it is.
         texts: Vec<(String, Rect)>,
+        /// Where matches are marked.
+        marks: Vec<Rect>,
         _temp: TestDir,
     }
 
@@ -498,6 +534,7 @@ mod tests {
                 size: Vec2::new(900.0, 700.0),
                 time: 0.0,
                 texts: Vec::new(),
+                marks: Vec::new(),
                 _temp: temp,
             };
             window.wait();
@@ -517,12 +554,16 @@ mod tests {
             let mut output = self.ctx.run_ui(input, |ui| {
                 app.shortcuts(ui.ctx());
                 egui::CentralPanel::default().show(ui, |ui| crate::ui::center(ui, app));
+                crate::ui::dialogs::show(ui.ctx(), app);
             });
             output.textures_delta.clear();
             self.texts.clear();
+            self.marks.clear();
+            let color = self.app.palette.find_match;
 
             for clipped in &output.shapes {
                 collect_texts(&clipped.shape, &mut self.texts);
+                collect_marks(&clipped.shape, color, &mut self.marks);
             }
         }
 
@@ -651,6 +692,14 @@ mod tests {
         match shape {
             Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
             Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, texts)),
+            _ => {}
+        }
+    }
+
+    fn collect_marks(shape: &Shape, color: Color32, marks: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(rect) if rect.fill == color => marks.push(rect.rect),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_marks(shape, color, marks)),
             _ => {}
         }
     }
@@ -806,7 +855,6 @@ mod tests {
         assert_eq!(window.app.toasts.last(), Some("Replaced 3 matches"));
         assert_eq!(window.editor().error_line, None);
 
-        window.press(NONE, Key::Escape);
         window.press(CTRL, Key::Z);
         assert_eq!(window.text(), "ab é ab ab");
         window.press(CTRL, Key::Y);
@@ -983,6 +1031,123 @@ mod tests {
     }
 
     #[test]
+    fn a_match_runs_the_same_however_it_was_selected() {
+        let mut window = Window::new("DELETE FROM t WHERE a = 1 AND b = 2");
+        window.select(0, 25);
+        assert_eq!(window.sql(), "DELETE FROM t WHERE a = 1");
+
+        window.press(CTRL, Key::F);
+        assert!(window.shows("1 of 1"));
+        assert_eq!(window.sql(), "DELETE FROM t WHERE a = 1 AND b = 2");
+        window.press(NONE, Key::Enter);
+        assert_eq!(window.sql(), "DELETE FROM t WHERE a = 1 AND b = 2");
+
+        // Without the bar it is what the user selected.
+        window.press(NONE, Key::Escape);
+        assert_eq!(window.selection(), (0, 25));
+        assert_eq!(window.sql(), "DELETE FROM t WHERE a = 1");
+    }
+
+    #[test]
+    fn select_all_is_a_selection_by_the_user() {
+        let mut window = Window::new("a;b");
+        window.press(CTRL, Key::F);
+        window.type_text("a;b");
+        assert_eq!(window.sql(), "a");
+        window.press(NONE, Key::Escape);
+        window.press(CTRL, Key::A);
+        assert_eq!(window.selection(), (0, 3));
+        assert_eq!(window.sql(), "a;b");
+    }
+
+    #[test]
+    fn options_search_from_the_cursor_in_the_editor() {
+        let mut window = Window::new("SELECT 1; SELECT x; SELECT 3");
+        window.press(CTRL, Key::F);
+        window.type_text("none");
+        window.select(15, 15);
+        window.click("Aa");
+        assert!(window.shows("No matches"));
+        assert_eq!(window.selection(), (15, 15), "nothing found: stays");
+        assert_eq!(window.sql(), "SELECT x");
+
+        window.app.find.query.text = "SELECT".into();
+        window.select(8, 8);
+        window.click("Aa");
+        assert_eq!(window.selection(), (10, 16), "not from the place before");
+    }
+
+    #[test]
+    fn a_dialog_over_the_bar_keeps_the_keyboard() {
+        let mut window = Window::new("ab");
+        window.press(CTRL, Key::R);
+        window.app.dialogs.push(Dialog::RenameTab {
+            tab: window.app.active_tab().unwrap().id,
+            title: "name".into(),
+            focus: false,
+        });
+        window.size = Vec2::new(900.0, 260.0);
+        window.wait();
+        let (_, field) = window.texts.iter().find(|(text, _)| text == "name").unwrap();
+        let field = field.center();
+        let bar = window.ctx.read_response(find_id()).unwrap().rect;
+        assert!(
+            (bar.top()..bar.top() + 60.0).contains(&field.y),
+            "over the bar: {field:?} {bar:?}"
+        );
+        window.click_at(field);
+        window.type_text("x");
+        let Some(Dialog::RenameTab { title, .. }) = window.app.dialogs.last() else {
+            panic!("closed");
+        };
+        assert!(title.contains('x'), "{title}");
+        assert_eq!(window.app.find.query.text, "");
+    }
+
+    #[test]
+    fn the_results_get_their_height_back() {
+        for tab in [0, 1] {
+            let mut window = Window::new("ab");
+            window.app.activate(tab);
+            window.size = Vec2::new(720.0, 350.0);
+            window.wait();
+            let editor = window.editor_id();
+            let height = |window: &Window| window.ctx.read_response(editor).unwrap().interact_rect.height();
+            let before = height(&window);
+            window.press(CTRL, Key::R);
+            window.wait();
+            assert!(height(&window) >= LEAST_SHOWN);
+            window.press(NONE, Key::Escape);
+            window.wait();
+            assert_eq!(height(&window), before, "tab {tab}");
+        }
+    }
+
+    #[test]
+    fn a_large_text_keeps_fewer_undo_steps() {
+        for (length, expected) in [(10, 30), (600_000, 20)] {
+            let mut window = Window::new(&"a".repeat(length));
+            let (ctx, id) = (window.ctx.clone(), window.editor_id());
+
+            for step in 0..30 {
+                let text = format!("{step}");
+                editor::replace_text(&ctx, id, window.editor(), text, (0, 0));
+            }
+
+            let mut undoer = egui::TextEdit::load_state(&ctx, id).unwrap().undoer();
+            let mut state = (egui::text::CCursorRange::default(), String::new());
+            let mut steps = 0;
+
+            while let Some(before) = undoer.undo(&state).cloned().filter(|before| *before != state) {
+                state = before;
+                steps += 1;
+            }
+
+            assert_eq!(steps, expected, "{length}");
+        }
+    }
+
+    #[test]
     fn buttons_keep_the_keyboard_in_the_bar() {
         let mut window = Window::new("ab ab ab");
         window.app.activate(0);
@@ -1026,6 +1191,10 @@ mod tests {
         window.type_text("needle");
         window.wait();
         assert!(window.shows("201"), "its line number");
+        // Right of the line numbers, and not cut off.
+        let mark = window.marks[0];
+        assert!(mark.left() > 45.0 && mark.right() < window.size.x, "{mark:?}");
+        assert!((45.0..60.0).contains(&mark.width()), "6 characters: {mark:?}");
 
         window.press(NONE, Key::Escape);
         window.select(0, 0);
@@ -1033,6 +1202,11 @@ mod tests {
         window.type_text("select 1");
         window.wait();
         assert!(window.shows("1") && !window.shows("201"));
+        assert!(
+            window.marks.len() > 5 && window.marks.len() < 60,
+            "only the visible ones"
+        );
+        assert!(window.marks[0].left() > 45.0);
     }
 
     #[test]

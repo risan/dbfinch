@@ -724,22 +724,29 @@ fn center(ui: &mut Ui, app: &mut App) {
             .show(ui, |ui| find_bar::show(ui, app, index));
     }
 
-    // In a small window the bar takes its room from the results, not from the editor.
-    let most = if app.find.open {
-        (ui.available_height() - LEAST_EDITOR_HEIGHT).clamp(40.0, 2000.0)
-    } else {
-        2000.0
-    };
-
     // A table tab is about its rows: its one-line query needs little room.
-    let (panel, share) = match app.tabs[index].kind {
-        TabKind::Query => ("results", 0.55),
-        TabKind::Table { .. } => ("table-rows", 0.85),
+    let (panel, share, kind) = match app.tabs[index].kind {
+        TabKind::Query => ("results", 0.55, 0),
+        TabKind::Table { .. } => ("table-rows", 0.85, 1),
     };
-    egui::Panel::bottom(panel)
+    let height = (ui.available_height() * share).max(320.0);
+    let height = app.results_height[kind].unwrap_or(height);
+    // In a small window the bar takes its room from the results, not from the editor.
+    let most = (ui.available_height() - LEAST_EDITOR_HEIGHT).clamp(40.0, 2000.0);
+    let limited = app.find.open && height > most;
+    let range = if limited {
+        most.min(120.0)..=most
+    } else if app.results_limited[kind] {
+        // The bar is gone: for one frame only the old height, which the panel keeps.
+        height..=height
+    } else {
+        120.0..=2000.0
+    };
+    app.results_limited[kind] = limited;
+    let shown = egui::Panel::bottom(panel)
         .resizable(true)
-        .default_size((ui.available_height() * share).max(320.0))
-        .size_range(most.min(120.0)..=most)
+        .default_size(height)
+        .size_range(range)
         .frame(
             egui::Frame::new()
                 .fill(palette.surface)
@@ -749,6 +756,10 @@ fn center(ui: &mut Ui, app: &mut App) {
             ui.set_min_size(ui.available_size());
             results(ui, app, index);
         });
+
+    if !limited {
+        app.results_height[kind] = Some(shown.response.rect.height());
+    }
 
     let engine = app
         .connection(&app.tabs[index].connection)
