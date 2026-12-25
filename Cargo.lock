@@ -605,6 +605,7 @@ dependencies = [
  "postgres-native-tls",
  "raw-window-handle",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "skrifa 0.50.0",

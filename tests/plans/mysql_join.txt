@@ -1,0 +1,10 @@
+-> Limit: 5 row(s)
+    -> Sort: total DESC, limit input to 5 row(s) per chunk
+        -> Table scan on <temporary>
+            -> Aggregate using temporary table
+                -> Nested loop inner join  (cost=132 rows=40.5)
+                    -> Filter: (c.id < 20)  (cost=4.06 rows=19)
+                        -> Index range scan on c using PRIMARY over (id < 20)  (cost=4.06 rows=19)
+                    -> Filter: (o.note like 'x%')  (cost=4.81 rows=2.13)
+                        -> Index lookup on o using orders_customer (customer_id=c.id)  (cost=4.81 rows=19.2)
+

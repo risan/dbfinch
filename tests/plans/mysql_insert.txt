@@ -1,0 +1,4 @@
+-> Insert into customers
+    -> Filter: (orders.total = 3.00)  (cost=1960 rows=1920)
+        -> Table scan on orders  (cost=1960 rows=19200)
+

@@ -17,13 +17,14 @@ use tokio_util::sync::CancellationToken;
 use super::script::{self, CatalogRow, PostgresTable};
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, OBJECT_GONE, ONE_RESULT, ObjectKind, ParamStatement,
-    Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row, connection_number,
-    export_savepoint, is_unreachable_tcp_error, left_out, mentions_transaction_control, settle, statement_label,
-    transaction_verb,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT, OPEN_TRANSACTION,
+    ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
+    connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, own_savepoint, settle,
+    statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
+use crate::plan::{self, Plan};
 use crate::result::{Capped, ColKind, ColumnMeta, cut_long, hex_preview};
 use crate::{guard, sqltext};
 
@@ -619,30 +620,101 @@ impl Conn {
 
     /// Prepares the statement, which gives its column types without running it.
     async fn column_types(&self, text: &str, cancel: &CancellationToken) -> DbResult<Vec<Type>> {
+        let prepared = self.answer(self.client.prepare(text), text, cancel).await?;
+        Ok(prepared.columns().iter().map(|c| c.type_().clone()).collect())
+    }
+
+    /// Waits for the answer to one request, and stops the server on a cancel.
+    async fn answer<T>(
+        &self,
+        request: impl Future<Output = Result<T, tokio_postgres::Error>>,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> DbResult<T> {
         if cancel.is_cancelled() {
             return Err(DbError::cancelled());
         }
 
-        let prepare = self.client.prepare(text);
-        tokio::pin!(prepare);
+        tokio::pin!(request);
 
-        let prepared = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 // It can be waiting for a lock. Until the server answers,
                 // every later command would wait behind it.
                 self.cancel_on_server().await;
 
-                return Err(match tokio::time::timeout(DRAIN_TIMEOUT, prepare).await {
+                Err(match tokio::time::timeout(DRAIN_TIMEOUT, request).await {
                     Ok(Err(error)) if self.client.is_closed() => to_error(error, Some(text)),
                     Ok(_) => DbError::cancelled(),
                     Err(_) => DbError::lost(DID_NOT_STOP),
-                });
+                })
             }
-            prepared = &mut prepare => prepared.map_err(|e| to_error(e, Some(text)))?,
-        };
+            done = &mut request => done.map_err(|e| to_error(e, Some(text))),
+        }
+    }
 
-        Ok(prepared.columns().iter().map(|c| c.type_().clone()).collect())
+    pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+        // Only inside a transaction does the server accept a savepoint. BEGIN
+        // would only warn there, and the ROLLBACK below would end the user's.
+        let savepoint = own_savepoint();
+
+        match settle(self.simple(&format!("SAVEPOINT {savepoint}")), cancel).await {
+            Ok(()) => {
+                self.in_transaction = true;
+                settle(self.simple(&format!("RELEASE SAVEPOINT {savepoint}")), cancel).await?;
+                return Err(DbError::new(OPEN_TRANSACTION));
+            }
+            Err(error) if error.message.contains(NO_TRANSACTION) => self.in_transaction = false,
+            Err(error) if error.message.contains(FAILED_TRANSACTION) => {
+                self.in_transaction = true;
+                return Err(DbError::new(OPEN_TRANSACTION));
+            }
+            Err(error) => return Err(error),
+        }
+
+        // The server calls some functions while it plans, and one that is
+        // marked IMMUTABLE can still try to write.
+        settle(self.simple("BEGIN READ ONLY"), cancel).await?;
+        let settings = "SET LOCAL lock_timeout = '5s'; SET LOCAL client_encoding = 'UTF8'";
+        let outcome = match settle(self.simple(settings), cancel).await {
+            Ok(()) => self.ask_plan(sql, cancel).await,
+            Err(error) => Err(error),
+        };
+        *self.notices.lock().unwrap() = Notices::default();
+
+        if self.client.is_closed() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return Err(DbError {
+                lost: true,
+                ..outcome.err().unwrap_or_else(|| DbError::lost("Connection closed."))
+            });
+        }
+
+        settle(self.simple("ROLLBACK"), cancel).await.map_err(|error| {
+            DbError::lost(format!(
+                "The connection was closed, because the plan could not be undone: {}",
+                error.message
+            ))
+        })?;
+        outcome
+    }
+
+    /// A simple query could hold a second statement, which the server would
+    /// run. It prepares only one.
+    async fn ask_plan(&self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+        let text = format!("EXPLAIN (FORMAT JSON) {sql}");
+        let statement = self.answer(self.client.prepare(&text), &text, cancel).await?;
+
+        if !statement.params().is_empty() {
+            return Err(DbError::new("Replace $1 and the like with values first."));
+        }
+
+        let rows = self.answer(self.client.query(&statement, &[]), &text, cancel).await?;
+        let [row] = rows.as_slice() else {
+            return Err(DbError::new(NO_PLAN));
+        };
+        let JsonText(json) = read(row, 0)?;
+        Ok(plan::postgres(json))
     }
 
     /// Stops the running query and reads what is left of it.
@@ -667,7 +739,7 @@ impl Conn {
     pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
         // The server knows whether a transaction is open: only then does it
         // accept a savepoint.
-        let savepoint = export_savepoint();
+        let savepoint = own_savepoint();
         let inside = match settle(self.simple(&format!("SAVEPOINT {savepoint}")), cancel).await {
             Ok(()) => true,
             Err(error) if error.message.contains(NO_TRANSACTION) => false,
@@ -866,7 +938,7 @@ impl Conn {
         //
         // `BEGIN` would join an open transaction, and `ROLLBACK` would end it.
         if self.in_transaction {
-            return Err(DbError::new("Commit or roll back the open transaction first."));
+            return Err(DbError::new(OPEN_TRANSACTION));
         }
 
         let begun = self
@@ -1419,6 +1491,19 @@ fn read<'a, T: FromSql<'a>>(row: &'a Row, column: usize) -> DbResult<T> {
 
 /// The server sends such text after `SET client_encoding`, or from a database
 /// whose encoding is `SQL_ASCII`.
+/// The text of a `json` value. The driver has no `&str` for it.
+struct JsonText<'a>(&'a str);
+
+impl<'a> FromSql<'a> for JsonText<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(std::str::from_utf8(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSON
+    }
+}
+
 fn not_utf8(column: &str) -> DbError {
     DbError::new(format!(
         "Column \"{column}\" has text that is not UTF-8, so DBFinch cannot show it. \

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Connection, Engine};
 use crate::csv_file::{CsvError, CsvOut, OtherName, Progress};
+use crate::plan::Plan;
 use crate::result::{Capped, ColumnMeta, ResultTable};
 use crate::sqltext::strip_leading_comments;
 
@@ -120,6 +121,8 @@ pub type DbResult<T> = Result<T, DbError>;
 
 const CANCELLED: &str = "Cancelled.";
 const NO_COLUMNS: &str = "The query returned no columns, so there is nothing to save.";
+const OPEN_TRANSACTION: &str = "Commit or roll back the open transaction first.";
+const NO_PLAN: &str = "The server did not answer with a plan.";
 const ONE_RESULT: &str = "The query returned more than one result. Only one can be saved to a file.";
 
 /// Gives every connection to a server its own number.
@@ -128,13 +131,13 @@ fn connection_number() -> u64 {
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// The savepoint around an export. MySQL replaces an older savepoint of the
+/// A savepoint for an export or a plan. MySQL replaces an older savepoint of the
 /// same name, so this one must never be the user's.
-fn export_savepoint() -> String {
-    format!("dbfinch_export_{}", crate::config::new_id())
+fn own_savepoint() -> String {
+    format!("dbfinch_{}", crate::config::new_id())
 }
 
-/// Waits for a short command around an export. A cancel does not cut it off at
+/// Waits for a short command around an export or a plan. A cancel does not cut it off at
 /// once, because the session would be lost with it.
 async fn settle<T>(work: impl Future<Output = DbResult<T>>, cancel: &CancellationToken) -> DbResult<T> {
     const AFTER_CANCEL: Duration = Duration::from_secs(5);
@@ -420,6 +423,17 @@ impl DbClient {
             DbClient::SqlServer(c) => c.export(sql, out, cancel).await,
             DbClient::Postgres(c) => c.export(sql, out, cancel).await,
             DbClient::MySql(c) => c.export(sql, out, cancel).await,
+        }
+    }
+
+    /// Asks how the server would run `sql`, without running it. Only for text
+    /// that `guard::check_plan` accepts. Refused while a transaction is open,
+    /// because a plan that fails can end it.
+    pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+        match self {
+            DbClient::SqlServer(c) => c.explain(sql, cancel).await,
+            DbClient::Postgres(c) => c.explain(sql, cancel).await,
+            DbClient::MySql(c) => c.explain(sql, cancel).await,
         }
     }
 

@@ -38,7 +38,8 @@ native-tls = "0.2"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
 sqlparser = { version = "0.64", features = ["visitor"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+roxmltree = "0.21"
 toml = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }

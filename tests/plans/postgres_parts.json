@@ -1,0 +1,42 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Append",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.00,
+      "Total Cost": 87.91,
+      "Plan Rows": 22,
+      "Plan Width": 8,
+      "Subplans Removed": 0,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Member",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "parts_1",
+          "Alias": "parts_1",
+          "Startup Cost": 0.00,
+          "Total Cost": 43.90,
+          "Plan Rows": 11,
+          "Plan Width": 8,
+          "Filter": "((id >= 50) AND (id <= 150))"
+        },
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Member",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "parts_2",
+          "Alias": "parts_2",
+          "Startup Cost": 0.00,
+          "Total Cost": 43.90,
+          "Plan Rows": 11,
+          "Plan Width": 8,
+          "Filter": "((id >= 50) AND (id <= 150))"
+        }
+      ]
+    }
+  }
+]

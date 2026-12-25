@@ -16,6 +16,7 @@ use crate::db::{
     ParamStatement, Routine, ScriptOf, ServerInfo, TableDetail,
 };
 use crate::guard;
+use crate::plan::Plan;
 
 pub type SessionId = u64;
 
@@ -71,6 +72,14 @@ pub enum Command {
         target: PathBuf,
         /// Refuse on any other connection than this one.
         connection: Option<u64>,
+    },
+    /// Asks how the server would run a statement, without running it.
+    Explain {
+        session: SessionId,
+        run_id: u64,
+        sql: String,
+        /// The setting of now: the session can be older than it.
+        read_only: bool,
     },
     Cancel {
         session: SessionId,
@@ -162,6 +171,18 @@ pub enum Event {
         result: Result<Exported, DbError>,
         elapsed: Duration,
         in_transaction: bool,
+        /// The server rolled back the transaction that was open.
+        transaction_lost: bool,
+    },
+    Explained {
+        session: SessionId,
+        run_id: u64,
+        result: Result<Plan, DbError>,
+        elapsed: Duration,
+        in_transaction: bool,
+        /// The connection was replaced, so temporary tables and settings are
+        /// gone.
+        new_connection: bool,
         /// The server rolled back the transaction that was open.
         transaction_lost: bool,
     },
@@ -305,6 +326,12 @@ enum SessionCommand {
         connection: Option<u64>,
         token: CancellationToken,
     },
+    Explain {
+        run_id: u64,
+        sql: String,
+        read_only: bool,
+        token: CancellationToken,
+    },
     EndTransaction(TxAction),
     LoadDatabases,
     LoadSchemas,
@@ -417,6 +444,23 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
                         sql,
                         target,
                         connection,
+                        token,
+                    });
+                }
+            }
+            Command::Explain {
+                session,
+                run_id,
+                sql,
+                read_only,
+            } => {
+                if let Some(handle) = sessions.get_mut(&session) {
+                    let token = handle.closed.child_token();
+                    handle.latest_run = Some(token.clone());
+                    let _ = handle.commands.send(SessionCommand::Explain {
+                        run_id,
+                        sql,
+                        read_only,
                         token,
                     });
                 }
@@ -672,6 +716,37 @@ async fn session_task(
                     transaction_lost,
                 });
             }
+            SessionCommand::Explain {
+                run_id,
+                sql,
+                read_only,
+                token,
+            } => {
+                let started = Instant::now();
+                let number = session.client.as_ref().map(DbClient::connection_number);
+                let result = run_explain(&mut session, &sql, read_only, &token).await;
+                let mut transaction_lost = false;
+
+                if let Some(client) = session.client.as_mut() {
+                    transaction_lost = client.take_lost_transaction();
+                    session.in_transaction = client.in_transaction();
+                }
+
+                let open = session.in_transaction;
+                session.check(&result);
+                transaction_lost |= open && !session.in_transaction;
+                let now = session.client.as_ref().map(DbClient::connection_number);
+
+                outbox.send(Event::Explained {
+                    session: id,
+                    run_id,
+                    result,
+                    elapsed: started.elapsed(),
+                    in_transaction: session.in_transaction,
+                    new_connection: number.is_some() && now.is_some() && now != number,
+                    transaction_lost,
+                });
+            }
             SessionCommand::EndTransaction(action) => {
                 let result = match session.client() {
                     Ok(client) => match action {
@@ -874,6 +949,26 @@ async fn run_export(
         });
     };
     client.export_to_file(sql, target, token, report).await
+}
+
+/// Opens no transaction, also in Manual mode, and never asks twice.
+async fn run_explain(
+    session: &mut Session,
+    sql: &str,
+    read_only: bool,
+    token: &CancellationToken,
+) -> Result<Plan, DbError> {
+    if token.is_cancelled() {
+        return Err(DbError::cancelled());
+    }
+
+    guard::check_plan(session.request.connection.engine, sql, read_only).map_err(DbError::new)?;
+
+    if !session.in_transaction {
+        make_ready(session, false, token).await?;
+    }
+
+    session.client()?.explain(sql, token).await
 }
 
 const OTHER_CONNECTION: &str = "The connection was replaced since this query ran, so its temporary tables and \

@@ -8,6 +8,7 @@ pub mod export;
 pub mod find;
 pub mod guard;
 pub mod history;
+pub mod plan;
 pub mod result;
 pub mod secrets;
 pub mod sqlfile;

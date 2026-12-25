@@ -2245,6 +2245,7 @@ impl App {
                 in_transaction,
                 transaction_lost,
             } => self.on_exported(session, run_id, result, elapsed, in_transaction, transaction_lost),
+            Event::Explained { .. } => {}
             Event::TransactionEnded {
                 session,
                 action,
