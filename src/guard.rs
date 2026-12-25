@@ -7,8 +7,8 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::config::Engine;
 use crate::sqltext;
@@ -98,7 +98,7 @@ pub fn check_read_only(engine: Engine, sql: &str) -> Result<(), String> {
     }
 
     for batch in batches {
-        let statements = Parser::parse_sql(dialect(engine).as_ref(), batch).map_err(|e| {
+        let statements = parse(engine, batch).map_err(|e| {
             format!("Read-only connection: the statement could not be checked, so it was not run ({e}).")
         })?;
         check_statements(engine, batch, &statements)?;
@@ -118,8 +118,7 @@ pub fn check_export(engine: Engine, sql: &str) -> Result<(), String> {
             })
     })?;
     let batches = batches(engine, sql);
-    let one = batches.len() == 1
-        && Parser::parse_sql(dialect(engine).as_ref(), batches[0]).is_ok_and(|statements| statements.len() == 1);
+    let one = batches.len() == 1 && parse(engine, batches[0]).is_ok_and(|statements| statements.len() == 1);
 
     if one {
         Ok(())
@@ -133,6 +132,76 @@ fn batches(engine: Engine, sql: &str) -> Vec<&str> {
     match engine {
         Engine::SqlServer => sqltext::split_go_batches(sql).into_iter().map(|r| &sql[r]).collect(),
         _ => vec![sql],
+    }
+}
+
+fn parse(engine: Engine, sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = dialect(engine);
+    let mut tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location()?;
+
+    if engine == Engine::SqlServer {
+        remove_query_hints(&mut tokens);
+    }
+
+    Parser::new(dialect.as_ref())
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+}
+
+/// The parser does not know `OPTION (…)`. The words inside are still checked:
+/// `check_denied_words` reads the whole text.
+fn remove_query_hints(tokens: &mut Vec<TokenWithSpan>) {
+    let mut index = 0;
+
+    while index < tokens.len() {
+        if let Some(length) = query_hints_length(&tokens[index..]) {
+            tokens.drain(index..index + length);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// The length of the `OPTION (…)` clause that `tokens` starts with. `None`
+/// unless it ends the statement and holds nothing but hints: SQL Server needs
+/// no `;`, so any word after it can start another statement.
+fn query_hints_length(tokens: &[TokenWithSpan]) -> Option<usize> {
+    let mut rest = tokens
+        .iter()
+        .map(|token| &token.token)
+        .enumerate()
+        .filter(|(_, token)| !matches!(token, Token::Whitespace(_)));
+
+    let starts = matches!(rest.next(), Some((0, Token::Word(word)))
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("OPTION"))
+        && matches!(rest.next(), Some((_, Token::LParen)))
+        && matches!(rest.next(), Some((_, Token::Word(_))));
+
+    if !starts {
+        return None;
+    }
+
+    let mut depth = 1;
+
+    while depth > 0 {
+        match rest.next()?.1 {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(_)
+            | Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::NationalStringLiteral(_)
+            | Token::Comma
+            | Token::Period
+            | Token::Eq => {}
+            _ => return None,
+        }
+    }
+
+    match rest.next() {
+        None => Some(tokens.len()),
+        Some((index, Token::SemiColon)) => Some(index),
+        Some(_) => None,
     }
 }
 
@@ -314,7 +383,7 @@ pub fn analyze_writes(engine: Engine, sql: &str) -> WriteAnalysis {
     };
 
     for batch in batches(engine, sql) {
-        match Parser::parse_sql(dialect(engine).as_ref(), batch) {
+        match parse(engine, batch) {
             Ok(statements) => {
                 analysis.writes |= check_statements(engine, batch, &statements).is_err();
                 analysis.dangers.extend(statements.iter().filter_map(danger_of));
@@ -497,6 +566,62 @@ mod tests {
         }
 
         assert!(allowed(Engine::SqlServer, "SELECT [delete], a AS [commit] FROM t"));
+    }
+
+    #[test]
+    fn allows_query_hints_sql_server() {
+        for sql in [
+            "SELECT a FROM t OPTION (RECOMPILE)",
+            "SELECT a FROM t ORDER BY a OPTION (MAXDOP 1);",
+            "SELECT a FROM t UNION ALL SELECT a FROM u option(hash union, maxdop 1)",
+            "WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 500) SELECT n FROM r OPTION (MAXRECURSION 0)",
+            "SELECT a FROM t OPTION (USE HINT ('FORCE_LEGACY_CARDINALITY_ESTIMATION'), MAX_GRANT_PERCENT = 10)",
+            "SELECT a FROM t OPTION (USE PLAN N'<ShowPlanXML />')",
+            "SELECT a FROM t OPTION (OPTIMIZE FOR (@p = 'x;)', @q UNKNOWN))",
+            "SELECT a FROM t OPTION (TABLE HINT (t, INDEX (ix), FORCESEEK))",
+            "SELECT a FROM t /* ; */ OPTION /* ( */ (MAXDOP 1 /* ) */) -- done",
+        ] {
+            assert_eq!(check_export(Engine::SqlServer, sql), Ok(()), "{sql}");
+            assert!(!analyze_writes(Engine::SqlServer, sql).writes, "only reads: {sql}");
+        }
+
+        let two =
+            "SELECT 1 AS a OPTION (MAXDOP 1); SELECT 2 AS b OPTION (MAXDOP 1)\nGO\nSELECT 3 AS c OPTION (MAXDOP 1)";
+        assert_eq!(check_read_only(Engine::SqlServer, two), Ok(()));
+        assert!(check_export(Engine::SqlServer, two).unwrap_err().contains("one query"));
+    }
+
+    #[test]
+    fn refuses_writes_beside_query_hints_sql_server() {
+        for sql in [
+            "SELECT a FROM t OPTION (MAXDOP 1) DELETE FROM t",
+            "SELECT a FROM t OPTION (MAXDOP 1) sp_who",
+            "SELECT a FROM t OPTION (MAXDOP 1); DELETE FROM t",
+            "SELECT a FROM t OPTION (MAXDOP 1; DELETE FROM t)",
+            "SELECT a FROM t OPTION (MAXDOP 1) OPTION (MAXDOP 1",
+            "SELECT a FROM t OPTION (TABLE HINT (t, UPDLOCK))",
+            "SELECT a FROM t OPTION (TABLE HINT (t, TABLOCKX))",
+            "SELECT a INTO x FROM t OPTION (MAXDOP 1)",
+            "SELECT 1 SHUTDOWN OPTION (MAXDOP 1)",
+            "DELETE FROM t OPTION (MAXDOP 1)",
+            "EXEC p OPTION (MAXDOP 1)",
+            "SELECT a FROM t OPTION (MAXDOP 1 + 1)",
+            "SELECT a FROM t ORDER BY a OPTION ()",
+            "SELECT a FROM t ORDER BY a [OPTION] (MAXDOP 1)",
+            "OPTION (MAXDOP 1)",
+        ] {
+            assert!(!allowed(Engine::SqlServer, sql), "should refuse: {sql}");
+            assert!(analyze_writes(Engine::SqlServer, sql).writes, "may write: {sql}");
+        }
+
+        // Only SQL Server has the clause.
+        for engine in [Engine::Postgres, Engine::MySql] {
+            assert!(!allowed(engine, "SELECT a FROM t ORDER BY a OPTION (MAXDOP 1)"));
+        }
+
+        let a = analyze_writes(Engine::SqlServer, "UPDATE t SET a = 1 OPTION (MAXDOP 1)");
+        assert!(a.parsed);
+        assert_eq!(a.dangers, vec!["UPDATE without WHERE"]);
     }
 
     #[test]

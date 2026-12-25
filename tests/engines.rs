@@ -666,6 +666,29 @@ async fn sql_server_extras(request: &dbfinch::db::ConnectRequest) {
         "application_name is set"
     );
 
+    // The guard reads query hints as the server does.
+    for (sql, value) in [
+        (
+            "SELECT MAX(object_id) - MAX(object_id) + 1 FROM sys.objects OPTION (HASH GROUP, MAXDOP 1)",
+            "1",
+        ),
+        (
+            "WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 500) SELECT MAX(n) FROM r OPTION (MAXRECURSION 0);",
+            "500",
+        ),
+        (
+            "SELECT 3 AS n UNION SELECT 3 ORDER BY n OPTION (HASH UNION, RECOMPILE) -- done",
+            "3",
+        ),
+        (
+            "SELECT TOP (1) 4 FROM sys.objects OPTION (USE HINT ('DISABLE_OPTIMIZER_ROWGOAL'), MAX_GRANT_PERCENT = 10)",
+            "4",
+        ),
+    ] {
+        assert_eq!(dbfinch::guard::check_export(Engine::SqlServer, sql), Ok(()), "{sql}");
+        assert_eq!(scalar(&mut client, sql).await.as_deref(), Some(value), "{sql}");
+    }
+
     let printed = run(
         &mut client,
         "PRINT 'Before the rows'; SELECT 42; PRINT 'After the rows';",

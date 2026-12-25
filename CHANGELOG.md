@@ -17,6 +17,7 @@
 - SQL Server: cancelling a query that returns many rows is much faster.
 - SQL Server: `money` and `smallmoney` values are exact. Large amounts used to be rounded. They now show four decimals, such as `12.3400`.
 - SQL Server: cancelling keeps the session and its open transaction in three more cases: while a large value arrives over a slow connection, in a batch that runs many statements, and when the query has returned some rows and is still looking for more.
+- SQL Server: a query with a hint at its end, such as `OPTION (MAXRECURSION 0)`, runs on a read-only connection and no longer counts as a write on one tagged Prod.
 - PostgreSQL: cancelling a query that waits for a locked table stops it on the server, so the next statement runs right away.
 - PostgreSQL: after a result reached the row limit, or a query was cancelled, the next statement could fail with "canceling statement due to user request". It no longer does.
 - PostgreSQL: a write with `RETURNING` always runs to its end when it returns more rows than the limit. It used to be stopped, which could undo it.
