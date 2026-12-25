@@ -29,7 +29,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 
 | Area | Entry points |
 | --- | --- |
-| App startup, window, and UI state | `src/main.rs`, `src/ui/mod.rs`, `src/ui/app.rs` |
+| App startup, window, and UI state | `src/main.rs`, `src/ui/mod.rs`, `src/ui/app.rs`, `src/ui/window_place.rs` |
 | Connections, settings, and migration | `src/ui/connections.rs`, `src/config.rs`, `src/secrets.rs` |
 | Sessions, cancellation, and transactions | `src/worker.rs`, `src/db/mod.rs`, `src/db/{mssql,pg,mysql}.rs` |
 | Statement selection, completion, and history | `src/sqltext.rs`, `src/ui/editor.rs`, `src/history.rs` |

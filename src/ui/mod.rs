@@ -12,6 +12,7 @@ mod test_window;
 pub mod titlebar;
 pub mod tree;
 pub mod widgets;
+pub mod window_place;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -130,7 +131,9 @@ impl eframe::App for App {
         }
     }
 
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+    /// eframe has stored the window by now, and writes the file after this.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window_place.keep(storage);
         self.save_state();
         self.save_settings();
     }

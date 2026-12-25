@@ -16,6 +16,7 @@
 **Fixed**
 
 - Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
+- The window opens where it was, and as large, when DBFinch was closed while minimized. It used to come back small, in a corner of the screen.
 - Saving a CSV file can no longer damage the file it replaces. The old file stays until the new one is complete, also when the disk is full or the file is open in Excel. The new file keeps the permissions of the old one, and closing the window waits for it.
 - DBFinch says what is missing before it saves a CSV file that would be incomplete: rows past a limit, rows of a query that was stopped, or long values it shortened.
 - SQL Server: stopping a query, or reaching the row limit, no longer loses your temp tables. Cancelling keeps an open transaction open, unless `XACT_ABORT` is on.
