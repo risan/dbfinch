@@ -5,6 +5,7 @@ use futures_util::{
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
 };
 use std::{
+    sync::atomic::{AtomicBool, Ordering},
     fmt::Debug,
     pin::Pin,
     sync::Arc,
@@ -92,6 +93,7 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
+    mid_token: Arc<AtomicBool>,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -106,12 +108,28 @@ impl<'a> Debug for QueryStream<'a> {
 }
 
 impl<'a> QueryStream<'a> {
-    pub(crate) fn new(token_stream: BoxStream<'a, crate::Result<ReceivedToken>>) -> Self {
+    pub(crate) fn new(
+        token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
+        mid_token: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
+            mid_token,
         }
+    }
+
+    /// Reads to the end of a token that has partly arrived, and drops it.
+    /// [`Client::cancel_query`] needs this when a read was interrupted.
+    ///
+    /// [`Client::cancel_query`]: struct.Client.html#method.cancel_query
+    pub async fn finish_token(&mut self) -> crate::Result<()> {
+        if self.mid_token.load(Ordering::Relaxed) {
+            self.token_stream.try_next().await?;
+        }
+
+        Ok(())
     }
 
     /// Moves the stream forward until having result metadata, stream end or an
@@ -609,7 +627,7 @@ mod tests {
 
     fn query_stream(tokens: Vec<ReceivedToken>) -> QueryStream<'static> {
         let s = stream::iter(tokens.into_iter().map(Ok::<_, crate::Error>));
-        QueryStream::new(s.boxed())
+        QueryStream::new(s.boxed(), Default::default())
     }
 
     #[tokio::test]

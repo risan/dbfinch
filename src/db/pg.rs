@@ -1,14 +1,16 @@
 //! PostgreSQL through tokio-postgres, TLS through the Windows certificate store.
 
 use std::borrow::Cow;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream};
+use tokio::net::TcpStream;
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{AsyncMessage, Client, SimpleQueryMessage};
+use tokio_postgres::types::{FromSql, ToSql, Type};
+use tokio_postgres::{AsyncMessage, Client, Row, SimpleQueryMessage};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -18,25 +20,54 @@ use super::{
 };
 use crate::config::{Engine, TlsMode};
 use crate::result::{Capped, ColKind, ColumnMeta, cut_long, hex_preview};
-use crate::sqltext;
+use crate::{guard, sqltext};
 
 /// How long to wait for a stopped query's last messages before giving up on
 /// the connection.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+const DID_NOT_STOP: &str = "The query did not stop in time, so the connection was closed. Run again to reconnect.";
 
 /// SQLSTATE of any command sent to a failed transaction that is still open.
 const FAILED_TRANSACTION: &str = "25P02";
 
 pub struct Conn {
     client: Client,
+    /// The server that answered, out of all the addresses of its host name.
+    address: SocketAddr,
+    host: String,
     tls: Box<Tls>,
-    notices: mpsc::UnboundedReceiver<String>,
+    notices: Arc<Mutex<Notices>>,
     in_transaction: bool,
+}
+
+const MAX_NOTICES: usize = 1_000;
+const MAX_NOTICE_BYTES: usize = 1024 * 1024;
+
+/// Notices of the running statement. A function can send one for every row.
+#[derive(Default)]
+struct Notices {
+    kept: Vec<String>,
+    bytes: usize,
+    left_out: usize,
+}
+
+impl Notices {
+    fn push(&mut self, notice: String) {
+        if self.kept.len() == MAX_NOTICES || self.bytes + notice.len() > MAX_NOTICE_BYTES {
+            self.left_out += 1;
+        } else {
+            self.bytes += notice.len();
+            self.kept.push(notice);
+        }
+    }
 }
 
 /// How one statement ended when it did not fail.
 enum Ended {
     Complete,
+    /// It ran to its end, but its result cannot be shown.
+    Unreadable(DbError),
     Stopped(Capped),
 }
 
@@ -72,24 +103,49 @@ impl Conn {
             connector: tls_connector(request)?,
             domain: (!cert_hostname.is_empty()).then(|| cert_hostname.to_owned()),
         };
-        let (client, mut socket) = config.connect(tls.clone()).await.map_err(|e| {
-            let unreachable = std::error::Error::source(&e)
-                .and_then(|source| source.downcast_ref::<std::io::Error>())
-                .is_some_and(|io| is_unreachable_tcp_error(io.kind()));
-            DbError {
-                unreachable,
-                ..to_error(e, None)
-            }
-        })?;
+        let host = connection.host_name().to_owned();
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), connection.port))
+            .await
+            .map_err(|e| DbError {
+                unreachable: is_unreachable_tcp_error(e.kind()),
+                ..DbError::new(format!("Cannot find {host}: {e}"))
+            })?
+            .collect();
+        let mut connected = Err(DbError::new(format!("Cannot find {host}: it has no address")));
 
-        let (notice_tx, notices) = mpsc::unbounded_channel();
+        for address in addresses {
+            let mut config = config.clone();
+            config.hostaddr(address.ip());
+            connected = match config.connect(tls.clone()).await {
+                Ok((client, socket)) => Ok((client, socket, address)),
+                Err(error) => {
+                    let unreachable = std::error::Error::source(&error)
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .is_some_and(|io| is_unreachable_tcp_error(io.kind()));
+                    Err(DbError {
+                        unreachable,
+                        ..to_error(error, None)
+                    })
+                }
+            };
+
+            if !connected.as_ref().is_err_and(|e| e.unreachable) {
+                break;
+            }
+        }
+
+        let (client, mut socket, address) = connected?;
+
+        let notices = Arc::new(Mutex::new(Notices::default()));
+        let received = notices.clone();
         tokio::spawn(async move {
             let mut messages = futures_util::stream::poll_fn(move |cx| socket.poll_message(cx));
 
             while let Some(message) = messages.next().await {
                 match message {
                     Ok(AsyncMessage::Notice(notice)) => {
-                        let _ = notice_tx.send(format!("{}: {}", notice.severity(), notice.message()));
+                        let text = format!("{}: {}", notice.severity(), notice.message());
+                        received.lock().unwrap().push(text);
                     }
                     Ok(_) => {}
                     Err(_) => break,
@@ -99,6 +155,8 @@ impl Conn {
 
         let mut conn = Conn {
             client,
+            address,
+            host,
             tls: Box::new(tls),
             notices,
             in_transaction: false,
@@ -167,6 +225,34 @@ impl Conn {
         }
     }
 
+    /// Returns once the server has acted on the cancel. Until then it could
+    /// still stop whatever this connection runs next.
+    async fn cancel_on_server(&self) {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, self.send_cancel()).await;
+    }
+
+    async fn send_cancel(&self) -> Option<()> {
+        let mut server = TcpStream::connect(self.address).await.ok()?;
+        server.set_nodelay(true).ok()?;
+        let mut tls = Tls::clone(&self.tls);
+        let tls = MakeTlsConnect::<DuplexStream>::make_tls_connect(&mut tls, &self.host).ok()?;
+
+        // The driver drops its stream as soon as the request is written, so it
+        // gets one end of a pipe and the socket stays with us.
+        let (near, mut far) = tokio::io::duplex(16 * 1024);
+        let token = self.client.cancel_token();
+        let (sent, _) = tokio::join!(
+            token.cancel_query_raw(near, tls),
+            tokio::io::copy_bidirectional(&mut far, &mut server),
+        );
+        sent.ok()?;
+
+        // The server closes the connection after it has signalled the session.
+        let mut rest = [0; 256];
+        while server.read(&mut rest).await.ok()? > 0 {}
+        Some(())
+    }
+
     pub async fn simple(&mut self, sql: &str) -> DbResult<()> {
         self.client.batch_execute(sql).await.map_err(|e| to_error(e, Some(sql)))
     }
@@ -180,7 +266,8 @@ impl Conn {
 
         for message in messages {
             if let SimpleQueryMessage::Row(row) = message {
-                return Ok(row.get(0).map(str::to_owned));
+                let value = row.try_get(0).map_err(|e| to_error(e, Some(sql)))?;
+                return Ok(value.map(str::to_owned));
             }
         }
 
@@ -296,7 +383,7 @@ impl Conn {
             self.forward_notices(sink);
 
             let lost = ended.as_ref().is_err_and(|e| e.lost) || self.client.is_closed();
-            let stopped = !matches!(ended, Ok(Ended::Complete));
+            let stopped = !matches!(ended, Ok(Ended::Complete | Ended::Unreadable(_)));
 
             if stopped && !lost {
                 if guarded {
@@ -319,6 +406,10 @@ impl Conn {
                     Some(TxVerb::End) => user_transaction = false,
                     _ => {}
                 },
+                Ok(Ended::Unreadable(error)) => {
+                    outcome = Err(error.with_line_offset(first_line));
+                    break;
+                }
                 Ok(Ended::Stopped(Capped::ByteBudget)) => {
                     if index + 1 < ranges.len() {
                         sink(ExecEvent::Message(BUDGET_SPENT.into()));
@@ -373,10 +464,29 @@ impl Conn {
         cancel: &CancellationToken,
     ) -> DbResult<Ended> {
         // Prepare first: it gives the column types without running anything.
-        let prepared = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(DbError::cancelled()),
-            prepared = self.client.prepare(text) => prepared.map_err(|e| to_error(e, Some(text)))?,
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        let prepared = {
+            let prepare = self.client.prepare(text);
+            tokio::pin!(prepare);
+
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // It can be waiting for a lock. Until the server answers,
+                    // every later command would wait behind it.
+                    self.cancel_on_server().await;
+
+                    return Err(match tokio::time::timeout(DRAIN_TIMEOUT, prepare).await {
+                        Ok(Err(error)) if self.client.is_closed() => to_error(error, Some(text)),
+                        Ok(_) => DbError::cancelled(),
+                        Err(_) => DbError::lost(DID_NOT_STOP),
+                    });
+                }
+                prepared = &mut prepare => prepared.map_err(|e| to_error(e, Some(text)))?,
+            }
         };
 
         let types: Vec<Type> = prepared.columns().iter().map(|c| c.type_().clone()).collect();
@@ -393,6 +503,10 @@ impl Conn {
         let mut column_kinds: Vec<ColKind> = Vec::new();
         let mut capped = None;
         let mut interrupted = false;
+        let mut unreadable = None;
+        // Cutting a write short would undo it, or not, depending on timing. It
+        // runs to its end instead, and the rows past the limit are dropped.
+        let mut runs_on = false;
         let mut failure = None;
 
         loop {
@@ -440,18 +554,39 @@ impl Conn {
                         continue;
                     };
 
+                    if runs_on {
+                        continue;
+                    }
+
+                    if let Some(bad) = (0..row.len()).find(|&i| row.try_get(i).is_err()) {
+                        unreadable = Some(not_utf8(row.columns()[bad].name()));
+                        runs_on = !reads_only(text);
+
+                        if runs_on {
+                            continue;
+                        }
+
+                        break;
+                    }
+
                     let cells = (0..row.len()).map(|i| {
-                        row.get(i)
+                        row.try_get(i)
+                            .ok()
+                            .flatten()
                             .map(|v| cell_text(v, column_kinds.get(i).copied().unwrap_or(ColKind::Text)))
                     });
 
                     if let Some(reason) = active.push(sink, cells) {
                         capped = Some(reason);
-                        break;
+                        runs_on = !reads_only(text);
+
+                        if !runs_on {
+                            break;
+                        }
                     }
                 }
                 Some(Ok(SimpleQueryMessage::CommandComplete(count))) => match collector.take() {
-                    Some(done) => budget.finish(done, sink, None),
+                    Some(done) => budget.finish(done, sink, capped),
                     None => sink(ExecEvent::Affected {
                         statement: statement_label(Engine::Postgres, text),
                         rows: count,
@@ -469,14 +604,12 @@ impl Conn {
             budget.finish(done, sink, capped);
         }
 
-        if capped.is_some() || interrupted {
+        let cut_short = !runs_on && (capped.is_some() || unreadable.is_some());
+
+        if cut_short || interrupted {
             // Stop the server-side query now, then read what is left so the
             // cancel cannot reach a later statement.
-            let _ = tokio::time::timeout(
-                DRAIN_TIMEOUT,
-                self.client.cancel_token().cancel_query(Tls::clone(&self.tls)),
-            )
-            .await;
+            self.cancel_on_server().await;
             let drain = async {
                 while let Some(message) = stream.next().await {
                     if let Err(error) = message {
@@ -495,9 +628,7 @@ impl Conn {
             match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
                 Ok(drained) => drained?,
                 Err(_) => {
-                    return Err(DbError::lost(
-                        "The query did not stop in time, so the connection was closed. Run again to reconnect.",
-                    ));
+                    return Err(DbError::lost(DID_NOT_STOP));
                 }
             }
         }
@@ -506,16 +637,29 @@ impl Conn {
             return Err(DbError::cancelled());
         }
 
-        match (failure, capped) {
-            (Some(error), _) => Err(error),
-            (None, Some(capped)) => Ok(Ended::Stopped(capped)),
-            (None, None) => Ok(Ended::Complete),
+        match (failure, unreadable, capped) {
+            (Some(error), _, _) => Err(error),
+            (None, Some(mut error), _) if runs_on => {
+                error.message = format!("The statement ran, but its result cannot be shown. {}", error.message);
+                Ok(Ended::Unreadable(error))
+            }
+            (None, Some(error), _) => Err(error),
+            (None, None, Some(capped)) if !runs_on => Ok(Ended::Stopped(capped)),
+            (None, None, _) => Ok(Ended::Complete),
         }
     }
 
     fn forward_notices(&mut self, sink: &mut Sink<'_>) {
-        while let Ok(notice) = self.notices.try_recv() {
+        let notices = std::mem::take(&mut *self.notices.lock().unwrap());
+
+        for notice in notices.kept {
             sink(ExecEvent::Message(notice));
+        }
+
+        match notices.left_out {
+            0 => {}
+            1 => sink(ExecEvent::Message("1 more message was left out.".into())),
+            n => sink(ExecEvent::Message(format!("{n} more messages were left out."))),
         }
     }
 
@@ -551,21 +695,20 @@ impl Conn {
             .await
             .map_err(|e| to_error(e, None))?;
 
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|row| {
-                let kind: String = row.get(1);
-                DbObject {
-                    name: row.get(0),
+                let kind: String = read(row, 1)?;
+                Ok(DbObject {
+                    name: read(row, 0)?,
                     kind: if kind == "v" || kind == "m" {
                         ObjectKind::View
                     } else {
                         ObjectKind::Table
                     },
-                    row_estimate: row.get(2),
-                }
+                    row_estimate: read(row, 2)?,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn list_columns(&mut self, schema: &str) -> DbResult<Vec<ColumnInfo>> {
@@ -584,16 +727,17 @@ impl Conn {
             .await
             .map_err(|e| to_error(e, None))?;
 
-        Ok(rows
-            .iter()
-            .map(|row| ColumnInfo {
-                table: row.get(0),
-                name: row.get(1),
-                type_name: row.get(2),
-                nullable: row.get(3),
-                primary_key: row.get(4),
+        rows.iter()
+            .map(|row| {
+                Ok(ColumnInfo {
+                    table: read(row, 0)?,
+                    name: read(row, 1)?,
+                    type_name: read(row, 2)?,
+                    nullable: read(row, 3)?,
+                    primary_key: read(row, 4)?,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
@@ -639,13 +783,31 @@ impl Conn {
             .query_opt(statement.sql.as_str(), &params)
             .await
             .map_err(|e| to_error(e, Some(&statement.sql)))?;
-        Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+        row.map_or(Ok(None), |row| read(&row, 0))
     }
 
     async fn strings(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> DbResult<Vec<String>> {
         let rows = self.client.query(sql, params).await.map_err(|e| to_error(e, None))?;
-        Ok(rows.iter().map(|row| row.get::<_, String>(0)).collect())
+        rows.iter().map(|row| read(row, 0)).collect()
     }
+}
+
+/// `Row::get` panics on text that is not UTF-8, and a panic ends the app.
+fn read<'a, T: FromSql<'a>>(row: &'a Row, column: usize) -> DbResult<T> {
+    row.try_get(column).map_err(|_| not_utf8(row.columns()[column].name()))
+}
+
+/// The server sends such text after `SET client_encoding`, or from a database
+/// whose encoding is `SQL_ASCII`.
+fn not_utf8(column: &str) -> DbError {
+    DbError::new(format!(
+        "Column \"{column}\" has text that is not UTF-8, so DBFinch cannot show it. \
+         If client_encoding was changed, run SET client_encoding TO 'UTF8'."
+    ))
+}
+
+fn reads_only(statement: &str) -> bool {
+    guard::check_read_only(Engine::Postgres, statement).is_ok()
 }
 
 fn tls_connector(request: &ConnectRequest) -> DbResult<native_tls::TlsConnector> {

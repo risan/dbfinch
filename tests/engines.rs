@@ -97,6 +97,8 @@ async fn sql_server() {
     exercise(&MSSQL_DIALECT, &scratch).await;
     sql_server_extras(&scratch).await;
     sql_server_stop_keeps_the_session(&scratch).await;
+    sql_server_stop_inside_a_large_row(&scratch).await;
+    sql_server_stops_a_loop_of_updates(&scratch).await;
 
     run(
         &mut master,
@@ -118,6 +120,11 @@ async fn postgres() {
     exercise(&PG_DIALECT, &base).await;
     postgres_read_only(&base).await;
     postgres_failed_commit(&base).await;
+    postgres_cancel_while_waiting_for_a_lock(&base).await;
+    postgres_text_that_is_not_utf8(&base).await;
+    postgres_many_notices(&base).await;
+    postgres_late_cancel(&base).await;
+    postgres_writes_are_not_cut_short(&base).await;
 
     run(&mut admin, "DROP SCHEMA IF EXISTS jbdb_scratch CASCADE").await;
 }
@@ -720,6 +727,27 @@ async fn sql_server_extras(request: &dbfinch::db::ConnectRequest) {
     let ddl = run(&mut client, "ALTER TABLE #kept ADD b int; DROP TABLE #kept").await;
     assert_eq!(ddl.affected.len(), 2, "{:?}", ddl.affected);
 
+    // `money` keeps all 19 digits.
+    let money = run(
+        &mut client,
+        "SELECT CAST(922337203685477.5807 AS money), CAST(-922337203685477.5808 AS money), \
+         CAST(90071992547409.9301 AS money), CAST(NULL AS money), CAST(12.34 AS smallmoney), \
+         CAST(CAST(90071992547409.9301 AS money) AS sql_variant)",
+    )
+    .await;
+    assert_eq!(
+        (0..6).map(|col| money.cell(0, 0, col)).collect::<Vec<_>>(),
+        [
+            Some("922337203685477.5807"),
+            Some("-922337203685477.5808"),
+            Some("90071992547409.9301"),
+            None,
+            Some("12.3400"),
+            Some("90071992547409.9301"),
+        ]
+        .map(|text| text.map(str::to_owned))
+    );
+
     // `datetime` ticks are 1/300 s; the text must round-trip to the same tick.
     for text in [
         "2026-01-02 03:04:05.003",
@@ -809,6 +837,189 @@ async fn sql_server_stop_keeps_the_session(request: &dbfinch::db::ConnectRequest
     assert_eq!(scalar(&mut client, same_session).await, expected, "after XACT_ABORT");
 
     client.close().await;
+}
+
+/// A row can take longer to arrive than Cancel used to wait for it.
+async fn sql_server_stop_inside_a_large_row(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(&slowed(request, 16_000_000).await).await;
+    let session = scalar(&mut client, "SELECT @@SPID").await;
+    let large_rows = "SELECT REPLICATE(CAST('x' AS varchar(max)), 12000000) FROM sys.all_objects";
+    let endless = ExecOptions {
+        byte_budget: usize::MAX,
+        ..Default::default()
+    };
+
+    for delay in [200, 1_100] {
+        let started = Instant::now();
+        let (_, outcome) = run_with(&mut client, large_rows, endless, &cancel_after(delay)).await;
+        assert!(outcome.unwrap_err().is_cancelled());
+        println!(
+            "SqlServer: cancel inside a 12 MB row took {} ms",
+            started.elapsed().as_millis()
+        );
+        assert_eq!(scalar(&mut client, "SELECT @@SPID").await, session, "after {delay} ms");
+    }
+}
+
+/// Its update counts keep arriving, but no row does.
+async fn sql_server_stops_a_loop_of_updates(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "CREATE TABLE #loop (n int); INSERT #loop VALUES (0)").await;
+    let update = "WHILE 1 = 1 UPDATE #loop SET n = n + 1";
+    let after_a_result = format!("SELECT 1 AS started; {update}");
+
+    for endless in [update, &after_a_result, update, &after_a_result] {
+        client.begin().await.expect("begin");
+        let started = Instant::now();
+        let (_, outcome) = run_with(&mut client, endless, ExecOptions::default(), &cancel_after(300)).await;
+        assert!(outcome.unwrap_err().is_cancelled());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(client.in_transaction());
+        assert!(scalar(&mut client, "SELECT n FROM #loop").await.is_some());
+        client.rollback().await.expect("rollback");
+    }
+}
+
+/// The server has often finished by the time it gets the cancel, which must
+/// not stop the next statement instead.
+async fn postgres_late_cancel(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    client.begin().await.expect("begin");
+    run(&mut client, "CREATE TEMP TABLE kept (a int)").await;
+
+    for round in 0..200 {
+        let options = ExecOptions {
+            row_cap: 10,
+            ..Default::default()
+        };
+        let few = "SELECT * FROM generate_series(1, 11)";
+        let (_, outcome) = run_with(&mut client, few, options, &CancellationToken::new()).await;
+        outcome.unwrap_or_else(|e| panic!("round {round}: {}", e.message));
+        assert_eq!(
+            scalar(&mut client, "SELECT count(*) FROM kept").await.as_deref(),
+            Some("0"),
+            "round {round}"
+        );
+    }
+
+    client.rollback().await.expect("rollback");
+}
+
+/// Rows that cannot all be shown say nothing about the write that made them.
+async fn postgres_writes_are_not_cut_short(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "CREATE TEMP TABLE written (name text)").await;
+
+    for in_transaction in [false, true] {
+        if in_transaction {
+            client.begin().await.expect("begin");
+        }
+
+        run(&mut client, "TRUNCATE written").await;
+        let options = ExecOptions {
+            row_cap: 10,
+            ..Default::default()
+        };
+        let many = "INSERT INTO written SELECT g::text FROM generate_series(1, 100000) g RETURNING name";
+        let (capped, outcome) = run_with(&mut client, many, options, &CancellationToken::new()).await;
+        outcome.expect("written");
+        assert_eq!(capped.results[0].table.row_count(), 10);
+        assert!(capped.results[0].capped.is_some());
+        assert_eq!(
+            scalar(&mut client, "SELECT count(*) FROM written").await.as_deref(),
+            Some("100000")
+        );
+
+        run(&mut client, "SET client_encoding TO 'LATIN1'").await;
+        let odd = "INSERT INTO written VALUES (chr(233)) RETURNING name";
+        let (_, outcome) = run_with(&mut client, odd, ExecOptions::default(), &CancellationToken::new()).await;
+        let message = outcome.expect_err("cannot be shown").message;
+        assert!(message.contains("The statement ran"), "{message}");
+        run(&mut client, "SET client_encoding TO 'UTF8'").await;
+        assert_eq!(
+            scalar(&mut client, "SELECT count(*) FROM written").await.as_deref(),
+            Some("100001")
+        );
+        assert_eq!(client.in_transaction(), in_transaction);
+    }
+
+    client.rollback().await.expect("rollback");
+}
+
+/// PostgreSQL waits for the table's lock while it prepares the statement.
+async fn postgres_cancel_while_waiting_for_a_lock(request: &dbfinch::db::ConnectRequest) {
+    let mut other = connect(request).await;
+    other.begin().await.expect("begin");
+    run(&mut other, "LOCK TABLE jbdb_scratch.people IN ACCESS EXCLUSIVE MODE").await;
+
+    let mut client = connect(request).await;
+    let session = scalar(&mut client, "SELECT pg_backend_pid()").await;
+
+    for in_transaction in [false, true] {
+        if in_transaction {
+            client.begin().await.expect("begin");
+            run(&mut client, "CREATE TEMP TABLE kept (a int)").await;
+        }
+
+        let blocked = "SELECT * FROM jbdb_scratch.people";
+        let (_, outcome) = run_with(&mut client, blocked, ExecOptions::default(), &cancel_after(200)).await;
+        assert!(outcome.unwrap_err().is_cancelled());
+        let next = tokio::time::timeout(Duration::from_secs(3), scalar(&mut client, "SELECT pg_backend_pid()"));
+        assert_eq!(next.await.expect("the next statement is not held up"), session);
+        assert_eq!(client.in_transaction(), in_transaction);
+    }
+
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM kept").await.as_deref(),
+        Some("0")
+    );
+    client.rollback().await.expect("rollback");
+    other.rollback().await.expect("rollback");
+}
+
+async fn postgres_text_that_is_not_utf8(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    let (_, outcome) = run_with(
+        &mut client,
+        "SET client_encoding TO 'LATIN1'; SELECT 1 AS id, chr(233) AS letter",
+        ExecOptions::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    let error = outcome.expect_err("not shown as something else");
+    assert!(error.message.contains("letter"), "{}", error.message);
+
+    let fetch = dbfinch::db::ParamStatement {
+        sql: "SELECT chr(233)".into(),
+        params: Vec::new(),
+    };
+    client.fetch_value(&fetch).await.expect_err("a cell value");
+    run(&mut client, "CREATE TABLE jbdb_scratch.caf (a int)").await;
+    run(
+        &mut client,
+        "DO $$ BEGIN EXECUTE format('ALTER TABLE jbdb_scratch.caf RENAME TO %I', 'caf' || chr(233)); END $$",
+    )
+    .await;
+    client.list_objects("jbdb_scratch").await.expect_err("an object name");
+    client.list_columns("jbdb_scratch").await.expect_err("a column's table");
+    run(
+        &mut client,
+        "DO $$ BEGIN EXECUTE format('DROP TABLE jbdb_scratch.%I', 'caf' || chr(233)); END $$",
+    )
+    .await;
+    run(&mut client, "SET client_encoding TO 'UTF8'").await;
+    assert_eq!(scalar(&mut client, "SELECT chr(233)").await.as_deref(), Some("é"));
+}
+
+async fn postgres_many_notices(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    let noisy = |count| format!("DO $$ BEGIN FOR i IN 1..{count} LOOP RAISE NOTICE 'note %', i; END LOOP; END $$");
+    let some = run(&mut client, &noisy(1_000)).await;
+    assert_eq!(some.messages.len(), 1_000);
+    let many = run(&mut client, &noisy(1_500)).await;
+    assert_eq!(many.messages.len(), 1_001);
+    assert_eq!(many.messages[1_000], "500 more messages were left out.");
+    assert_eq!(run(&mut client, &noisy(1)).await.messages, ["NOTICE: note 1"]);
 }
 
 fn cancel_after(milliseconds: u64) -> CancellationToken {

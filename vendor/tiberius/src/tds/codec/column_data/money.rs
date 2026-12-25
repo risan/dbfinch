@@ -1,4 +1,4 @@
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, ColumnData};
+use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Numeric, ColumnData};
 use bytes::BufMut;
 use std::fmt::Display;
 
@@ -217,15 +217,18 @@ pub(crate) async fn decode<R>(src: &mut R, len: u8) -> crate::Result<ColumnData<
 where
     R: SqlReadBytes + Unpin,
 {
-    let res = match len {
-        0 => ColumnData::F64(None),
-        4 => ColumnData::F64(Some(src.read_i32_le().await? as f64 / 1e4)),
-        8 => ColumnData::F64(Some({
-            let high = src.read_i32_le().await? as i64;
-            let low = src.read_u32_le().await? as f64;
+    // Exact, with the four decimals the type has: `f64` cannot hold 19 digits.
+    let scaled = |value: i64| ColumnData::Numeric(Some(Numeric::new_with_scale(value.into(), 4)));
 
-            ((high << 32) as f64 + low) / 1e4
-        })),
+    let res = match len {
+        0 => ColumnData::Numeric(None),
+        4 => scaled(src.read_i32_le().await?.into()),
+        8 => {
+            let high = i64::from(src.read_i32_le().await?);
+            let low = i64::from(src.read_u32_le().await?);
+
+            scaled((high << 32) | low)
+        }
         _ => {
             return Err(Error::Protocol(
                 format!("money: length of {} is invalid", len).into(),
@@ -249,10 +252,7 @@ mod tests {
         buf.put_i32_le(12345);
 
         let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
-        match data {
-            ColumnData::F64(Some(v)) => assert!((v - 1.2345).abs() < 1e-9, "v={}", v),
-            other => panic!("expected F64, got {:?}", other),
-        }
+        assert_eq!(data, ColumnData::Numeric(Some(Numeric::new_with_scale(12345, 4))));
     }
 
     // `money` (len 8) is two 32-bit words: `((high << 32) + low) / 1e4`.
@@ -264,10 +264,29 @@ mod tests {
         buf.put_u32_le(30000); // low word
 
         let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
-        match data {
-            ColumnData::F64(Some(v)) => assert!((v - 429499.7296).abs() < 1e-6, "v={}", v),
-            other => panic!("expected F64, got {:?}", other),
+        assert_eq!(
+            data,
+            ColumnData::Numeric(Some(Numeric::new_with_scale((1 << 32) + 30000, 4)))
+        );
+    }
+
+    // `f64` holds about 16 digits; `money` has 19.
+    #[tokio::test]
+    async fn decode_money_keeps_every_digit() {
+        for scaled in [i64::MAX, i64::MIN, 900_719_925_474_099_301, -1, 0] {
+            let mut buf = BytesMut::new();
+            buf.put_i32_le((scaled >> 32) as i32);
+            buf.put_u32_le(scaled as u32);
+
+            let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
+            assert_eq!(
+                data,
+                ColumnData::Numeric(Some(Numeric::new_with_scale(scaled.into(), 4)))
+            );
         }
+
+        let data = decode(&mut BytesMut::new().into_sql_read_bytes(), 0).await.unwrap();
+        assert_eq!(data, ColumnData::Numeric(None));
     }
 
     // Reverses the on-wire money representation the same way `decode` does,

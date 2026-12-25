@@ -853,6 +853,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn finish_token_reads_only_the_interrupted_token() {
+        use crate::tds::stream::ReceivedToken;
+        use futures_util::TryStreamExt;
+
+        let mut conn = conn_over_messages(&[&[done_token(DONE_COUNT, 0, 1), done_token(DONE_COUNT, 0, 2)].concat()]);
+        let mid_token = conn.mid_token_flag();
+        let tokens = TokenStream::new(&mut conn).try_unfold();
+        let mut stream = crate::QueryStream::new(tokens, mid_token.clone());
+
+        // Between tokens there is nothing to finish.
+        stream.finish_token().await.unwrap();
+        mid_token.store(true, std::sync::atomic::Ordering::Relaxed);
+        stream.finish_token().await.unwrap();
+        assert!(!mid_token.load(std::sync::atomic::Ordering::Relaxed));
+        drop(stream);
+
+        let next = TokenStream::new(&mut conn).try_unfold().try_next().await.unwrap();
+        match next {
+            Some(ReceivedToken::Done(done)) => assert_eq!(done.rows(), 2),
+            other => panic!("expected the second DONE, got {other:?}"),
+        }
+    }
+
     // --- (b) get_env_change packet-size bound ------------------------------
 
     #[tokio::test]
