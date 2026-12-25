@@ -21,7 +21,7 @@ use super::{
     statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
-use crate::csv_file::CsvOut;
+use crate::csv_file::{Cell, CsvOut};
 use crate::result::{Capped, ColKind, ColumnMeta, cut_long, hex_preview};
 use crate::{guard, sqltext};
 
@@ -722,6 +722,7 @@ impl Conn {
                 biased;
                 _ = cancel.cancelled() => break,
                 message = stream.next() => message,
+                _ = out.writer_failed() => if out.read_on(in_transaction) { continue } else { break },
             };
 
             let written = match message {
@@ -1014,11 +1015,11 @@ fn column_meta(name: &str, ty: &Type) -> ColumnMeta {
 }
 
 /// Text of a value for a file, uncut. Needs `bytea_output = 'hex'`.
-fn full_text(value: &str, kind: ColKind) -> Cow<'_, str> {
+fn full_text(value: &str, kind: ColKind) -> Cell<'_> {
     match (kind, value.strip_prefix("\\x")) {
-        (ColKind::Bool, _) => cell_text(value, kind),
-        (ColKind::Binary, Some(hex)) => Cow::Owned(format!("0x{}", hex.to_ascii_uppercase())),
-        _ => Cow::Borrowed(value),
+        (ColKind::Bool, _) => Cell::Text(cell_text(value, kind)),
+        (ColKind::Binary, Some(hex)) => Cell::Hex(hex),
+        _ => value.into(),
     }
 }
 

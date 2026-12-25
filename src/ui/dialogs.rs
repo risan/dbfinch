@@ -61,6 +61,8 @@ pub enum Dialog {
     SaveIncomplete {
         tab: u64,
         result: usize,
+        /// The run that gave the result.
+        run: Option<u64>,
         missing: Vec<String>,
         /// Whether rows were still arriving when `missing` was made.
         loading: bool,
@@ -362,7 +364,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
                 .collect();
 
             if !files.is_empty() {
-                ui.label(format!("Still being saved, will not be kept: {}", files.join(", ")));
+                ui.label(format!("Still being saved, will be stopped: {}", files.join(", ")));
             } else if open.is_empty() && pending.is_empty() {
                 ui.label("Everything is finished now.");
             }
@@ -472,6 +474,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
         Dialog::SaveIncomplete {
             tab,
             result,
+            run,
             missing,
             loading,
         } => {
@@ -480,7 +483,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             };
 
             // A new run dropped the rows this dialog is about.
-            if shown.results.get(*result).is_none() {
+            if shown.results.get(*result).is_none() || shown.source.as_ref().map(|s| s.run_id) != *run {
                 return Outcome::Close;
             }
 

@@ -33,6 +33,10 @@ struct Dialect {
     broken: &'static str,
     /// A line after the first that fails while rows are read.
     fails_late: &'static str,
+    /// 1 MB of text, and 100 KB of bytes.
+    large: &'static str,
+    /// 2 MB of rows at once, and one more after a long wait.
+    slow_end: &'static str,
 }
 
 const SQL_SERVER: Dialect = Dialect {
@@ -55,6 +59,11 @@ const SQL_SERVER: Dialect = Dialect {
     sleep: "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c CROSS JOIN sys.all_objects d",
     broken: "SELECT 1 AS a,\n nope FROM dbo.export_rows",
     fails_late: "SELECT TOP (100000) 1 / (90000 - ROW_NUMBER() OVER (ORDER BY (SELECT 1))) AS a\nFROM sys.all_objects a CROSS JOIN sys.all_objects b",
+    large: "SELECT REPLICATE(CAST(N'é' AS nvarchar(max)), 500000) AS a, \
+            CAST(REPLICATE(CAST('x' AS varchar(max)), 100000) AS varbinary(max)) AS b",
+    slow_end: "SELECT t FROM (SELECT TOP (8000) REPLICATE('x', 250) AS t FROM sys.all_objects a CROSS JOIN sys.all_objects b) r \
+               UNION ALL SELECT CAST(COUNT_BIG(*) AS varchar(20)) FROM sys.all_objects a CROSS JOIN sys.all_objects b \
+               CROSS JOIN sys.all_objects c CROSS JOIN sys.all_objects d OPTION (MAXDOP 1)",
 };
 
 const POSTGRES: Dialect = Dialect {
@@ -75,6 +84,8 @@ const POSTGRES: Dialect = Dialect {
     sleep: "SELECT pg_sleep(30)",
     broken: "SELECT 1 AS a,\n nope FROM jbdb_scratch.export_rows",
     fails_late: "SELECT 1 / (90000 - g) AS a\nFROM generate_series(1, 100000) g",
+    large: "SELECT repeat('é', 500000) AS a, decode(repeat('78', 100000), 'hex') AS b",
+    slow_end: "SELECT repeat('x', 250) AS t FROM generate_series(1, 8000) UNION ALL SELECT '' FROM pg_sleep(30)",
 };
 
 const MYSQL: Dialect = Dialect {
@@ -105,6 +116,9 @@ const MYSQL: Dialect = Dialect {
                  (SELECT IF(a.n + 10 * b.n + 100 * c.n + 1000 * d.n < 9000, 1, x.n) FROM digits x \
                   WHERE x.n < IF(a.n + 10 * b.n + 100 * c.n + 1000 * d.n < 9000, 1, 2)) AS a\n\
                  FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d",
+    large: "SELECT REPEAT('é', 500000) AS a, CAST(REPEAT('x', 100000) AS BINARY) AS b",
+    slow_end: "SELECT REPEAT('x', 250) AS t FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d \
+               UNION ALL SELECT SLEEP(30)",
 };
 
 /// A new folder that is deleted at the end.
@@ -263,6 +277,14 @@ async fn shared(dialect: &Dialect, request: &ConnectRequest) -> DbClient {
     assert_eq!(row[6], "2026-01-02 03:04:05.12");
     assert_eq!(row[7], "90071992547409.9301");
 
+    let row = save(&mut client, dialect.large).await.remove(0);
+    assert!(row[0] == "é".repeat(500_000), "{} bytes", row[0].len());
+    assert!(
+        row[1] == format!("0x{}", "78".repeat(100_000)),
+        "{} bytes",
+        row[1].len()
+    );
+
     // More rows and bytes than the grid takes.
     let rows = save(&mut client, dialect.many).await;
     assert_eq!(rows.len(), 200_000);
@@ -320,6 +342,7 @@ async fn shared(dialect: &Dialect, request: &ConnectRequest) -> DbClient {
             .await
             .unwrap_err();
         failing_files(dialect, &mut client).await;
+        failing_while_waiting(dialect, &mut client).await;
         assert!(client.in_transaction());
         assert_eq!(save(&mut client, &all).await.len(), 3, "the insert is still there");
 
@@ -351,6 +374,7 @@ async fn shared(dialect: &Dialect, request: &ConnectRequest) -> DbClient {
     assert!(error.is_cancelled(), "{}", error.message);
     assert!(started.elapsed() < Duration::from_secs(5));
     failing_files(dialect, &mut client).await;
+    failing_while_waiting(dialect, &mut client).await;
 
     assert_eq!(scalar(&mut client, dialect.session).await, session, "the same session");
     assert_eq!(scalar(&mut client, dialect.kept).await.as_deref(), Some("7"));
@@ -408,6 +432,34 @@ async fn failing_files(dialect: &Dialect, client: &mut DbClient) {
     }
 }
 
+/// The disk fills up while the server looks for the next row. That is noticed
+/// at once. In a transaction the rest is read, until a cancel.
+async fn failing_while_waiting(dialect: &Dialect, client: &mut DbClient) {
+    let folder = Folder::new();
+    let inside = client.in_transaction();
+    let cancel = if inside {
+        cancel_after(1500)
+    } else {
+        CancellationToken::new()
+    };
+    let disk = BadDisk {
+        full_after: Some(0),
+        ..Default::default()
+    };
+    let read_on = Arc::new(AtomicBool::new(false));
+    let seen = read_on.clone();
+    let report = move |progress: Progress| seen.store(progress.draining, Ordering::SeqCst);
+    let mut out = CsvOut::open_on(folder.target(), disk, &cancel, report).await.unwrap();
+    let started = Instant::now();
+    let error = client.export(dialect.slow_end, &mut out, &cancel).await.unwrap_err();
+    assert!(error.is_cancelled(), "{}", error.message);
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert_eq!(read_on.load(Ordering::SeqCst), inside);
+    assert!(out.failure().unwrap().contains("The disk is full."));
+    out.discard().await;
+    assert!(folder.names().is_empty());
+}
+
 pub async fn sql_server(request: &ConnectRequest) {
     let mut client = shared(&SQL_SERVER, request).await;
     let session = scalar(&mut client, SQL_SERVER.session).await;
@@ -421,6 +473,20 @@ pub async fn sql_server(request: &ConnectRequest) {
         .await
         .unwrap_err();
     assert_eq!(error.line, Some(4), "{}", error.message);
+
+    // A normal run, cancelled while the server holds back the end of a row.
+    client.begin().await.unwrap();
+    let options = ExecOptions {
+        row_cap: 100_000,
+        ..Default::default()
+    };
+    let (_, stopped) = run_with(&mut client, SQL_SERVER.slow_end, options, &cancel_after(1000)).await;
+    let error = stopped.unwrap_err();
+    assert!(error.is_cancelled(), "{}", error.message);
+    assert!(client.in_transaction());
+    assert_eq!(scalar(&mut client, open).await.as_deref(), Some("1"));
+    assert_eq!(scalar(&mut client, SQL_SERVER.session).await, session);
+    client.rollback().await.unwrap();
 
     // Limits of the session do not shorten the file, and stay.
     run(&mut client, "SET ROWCOUNT 5; SET TEXTSIZE 10").await;
@@ -476,6 +542,7 @@ pub async fn sql_server(request: &ConnectRequest) {
     assert!(error.is_cancelled(), "{}", error.message);
     assert!(draining.load(Ordering::SeqCst));
     assert!(!client.in_transaction(), "rolled back by the server");
+    assert!(client.take_lost_transaction());
     out.discard().await;
     run(&mut client, "SET XACT_ABORT OFF").await;
 
@@ -549,6 +616,16 @@ pub async fn postgres(request: &ConnectRequest) {
     .await;
     client.rollback().await.unwrap();
 
+    // Inside a transaction that only reads.
+    run(&mut client, "START TRANSACTION READ ONLY").await;
+    assert_eq!(save(&mut client, "SELECT jbdb_scratch.writes_temp()").await, [["8"]]);
+    assert!(client.in_transaction());
+    assert_eq!(
+        scalar(&mut client, "SHOW transaction_read_only").await.as_deref(),
+        Some("on")
+    );
+    client.rollback().await.unwrap();
+
     // Settings of the session do not change the file, and stay.
     run(&mut client, "SET bytea_output = 'escape'").await;
     assert_eq!(save(&mut client, "SELECT '\\x00ff'::bytea").await, [["0x00FF"]]);
@@ -603,6 +680,14 @@ pub async fn postgres(request: &ConnectRequest) {
         saved.unwrap()
     };
     let others = async {
+        // A cancel is not held up either.
+        let started = Instant::now();
+        let options = ExecOptions::default();
+        let (_, stopped) = run_with(&mut other, "SELECT pg_sleep(30)", options, &cancel_after(50)).await;
+        assert!(stopped.unwrap_err().is_cancelled());
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(550), "{waited:?}");
+
         while !done.load(Ordering::SeqCst) {
             let started = Instant::now();
             scalar(&mut other, "SELECT 1").await;
@@ -677,7 +762,7 @@ async fn through_the_worker(request: &ConnectRequest) {
     assert_eq!(parse(&target)[1], ["temporary"]);
 
     worker.send(Command::Reconnect { session: 1 });
-    export(6, "SELECT a FROM jbdb_scratch.shown", connection);
+    export(6, "SELECT a FROM shown", connection);
     let error = finished(6).unwrap_err();
     assert!(error.message.contains("connection was replaced"), "{}", error.message);
     assert_eq!(parse(&target)[1], ["temporary"], "the old file stays");
@@ -715,8 +800,28 @@ pub async fn mysql(request: &ConnectRequest) {
          BEGIN INSERT INTO export_rows VALUES (50, 'x'); RETURN 1; END",
     )
     .await;
+    run(
+        &mut client,
+        "CREATE FUNCTION writes_temp() RETURNS int MODIFIES SQL DATA NOT DETERMINISTIC \
+         BEGIN INSERT INTO kept VALUES (8); RETURN 1; END",
+    )
+    .await;
     let count = "SELECT COUNT(*) FROM export_rows";
     let writes = "SELECT writes_table() AS a";
+
+    // Allowed even when only reading, so it must be undone.
+    for inside in [false, true] {
+        if inside {
+            client.begin().await.unwrap();
+        }
+
+        assert_eq!(save(&mut client, "SELECT writes_temp() AS a").await, [["1"]]);
+        let kept = scalar(&mut client, "SELECT COUNT(*) FROM kept").await;
+        assert_eq!(kept.as_deref(), Some("1"));
+        assert_eq!(client.in_transaction(), inside);
+    }
+
+    client.rollback().await.unwrap();
 
     let error = save_with(&mut client, writes, &CancellationToken::new())
         .await

@@ -10,13 +10,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    APPLICATION_NAME, Budget, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent, ExecOptions,
-    NO_COLUMNS, ObjectKind, ParamStatement, Sink, check_one_row, connection_number, export_savepoint,
+    APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
+    ExecOptions, NO_COLUMNS, ObjectKind, ParamStatement, Sink, check_one_row, connection_number, export_savepoint,
     is_unreachable_tcp_error, settle, statement_label,
 };
 use crate::config::{RDS_BUNDLE_PEM, TlsMode};
-use crate::csv_file::CsvOut;
-use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long, hex_text};
+use crate::csv_file::{Cell, CsvOut};
+use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -46,8 +46,15 @@ struct Stopper {
 }
 
 impl Stopper {
-    /// None means that the server did not answer in time.
-    async fn wait<T>(&mut self, work: impl Future<Output = T>, cancel: &CancellationToken) -> Option<T> {
+    /// Stops the query on a cancel, and when the file fails unless that puts a
+    /// transaction at risk. None means that the server did not answer in time.
+    async fn wait<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        in_transaction: bool,
+        out: &mut CsvOut,
+        cancel: &CancellationToken,
+    ) -> Option<T> {
         tokio::pin!(work);
 
         loop {
@@ -55,6 +62,11 @@ impl Stopper {
                 biased;
                 done = &mut work => return Some(done),
                 _ = cancel.cancelled(), if self.kill.is_none() => self.stop(),
+                _ = out.writer_failed(), if self.kill.is_none() => {
+                    if !out.read_on(in_transaction) {
+                        self.stop();
+                    }
+                }
                 _ = super::sleep_until(self.give_up) => return None,
             }
         }
@@ -127,7 +139,10 @@ impl Conn {
         // The server rolls back what the old connection had open.
         self.lost_transaction |= self.in_transaction;
         self.in_transaction = false;
-        self.conn = Some(MyConn::new(self.opts.clone()).await.map_err(to_error)?);
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, MyConn::new(self.opts.clone()))
+            .await
+            .map_err(|_| DbError::lost("Timed out while reconnecting."))?;
+        self.conn = Some(conn.map_err(to_error)?);
         self.number = connection_number();
         Ok(())
     }
@@ -718,7 +733,7 @@ async fn read_export(
     /// The answer, unless the query was stopped or failed.
     macro_rules! answer {
         ($work:expr) => {
-            match stopper.wait($work, cancel).await {
+            match stopper.wait($work, in_transaction, out, cancel).await {
                 None => return ExportEnd::OutOfStep,
                 Some(_) if stopper.kill.is_some() => return ExportEnd::Stopped,
                 Some(Err(error)) => return ExportEnd::Finished(Err(to_error(error))),
@@ -745,10 +760,15 @@ async fn read_export(
         return ExportEnd::Finished(Err(DbError::new(NO_COLUMNS)));
     }
 
-    match columns.iter().map(|c| std::str::from_utf8(c.name_ref())).collect() {
-        Ok::<Vec<&str>, _>(names) => out.start(names),
-        Err(_) => {
-            out.fail("The name of a column is not UTF-8.");
+    let names: Result<Vec<&str>, usize> = (1..)
+        .zip(&columns)
+        .map(|(number, column)| std::str::from_utf8(column.name_ref()).map_err(|_| number))
+        .collect();
+
+    match names {
+        Ok(names) => out.start(names),
+        Err(number) => {
+            out.fail(format!("The name of column {number} is not UTF-8."));
 
             if !out.read_on(in_transaction) {
                 return ExportEnd::Stopped;
@@ -780,13 +800,13 @@ async fn read_export(
 }
 
 /// Text of a value for a file, uncut.
-fn full_text(value: Option<&Value>, kind: ValueKind) -> Result<Option<Cow<'_, str>>, String> {
+fn full_text(value: Option<&Value>, kind: ValueKind) -> Result<Option<Cell<'_>>, String> {
     match (value, kind) {
-        (Some(Value::Bytes(bytes)), ValueKind::Binary) => Ok(Some(Cow::Owned(hex_text(bytes)))),
+        (Some(Value::Bytes(bytes)), ValueKind::Binary) => Ok(Some(Cell::Bytes(bytes))),
         (Some(Value::Bytes(bytes)), ValueKind::Text) => std::str::from_utf8(bytes)
-            .map(|text| Some(Cow::Borrowed(text)))
+            .map(|text| Some(text.into()))
             .map_err(|_| "this text is not UTF-8.".to_owned()),
-        _ => Ok(value_text(value, kind, false)),
+        _ => Ok(value_text(value, kind, false).map(Cell::Text)),
     }
 }
 

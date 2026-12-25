@@ -107,6 +107,7 @@ impl ExportJob {
 
 /// How the loaded rows were read, to read all of them again.
 pub struct ResultSource {
+    pub run_id: u64,
     session: SessionId,
     pub sql: String,
     connection: Option<u64>,
@@ -119,6 +120,7 @@ pub struct ResultSource {
 
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
+const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
 const TOO_LONG_FOR_EXCEL: &str = "Excel opens only the first 1,048,576 lines of a file, so it does not show all rows.";
 const EXCEL_ROWS: u64 = 1_048_575;
 
@@ -687,6 +689,11 @@ impl App {
         let read_only = self.connection(id).is_none_or(|c| c.read_only);
 
         for tab in self.tabs.iter_mut().filter(|t| t.connection == id) {
+            // Its rows may be from another server than the one named now.
+            if let Some(source) = &mut tab.source {
+                source.refused = Some(CHANGED.into());
+            }
+
             if read_only {
                 tab.tx_mode = TxMode::Auto;
 
@@ -1249,7 +1256,7 @@ impl App {
         let known = source.table || source.connection.is_some();
 
         if tab.session != Some(source.session) || !matches!(tab.session_state, SessionState::Ready) || !known {
-            return Some("The connection was closed or changed. Run the query again first.".into());
+            return Some(CHANGED.into());
         }
 
         self.tab_busy(index)
@@ -1355,6 +1362,7 @@ impl App {
         result: Result<Exported, DbError>,
         elapsed: Duration,
         in_transaction: bool,
+        transaction_lost: bool,
     ) {
         let Some(index) = self.tabs.iter().position(|t| t.session == Some(session)) else {
             return;
@@ -1367,7 +1375,7 @@ impl App {
             return;
         };
 
-        let rolled_back = tab.in_transaction && !in_transaction;
+        let rolled_back = transaction_lost || (tab.in_transaction && !in_transaction);
         tab.in_transaction = in_transaction;
         let file = export.file;
         let ok = result.is_ok();
@@ -1393,7 +1401,7 @@ impl App {
 
                 notes.extend(export.note.map(str::to_owned));
 
-                if export.first_line.is_none() && tab.pending_edits() > 0 {
+                if tab.pending_edits() > 0 {
                     notes.push("Your changes that are not applied yet are not in the file.".into());
                 }
 
@@ -1494,6 +1502,7 @@ impl App {
                 TabKind::Query => (sql.clone(), None),
             };
             ResultSource {
+                run_id,
                 session,
                 refused: guard::check_export(engine, &sql).err(),
                 sql,
@@ -1811,7 +1820,8 @@ impl App {
                 result,
                 elapsed,
                 in_transaction,
-            } => self.on_exported(session, run_id, result, elapsed, in_transaction),
+                transaction_lost,
+            } => self.on_exported(session, run_id, result, elapsed, in_transaction, transaction_lost),
             Event::TransactionEnded {
                 session,
                 action,
@@ -2762,6 +2772,7 @@ mod tests {
             let dialog = Dialog::SaveIncomplete {
                 tab: tab.id,
                 result: 0,
+                run: tab.source.as_ref().map(|s| s.run_id),
                 missing: tab.missing_from_result(0),
                 loading: tab.is_loading(),
             };
@@ -2791,6 +2802,15 @@ mod tests {
 
         // A new run drops the rows, so there is nothing left to save.
         app.run_sql("SELECT 1".into(), 1, false);
+        frame(&mut app);
+        assert!(app.dialogs.is_empty());
+
+        // Not even when the new rows arrive before the next frame.
+        finish_run(&mut app);
+        ask(&mut app);
+        app.run_sql("SELECT 2".into(), 1, false);
+        finish_run(&mut app);
+        assert_eq!(app.active_tab().unwrap().results.len(), 1);
         frame(&mut app);
         assert!(app.dialogs.is_empty());
     }
@@ -2828,6 +2848,7 @@ mod tests {
             }),
             elapsed: Duration::ZERO,
             in_transaction,
+            transaction_lost: false,
         });
     }
 
@@ -2978,6 +2999,70 @@ mod tests {
         assert!(blocked(&app).contains("closed or changed"));
         app.export_all_rows(tab_id, "a.csv".into());
         assert!(sent_export(&mut commands).is_none());
+    }
+
+    #[test]
+    fn an_edited_connection_does_not_export_older_rows() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let blocked = |app: &App| app.export_blocked(app.active).unwrap_or_default();
+        app_with_query(&mut app, "SELECT 1");
+        let connection = app.active_tab().unwrap().connection.clone();
+
+        // The open transaction keeps the session on the old server.
+        app.active_tab_mut().unwrap().in_transaction = true;
+        assert_eq!(blocked(&app), "");
+        app.forget_sessions(&connection);
+        assert!(app.active_tab().unwrap().session.is_some());
+        assert!(blocked(&app).contains("closed or changed"));
+
+        // The same while the query runs. A run after the edit counts again.
+        app.run_sql("SELECT 1".into(), 1, false);
+        app.forget_sessions(&connection);
+        finish_run(&mut app);
+        app.active_tab_mut().unwrap().source.as_mut().unwrap().connection = Some(5);
+        assert!(blocked(&app).contains("closed or changed"));
+        app.active_tab_mut().unwrap().in_transaction = true;
+        app_with_query(&mut app, "SELECT 1");
+        assert_eq!(blocked(&app), "");
+    }
+
+    #[test]
+    fn two_tabs_export_at_the_same_time() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let first = app.active_tab().unwrap().id;
+        app.export_all_rows(first, "a.csv".into());
+        let a = sent_export(&mut commands).unwrap();
+        app_with_query(&mut app, "SELECT 1");
+        let second = app.active_tab().unwrap().id;
+        app.export_all_rows(second, "b.csv".into());
+        let b = sent_export(&mut commands).unwrap();
+        assert_ne!((a.0, a.1), (b.0, b.1));
+
+        end_export(&mut app, b.0, b.1, Ok(1), false);
+        assert_eq!(app.toasts.last(), Some("Saved 1 row (2.0 KB) to b.csv"));
+        let index = app.tab_index(first).unwrap();
+        assert_eq!(app.tabs[index].exporting().unwrap().file, "a.csv");
+        end_export(&mut app, a.0, a.1, Err(DbError::cancelled()), false);
+        assert_eq!(app.toasts.last(), Some("Cancelled. a.csv was not saved."));
+    }
+
+    #[test]
+    fn a_lost_transaction_that_was_not_known_is_told_too() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app.export_all_rows(app.active_tab().unwrap().id, "a.csv".into());
+        let (session, run_id, ..) = sent_export(&mut commands).unwrap();
+        app.handle_event(Event::ExportFinished {
+            session,
+            run_id,
+            result: Err(DbError::cancelled()),
+            elapsed: Duration::ZERO,
+            in_transaction: false,
+            transaction_lost: true,
+        });
+        assert_eq!(notice(&mut app).0, "The transaction was rolled back");
     }
 
     #[test]

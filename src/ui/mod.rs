@@ -1301,6 +1301,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                     app.dialogs.push(Dialog::SaveIncomplete {
                         tab: tab_id,
                         result: result_index,
+                        run: app.tabs[index].source.as_ref().map(|s| s.run_id),
                         missing,
                         loading: app.tabs[index].is_loading(),
                     });

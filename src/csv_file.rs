@@ -27,6 +27,7 @@ use windows::Win32::Storage::FileSystem::{DELETE, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::core::HSTRING;
 
 use crate::export::{FILE_MARK, push_cell};
+use crate::result::push_hex;
 
 #[derive(Default)]
 struct InUse {
@@ -399,12 +400,30 @@ pub enum CsvError {
     Failed(String),
 }
 
+/// How the writer ended.
+type Ended = Result<Option<OtherName>, CsvError>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
     pub rows: u64,
     pub bytes: u64,
     /// The file has failed, and the rest is only read to keep a transaction.
     pub draining: bool,
+}
+
+/// A value for the file. Bytes become hex right in the buffer, because they can
+/// be large.
+pub enum Cell<'a> {
+    Text(Cow<'a, str>),
+    Bytes(&'a [u8]),
+    /// Bytes that already are hex digits.
+    Hex(&'a str),
+}
+
+impl<'a> From<&'a str> for Cell<'a> {
+    fn from(text: &'a str) -> Self {
+        Cell::Text(Cow::Borrowed(text))
+    }
 }
 
 /// A CSV file that is written while its rows arrive. A thread does the disk
@@ -414,7 +433,7 @@ pub struct CsvOut {
     sender: Option<Sender<Message>>,
     room: Arc<Semaphore>,
     /// How the writer ended. None once that is known.
-    outcome: Option<oneshot::Receiver<Saved>>,
+    outcome: Option<oneshot::Receiver<Ended>>,
     /// Set once a cancel can no longer stop the file from appearing.
     placing: Arc<AtomicBool>,
     /// Ends the writer without the chunks that still wait for it.
@@ -522,19 +541,28 @@ impl CsvOut {
         !self.columns.is_empty()
     }
 
-    /// Writes one row. `cell` gives the text of a column, or why it has none.
+    /// Writes one row. `cell` gives the value of a column, or why it has none.
     pub async fn row<'a>(
         &mut self,
         cancel: &CancellationToken,
-        cell: impl Fn(usize) -> Result<Option<Cow<'a, str>>, String>,
+        cell: impl Fn(usize) -> Result<Option<Cell<'a>>, String>,
     ) -> Result<(), Stopped> {
         for index in 0..self.columns.len() {
             if index > 0 {
                 self.buffer.push(',');
             }
 
-            let text = match cell(index) {
-                Ok(text) => text.unwrap_or_default(),
+            let before = self.buffer.len();
+
+            match cell(index) {
+                Ok(None) => {}
+                Ok(Some(Cell::Text(text))) => push_cell(&mut self.buffer, &text, ','),
+                Ok(Some(Cell::Bytes(bytes))) => push_hex(&mut self.buffer, bytes),
+                Ok(Some(Cell::Hex(digits))) => {
+                    self.buffer.push_str("0x");
+                    self.buffer.push_str(digits);
+                    self.buffer[before + 2..].make_ascii_uppercase();
+                }
                 Err(reason) => {
                     self.failure = Some(format!(
                         "Row {}, column \"{}\": {reason}",
@@ -543,12 +571,10 @@ impl CsvOut {
                     ));
                     return Err(Stopped);
                 }
-            };
-            push_cell(&mut self.buffer, &text, ',');
+            }
 
-            if text.len() > CHUNK {
+            if self.buffer.len() - before > CHUNK {
                 // Let the other sessions run between large values.
-                drop(text);
                 tokio::task::yield_now().await;
             }
         }
@@ -611,20 +637,40 @@ impl CsvOut {
         };
 
         if !sent {
-            let ended = match self.outcome.take() {
-                Some(outcome) => outcome.await.ok(),
-                None => None,
-            };
-            self.failure = Some(match ended {
-                Some(Err(error)) => error,
-                _ => NO_ANSWER.to_owned(),
-            });
+            if let Some(outcome) = &mut self.outcome {
+                let ended = outcome.await;
+                self.note_end(ended);
+            }
+
             return Err(Stopped);
         }
 
         // A fast query must not keep the other sessions waiting.
         tokio::task::yield_now().await;
         Ok(())
+    }
+
+    /// Waits until the file fails, which can happen long before the next row
+    /// arrives. Afterwards `failure` says why, and `read_on` what to do.
+    pub async fn writer_failed(&mut self) {
+        match &mut self.outcome {
+            Some(outcome) if self.failure.is_none() => {
+                let ended = outcome.await;
+                self.note_end(ended);
+            }
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// The writer ended before the file was complete.
+    fn note_end(&mut self, ended: Result<Ended, oneshot::error::RecvError>) {
+        self.outcome = None;
+        let reason = match ended {
+            Ok(Err(CsvError::Cancelled)) => return,
+            Ok(Err(CsvError::Failed(reason))) => reason,
+            Ok(Ok(_)) | Err(_) => NO_ANSWER.to_owned(),
+        };
+        self.failure.get_or_insert(reason);
     }
 
     pub fn failure(&self) -> Option<&str> {
@@ -663,8 +709,7 @@ impl CsvOut {
 
         match saved {
             Ok(Ok(other)) => Ok((self.progress, other)),
-            Ok(Err(_)) if cancel.is_cancelled() => Err(CsvError::Cancelled),
-            Ok(Err(error)) => Err(CsvError::Failed(error)),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(CsvError::Failed(NO_ANSWER.into())),
         }
     }
@@ -673,14 +718,19 @@ impl CsvOut {
     pub async fn discard(mut self) -> CsvError {
         self.sender = None;
         self.abandon = None;
-        let deleted = match self.outcome.take() {
-            Some(outcome) => tokio::time::timeout(DISK_TIMEOUT, outcome).await.is_ok(),
-            None => true,
-        };
+
+        if let Some(outcome) = self.outcome.take() {
+            match tokio::time::timeout(DISK_TIMEOUT, outcome).await {
+                // It may have failed after the last look.
+                Ok(ended) => self.note_end(ended),
+                Err(_) => {
+                    self.failure.get_or_insert(NO_ANSWER.into());
+                }
+            }
+        }
 
         match self.failure {
             Some(failure) => CsvError::Failed(failure),
-            None if !deleted => CsvError::Failed(NO_ANSWER.into()),
             None => CsvError::Cancelled,
         }
     }
@@ -696,8 +746,8 @@ struct WriterThread {
 
 impl WriterThread {
     /// Returning drops `part`, which deletes a file that was not published.
-    fn run(self, mut part: PartFile<impl Disk>) -> Saved {
-        let failed = |error: io::Error| error.to_string();
+    fn run(self, mut part: PartFile<impl Disk>) -> Ended {
+        let failed = |error: io::Error| CsvError::Failed(error.to_string());
 
         while let Ok(message) = self.messages.recv() {
             if self.stop.is_cancelled() {
@@ -719,7 +769,7 @@ impl WriterThread {
             }
         }
 
-        Err("Cancelled.".into())
+        Err(CsvError::Cancelled)
     }
 }
 
@@ -727,7 +777,7 @@ impl WriterThread {
 mod tests {
     use super::*;
     use crate::config::TestDir;
-    use std::cell::Cell;
+    use std::cell::Cell as Counter;
 
     struct Folder(PathBuf, #[allow(dead_code)] TestDir);
 
@@ -771,7 +821,7 @@ mod tests {
     struct BadDisk {
         write: bool,
         sync: bool,
-        renames_to_refuse: Cell<usize>,
+        renames_to_refuse: Counter<usize>,
     }
 
     fn full() -> io::Error {
@@ -836,7 +886,7 @@ mod tests {
                 ..Default::default()
             },
             BadDisk {
-                renames_to_refuse: Cell::new(2),
+                renames_to_refuse: Counter::new(2),
                 ..Default::default()
             },
         ];
@@ -867,7 +917,7 @@ mod tests {
         fs::write(folder.target(), "old").unwrap();
         fs::write(folder.0.join("people (2).csv"), "other").unwrap();
         let disk = BadDisk {
-            renames_to_refuse: Cell::new(1),
+            renames_to_refuse: Counter::new(1),
             ..Default::default()
         };
         let other = write_with(&disk, &folder.target()).unwrap();
@@ -1041,10 +1091,8 @@ mod tests {
     }
 
     async fn add(out: &mut CsvOut, cancel: &CancellationToken, text: &str) -> Result<(), Stopped> {
-        out.row(cancel, |i| {
-            Ok(Some(if i == 0 { "1".into() } else { text.to_owned().into() }))
-        })
-        .await
+        out.row(cancel, |i| Ok(Some(if i == 0 { "1" } else { text }.into())))
+            .await
     }
 
     #[test]
@@ -1060,15 +1108,13 @@ mod tests {
             let rows = [[Some("say \"hi\""), None], [Some(""), Some("日本\r\n")]];
 
             for row in rows {
-                out.row(&cancel, |i| Ok(row[i].map(Cow::Borrowed))).await.unwrap();
+                out.row(&cancel, |i| Ok(row[i].map(Cell::from))).await.unwrap();
             }
 
             // More than fits in the room at once.
             let large = "x".repeat(CHUNK + 1);
             for _ in 0..12 {
-                out.row(&cancel, |_| Ok(Some(Cow::Borrowed(large.as_str()))))
-                    .await
-                    .unwrap();
+                out.row(&cancel, |_| Ok(Some(large.as_str().into()))).await.unwrap();
             }
 
             folder
@@ -1142,6 +1188,58 @@ mod tests {
             assert!(matches!(out.publish(&cancel).await, Err(CsvError::Failed(_))));
         });
         folder.holds(&[("people.csv", "old")]);
+    }
+
+    #[test]
+    fn a_full_disk_is_noticed_without_another_row() {
+        let folder = Folder::new();
+        let disk = SlowDisk::default();
+        disk.full.store(true, Ordering::SeqCst);
+        run(async {
+            let cancel = CancellationToken::new();
+            let large = "x".repeat(CHUNK);
+
+            for in_transaction in [false, true] {
+                let mut out = open(&folder, &disk, &cancel).await;
+                add(&mut out, &cancel, &large).await.unwrap();
+                out.writer_failed().await;
+                assert!(out.failure().is_some());
+                assert_eq!(out.read_on(in_transaction), in_transaction);
+                // Told once: a second wait must not spin.
+                let again = tokio::time::timeout(Duration::from_millis(20), out.writer_failed());
+                assert!(again.await.is_err());
+            }
+
+            // The query fails before anyone looked at the file.
+            disk.stalled.store(true, Ordering::SeqCst);
+            let mut out = open(&folder, &disk, &cancel).await;
+            add(&mut out, &cancel, &large).await.unwrap();
+            disk.stalled.store(false, Ordering::SeqCst);
+            while !folder.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(out.failure(), None);
+            assert_eq!(out.discard().await, CsvError::Failed(full().to_string()));
+        });
+    }
+
+    #[test]
+    fn bytes_are_written_as_hex() {
+        let folder = Folder::new();
+        run(async {
+            let cancel = CancellationToken::new();
+            let mut out = open(&folder, &SlowDisk::default(), &cancel).await;
+            let cells = |i| {
+                Ok(Some(match i {
+                    0 => Cell::Bytes(&[0, 0xaf]),
+                    _ => Cell::Hex("00aF"),
+                }))
+            };
+            out.row(&cancel, cells).await.unwrap();
+            out.row(&cancel, |_| Ok(Some(Cell::Bytes(&[])))).await.unwrap();
+            out.publish(&cancel).await.unwrap();
+        });
+        folder.holds(&[("people.csv", "\u{feff}id,text\r\n0x00AF,0x00AF\r\n0x,0x\r\n")]);
     }
 
     #[test]

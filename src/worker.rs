@@ -146,6 +146,8 @@ pub enum Event {
         result: Result<Exported, DbError>,
         elapsed: Duration,
         in_transaction: bool,
+        /// The server rolled back the transaction that was open.
+        transaction_lost: bool,
     },
     TransactionEnded {
         session: SessionId,
@@ -588,13 +590,16 @@ async fn session_task(
             } => {
                 let started = Instant::now();
                 let (query, result) = run_export(&mut session, run_id, &sql, target, connection, &token).await;
-                session.check(&query);
+                let mut transaction_lost = false;
 
                 if let Some(client) = session.client.as_mut() {
-                    // The UI sees it from `in_transaction`.
-                    client.take_lost_transaction();
+                    transaction_lost = client.take_lost_transaction();
                     session.in_transaction = client.in_transaction();
                 }
+
+                let open = session.in_transaction;
+                session.check(&query);
+                transaction_lost |= open && !session.in_transaction;
 
                 outbox.send(Event::ExportFinished {
                     session: id,
@@ -602,6 +607,7 @@ async fn session_task(
                     result,
                     elapsed: started.elapsed(),
                     in_transaction: session.in_transaction,
+                    transaction_lost,
                 });
             }
             SessionCommand::EndTransaction(action) => {
