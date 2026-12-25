@@ -1,3 +1,4 @@
+use crate::client::ReadState;
 use crate::tds::stream::ReceivedToken;
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
@@ -5,10 +6,9 @@ use futures_util::{
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
     fmt::Debug,
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     task::{self, Poll},
 };
 
@@ -93,7 +93,7 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
-    mid_token: Arc<AtomicBool>,
+    read_state: Arc<ReadState>,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -110,13 +110,13 @@ impl<'a> Debug for QueryStream<'a> {
 impl<'a> QueryStream<'a> {
     pub(crate) fn new(
         token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
-        mid_token: Arc<AtomicBool>,
+        read_state: Arc<ReadState>,
     ) -> Self {
         Self {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
-            mid_token,
+            read_state,
         }
     }
 
@@ -125,11 +125,21 @@ impl<'a> QueryStream<'a> {
     ///
     /// [`Client::cancel_query`]: struct.Client.html#method.cancel_query
     pub async fn finish_token(&mut self) -> crate::Result<()> {
-        if self.mid_token.load(Ordering::Relaxed) {
+        if self.read_state.mid_token.load(Ordering::Relaxed) {
             self.token_stream.try_next().await?;
         }
 
         Ok(())
+    }
+
+    /// Sends the cancel already while [`finish_token`] waits. The server holds
+    /// back the end of a row while it looks for the next one, so without this
+    /// the wait can be endless. [`Client::cancel_query`] must follow.
+    ///
+    /// [`finish_token`]: #method.finish_token
+    /// [`Client::cancel_query`]: struct.Client.html#method.cancel_query
+    pub fn cancel_while_waiting(&mut self) {
+        self.read_state.cancel.store(true, Ordering::Relaxed);
     }
 
     /// Moves the stream forward until having result metadata, stream end or an

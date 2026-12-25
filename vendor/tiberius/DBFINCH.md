@@ -13,6 +13,7 @@ The fix:
 - `src/tds/stream/token.rs`: `flush_done_attention` reads on into the next message until it finds the confirmation. It still decodes everything on the way, because a transaction can begin or end there.
 - `src/client/connection.rs`: `cancel_request` returns an error if the result stream was dropped in the middle of a token.
 - `src/tds/stream/query.rs`: the new `QueryStream::finish_token` reads to the end of a token that has partly arrived, so that a cancel can follow right away. The connection and the stream share the `mid_token` flag for this.
+- `src/tds/stream/query.rs` and `src/client/connection.rs`: after the new `QueryStream::cancel_while_waiting`, the connection sends the cancel before it waits for the rest of a token. The server holds back the end of a row while it looks for the next one, so waiting first could take as long as the query. If the server cuts the token off instead, `cancel_request` goes on with the next message.
 - `src/client.rs`: `query` and `simple_query` return as soon as the request is sent, not at the first result. Errors come from the stream instead. Without this, a batch that has not returned any columns yet could not call `finish_token`.
 - Tests in `src/tds/stream/token.rs`.
 

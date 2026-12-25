@@ -220,9 +220,9 @@ impl<'a> Query<'a> {
             .rpc_perform_query(RpcProcId::ExecuteSQL, rpc_params, self.params.into_iter())
             .await?;
 
-        let mid_token = client.connection.mid_token_flag();
+        let read_state = client.connection.read_state();
         let ts = TokenStream::new(&mut client.connection);
-        let mut result = QueryStream::new(ts.try_unfold(), mid_token);
+        let mut result = QueryStream::new(ts.try_unfold(), read_state);
         result.forward_to_metadata().await?;
 
         Ok(result)
