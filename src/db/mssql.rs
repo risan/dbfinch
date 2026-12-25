@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use super::mssql_messages::MessageCapture;
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink, check_one_row, connection_number,
-    is_unreachable_tcp_error, mentions_transaction_control, settle, statement_label,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink,
+    TABLE_GONE, TableDetail, check_one_row, connection_number, is_unreachable_tcp_error, mentions_transaction_control,
+    settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -754,6 +755,114 @@ impl Conn {
             .collect())
     }
 
+    pub async fn table_detail(&mut self, schema: &str, table: &str) -> DbResult<TableDetail> {
+        // The lock timeout of the session bounds the wait for an open ALTER.
+        const SQL: &str = "\
+            DECLARE @id int = (SELECT o.object_id FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+              WHERE s.name = @P1 AND o.name = @P2 AND o.type IN ('U', 'V')); \
+            SELECT @id; \
+            SELECT i.name, i.type, i.type_desc, i.is_unique, i.is_primary_key, i.is_disabled, i.filter_definition, \
+                c.name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column \
+              FROM sys.indexes i \
+              LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+              LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+              WHERE i.object_id = @id AND i.type > 0 AND i.is_hypothetical = 0 \
+              ORDER BY i.index_id, ic.key_ordinal, ic.index_column_id; \
+            SELECT f.name, s.name, t.name, c.name, r.name, f.delete_referential_action, f.update_referential_action \
+              FROM sys.foreign_keys f \
+              JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id \
+              JOIN sys.objects t ON t.object_id = f.referenced_object_id \
+              JOIN sys.schemas s ON s.schema_id = t.schema_id \
+              JOIN sys.columns c ON c.object_id = k.parent_object_id AND c.column_id = k.parent_column_id \
+              JOIN sys.columns r ON r.object_id = k.referenced_object_id AND r.column_id = k.referenced_column_id \
+              WHERE f.parent_object_id = @id \
+              ORDER BY f.object_id, k.constraint_column_id";
+
+        let results = self
+            .client
+            .query(SQL, &[&schema, &table])
+            .await
+            .map_err(to_error)?
+            .into_results()
+            .await
+            .map_err(to_error)?;
+        let [found, indexes, foreign_keys] = results.as_slice() else {
+            return Err(DbError::new("The server gave an unexpected answer."));
+        };
+
+        if found.first().map_or(Ok(None), |row| read::<i32>(row, 0))?.is_none() {
+            return Err(DbError::new(TABLE_GONE));
+        }
+
+        let mut detail = TableDetail::default();
+
+        for row in indexes {
+            let name = text(row, 0)?;
+
+            if detail.indexes.last().is_none_or(|index| index.name != name) {
+                detail.indexes.push(IndexInfo {
+                    name,
+                    unique: read(row, 3)?.unwrap_or(false),
+                    primary_key: read(row, 4)?.unwrap_or(false),
+                    method: match read::<u8>(row, 1)? {
+                        Some(1 | 2) => None,
+                        Some(5 | 6) => Some("columnstore".into()),
+                        Some(7) => Some("hash".into()),
+                        _ => Some(text(row, 2)?.to_lowercase()),
+                    },
+                    filter: read::<&str>(row, 6)?.map(str::to_owned),
+                    unused: read(row, 5)?.unwrap_or(false).then_some("disabled"),
+                    ..Default::default()
+                });
+            }
+
+            let (Some(index), Some(column)) = (detail.indexes.last_mut(), read::<&str>(row, 7)?) else {
+                continue;
+            };
+
+            // The catalog calls the columns of a columnstore index "included".
+            if read::<u8>(row, 8)?.is_some_and(|place| place > 0) || index.method.as_deref() == Some("columnstore") {
+                let descending = read(row, 9)?.unwrap_or(false);
+                index
+                    .columns
+                    .push(format!("{column}{}", if descending { " DESC" } else { "" }));
+            } else if read(row, 10)?.unwrap_or(false) {
+                index.included.push(column.to_owned());
+            }
+            // Any other column is there only for the partitions of the table.
+        }
+
+        for row in foreign_keys {
+            let name = text(row, 0)?;
+
+            if detail.foreign_keys.last().is_none_or(|key| key.name != name) {
+                let rule = |column| {
+                    Ok(match read::<u8>(row, column)? {
+                        Some(1) => Some("cascade".to_owned()),
+                        Some(2) => Some("set null".to_owned()),
+                        Some(3) => Some("set default".to_owned()),
+                        _ => None,
+                    })
+                };
+                detail.foreign_keys.push(ForeignKey {
+                    name,
+                    ref_schema: text(row, 1)?,
+                    ref_table: text(row, 2)?,
+                    on_delete: rule(5)?,
+                    on_update: rule(6)?,
+                    ..Default::default()
+                });
+            }
+
+            if let Some(key) = detail.foreign_keys.last_mut() {
+                key.columns.push(text(row, 3)?);
+                key.ref_columns.push(text(row, 4)?);
+            }
+        }
+
+        Ok(detail)
+    }
+
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
@@ -855,6 +964,16 @@ impl Conn {
             .filter_map(|row| row.get::<&str, _>(0).map(str::to_owned))
             .collect())
     }
+}
+
+/// `Row::get` panics on a value of another type, and a panic ends the app.
+fn read<'a, T: FromSql<'a>>(row: &'a tiberius::Row, column: usize) -> DbResult<Option<T>> {
+    row.try_get(column).map_err(to_error)
+}
+
+/// Empty for NULL.
+fn text(row: &tiberius::Row, column: usize) -> DbResult<String> {
+    Ok(read::<&str>(row, column)?.unwrap_or_default().to_owned())
 }
 
 async fn open(request: &ConnectRequest) -> DbResult<(TdsClient, Arc<AtomicU64>)> {

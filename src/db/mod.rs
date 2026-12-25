@@ -201,6 +201,59 @@ pub struct ColumnInfo {
     pub primary_key: bool,
 }
 
+/// What the tree shows of a table besides its columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableDetail {
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Names or expressions as they are shown, with the length of a prefix and
+    /// ` DESC`.
+    pub columns: Vec<String>,
+    /// Columns that the index only carries along.
+    pub included: Vec<String>,
+    pub unique: bool,
+    pub primary_key: bool,
+    /// Set when it is not the usual kind: `gin`, `columnstore`, `FULLTEXT`.
+    pub method: Option<String>,
+    /// The condition of an index on some of the rows.
+    pub filter: Option<String>,
+    /// Why the server does not use it: `disabled`, `invalid`, `invisible`.
+    pub unused: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// In MySQL this is a database.
+    pub ref_schema: String,
+    pub ref_table: String,
+    /// In the order of `columns`.
+    pub ref_columns: Vec<String>,
+    /// `None` when the server refuses the change.
+    pub on_delete: Option<String>,
+    pub on_update: Option<String>,
+}
+
+const TABLE_GONE: &str = "The table no longer exists. Refresh the tree.";
+const TABLE_LOCKED: &str = "Another session is changing this table. Try again when it is done.";
+
+/// Says in plain words that a lock kept the server from answering.
+fn explain_lock(engine: Engine, error: DbError) -> DbError {
+    let locked = match engine {
+        Engine::SqlServer => error.message.starts_with("Msg 1222,"),
+        Engine::Postgres => error.message.ends_with("SQLSTATE: 55P03"),
+        Engine::MySql => error.message.starts_with("ERROR 1205 "),
+    };
+
+    if locked { DbError::new(TABLE_LOCKED) } else { error }
+}
+
 /// A statement with text parameters (cell edits, full-value fetch).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamStatement {
@@ -435,6 +488,22 @@ impl DbClient {
             DbClient::Postgres(c) => c.list_columns(schema).await,
             DbClient::MySql(c) => c.list_columns(schema).await,
         }
+    }
+
+    /// The indexes and foreign keys of one table. For the session of the tree:
+    /// it must not have a transaction open.
+    pub async fn table_detail(&mut self, schema: &str, table: &str) -> DbResult<TableDetail> {
+        let detail = match self {
+            DbClient::SqlServer(c) => c.table_detail(schema, table).await,
+            DbClient::Postgres(c) => c.table_detail(schema, table).await,
+            DbClient::MySql(c) => c.table_detail(schema, table).await,
+        };
+        let mut detail = detail.map_err(|error| explain_lock(self.engine(), error))?;
+        detail
+            .indexes
+            .sort_by_cached_key(|index| (!index.primary_key, index.name.to_lowercase()));
+        detail.foreign_keys.sort_by_cached_key(|key| key.name.to_lowercase());
+        Ok(detail)
     }
 
     /// Runs statements in one transaction; returns rows affected per statement.

@@ -37,7 +37,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 
 ## What it does
 
-- **Browse** databases, schemas, tables, views and columns. Sort and filter a table from its header and cells.
+- **Browse** databases, schemas, tables, views, columns, indexes and foreign keys. Sort and filter a table from its header and cells, and go from a foreign key to the row it points to.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
 - **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.

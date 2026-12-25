@@ -1,0 +1,617 @@
+//! What the tree shows of a table: indexes and foreign keys, against the live
+//! servers.
+
+use std::time::{Duration, Instant};
+
+use dbfinch::config::{AppDirs, Connection, Engine};
+use dbfinch::db::{ConnectRequest, DbClient, DbError, ExecOptions, ForeignKey, IndexInfo, TableDetail};
+use dbfinch::export::key_condition;
+use dbfinch::ui::App;
+use tokio_util::sync::CancellationToken;
+
+use crate::common::*;
+
+/// Quotes of every engine, a space and a letter that is not ASCII.
+const HOSTILE: &str = "pa\"r]e`n't é";
+
+struct Dialect {
+    engine: Engine,
+    schema: &'static str,
+    /// Another schema; in MySQL another database.
+    other: &'static str,
+    /// Creates `typed` with one row, whose columns have the types of keys, and
+    /// adds a row with other values.
+    typed: &'static [&'static str],
+    /// Changes a table and keeps it locked until the session ends.
+    lock: &'static [&'static str],
+}
+
+const SQL_SERVER: Dialect = Dialect {
+    engine: Engine::SqlServer,
+    schema: "dbo",
+    other: "other ]x",
+    typed: &[
+        "CREATE TABLE dbo.typed (a bigint, b decimal(12,2), c nvarchar(40), d varchar(40), e uniqueidentifier, f date, g datetime, \
+         h datetime2(3), i datetimeoffset, j binary(16), k varbinary(32), l bit, m money, n time, o char(5), p smalldatetime, q real)",
+        "INSERT INTO dbo.typed VALUES (9007199254740993, -12.50, N'日本 O''x', 'a\\b', '6F9619FF-8B86-D011-B42D-00C04FC964FF', '2026-01-02', \
+         '2026-01-02T03:04:05.123', '2026-01-02 03:04:05.12', '2026-01-02 03:04:05 -05:30', 0x00FF, \
+         0x000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F, 1, 90071992547409.9301, '03:04:05.5', 'ab', '2026-01-02 03:04', 1.1)",
+        "INSERT INTO dbo.typed (a, b, c, d) VALUES (9007199254740992, 12.50, N'日本', 'a')",
+    ],
+    lock: &["BEGIN TRANSACTION", "ALTER TABLE dbo.detail ADD more int"],
+};
+
+const POSTGRES: Dialect = Dialect {
+    engine: Engine::Postgres,
+    schema: "jbdb_scratch",
+    other: "jbdb_scratch_2",
+    typed: &[
+        "CREATE TYPE jbdb_scratch.mood AS ENUM ('it''s ok', 'bad')",
+        "CREATE TABLE jbdb_scratch.typed (a bigint, b numeric(12,2), c text, d varchar(40), e uuid, f date, g timestamp, h timestamptz, \
+         i bytea, j boolean, k char(5), l jbdb_scratch.mood, m time, n money, o interval, p inet, q real)",
+        "INSERT INTO jbdb_scratch.typed VALUES (9007199254740993, -12.50, '日本 O''x', 'a\\b', '6f9619ff-8b86-d011-b42d-00c04fc964ff', \
+         '2026-01-02', '2026-01-02 03:04:05.123456', '2026-01-02 03:04:05-05:30', '\\x000102030405060708090a0b0c0d0e0f', true, 'ab', \
+         'it''s ok', '03:04:05.5', 12.5, '1 day 02:00', '10.0.0.1', 1.1)",
+        "INSERT INTO jbdb_scratch.typed (a, b, c, d) VALUES (9007199254740992, 12.50, '日本', 'a')",
+    ],
+    lock: &["BEGIN", "ALTER TABLE jbdb_scratch.detail ADD more int"],
+};
+
+const MYSQL: Dialect = Dialect {
+    engine: Engine::MySql,
+    schema: "jbdb_scratch",
+    other: "jbdb_scratch_2",
+    typed: &[
+        "CREATE TABLE typed (a bigint unsigned, b decimal(12,2), c varchar(40) CHARACTER SET utf8mb4, d varchar(40), e binary(16), f date, \
+         g datetime(3), h timestamp(6) NULL, i varbinary(32), j bit(4), k enum('it''s ok', 'bad'), l time(2), m char(5), n year, \
+         o tinyint(1), p set('x', 'y'))",
+        "INSERT INTO typed VALUES (18446744073709551615, -12.50, '日本 O''x', 'a\\\\b', UNHEX('00112233445566778899AABBCCDDEEFF'), '2026-01-02', \
+         '2026-01-02 03:04:05.123', '2026-01-02 03:04:05.123456', UNHEX(REPEAT('5C', 32)), 5, 'it''s ok', '-03:04:05.5', 'ab', 2026, 1, 'x,y')",
+        "INSERT INTO typed (a, b, c, d) VALUES (18446744073709551614, 12.50, '日本', 'a')",
+    ],
+    lock: &["LOCK TABLES detail WRITE"],
+};
+
+impl Dialect {
+    fn name(&self, schema: &str, table: &str) -> String {
+        format!("{}.{}", self.engine.quote_ident(schema), self.engine.quote_ident(table))
+    }
+
+    fn quote(&self, name: &str) -> String {
+        self.engine.quote_ident(name)
+    }
+}
+
+pub async fn sql_server(request: &ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "CREATE SCHEMA [other ]]x]").await;
+    keys(&SQL_SERVER, &mut client).await;
+
+    for sql in [
+        "CREATE TABLE dbo.detail (id int NOT NULL CONSTRAINT detail_pk PRIMARY KEY, a int NOT NULL, b nvarchar(20) NULL, c int NULL)",
+        "CREATE UNIQUE INDEX two ON dbo.detail (b DESC, a) INCLUDE (c) WHERE a > 3",
+        "CREATE NONCLUSTERED COLUMNSTORE INDEX wide ON dbo.detail (a, b)",
+        "CREATE INDEX off_now ON dbo.detail (c)",
+        "ALTER INDEX off_now ON dbo.detail DISABLE",
+        "CREATE PARTITION FUNCTION by_a (int) AS RANGE LEFT FOR VALUES (10)",
+        "CREATE PARTITION SCHEME on_a AS PARTITION by_a ALL TO ([PRIMARY])",
+        "CREATE TABLE dbo.parts (a int NOT NULL, b int NOT NULL) ON on_a (a)",
+        "CREATE INDEX hidden ON dbo.parts (b) ON on_a (a)",
+    ] {
+        run(&mut client, sql).await;
+    }
+
+    let detail = client.table_detail("dbo", "detail").await.expect("detail");
+    assert_eq!(
+        detail.indexes,
+        [
+            IndexInfo {
+                unique: true,
+                primary_key: true,
+                ..index("detail_pk", &["id"])
+            },
+            IndexInfo {
+                unused: Some("disabled"),
+                ..index("off_now", &["c"])
+            },
+            IndexInfo {
+                included: vec!["c".into()],
+                unique: true,
+                filter: Some("([a]>(3))".into()),
+                ..index("two", &["b DESC", "a"])
+            },
+            IndexInfo {
+                method: Some("columnstore".into()),
+                ..index("wide", &["a", "b"])
+            },
+        ]
+    );
+    // The column of the partitions is in the index, but nobody asked for it.
+    let parts = client.table_detail("dbo", "parts").await.expect("parts");
+    assert_eq!(parts.indexes, [index("hidden", &["b"])]);
+
+    shared(&SQL_SERVER, request, &mut client).await;
+}
+
+pub async fn postgres(request: &ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "DROP SCHEMA IF EXISTS jbdb_scratch_2 CASCADE").await;
+    run(&mut client, "CREATE SCHEMA jbdb_scratch_2").await;
+    keys(&POSTGRES, &mut client).await;
+
+    for sql in [
+        "CREATE TABLE jbdb_scratch.detail (id int CONSTRAINT detail_pk PRIMARY KEY, a int, b text, c int, \"d e\" text[])",
+        "CREATE UNIQUE INDEX two ON jbdb_scratch.detail (lower(b), a DESC) INCLUDE (c) WHERE a > 3",
+        "CREATE INDEX words ON jbdb_scratch.detail USING gin (\"d e\")",
+        "CREATE MATERIALIZED VIEW jbdb_scratch.stored AS SELECT a FROM jbdb_scratch.detail",
+        "CREATE INDEX stored_a ON jbdb_scratch.stored (a)",
+        // Each partition of `parts` adds a row for the key that refers to it.
+        "CREATE TABLE jbdb_scratch.parts (id int, r int, PRIMARY KEY (id, r)) PARTITION BY RANGE (r)",
+        "CREATE TABLE jbdb_scratch.parts_1 PARTITION OF jbdb_scratch.parts FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE jbdb_scratch.parts_2 PARTITION OF jbdb_scratch.parts FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE jbdb_scratch.to_parts (a int, b int, CONSTRAINT once FOREIGN KEY (a, b) REFERENCES jbdb_scratch.parts (id, r)) \
+         PARTITION BY RANGE (a)",
+        "CREATE TABLE jbdb_scratch.to_parts_1 PARTITION OF jbdb_scratch.to_parts FOR VALUES FROM (0) TO (10)",
+    ] {
+        run(&mut client, sql).await;
+    }
+
+    let detail = client.table_detail("jbdb_scratch", "detail").await.expect("detail");
+    assert_eq!(
+        detail.indexes,
+        [
+            IndexInfo {
+                unique: true,
+                primary_key: true,
+                ..index("detail_pk", &["id"])
+            },
+            IndexInfo {
+                included: vec!["c".into()],
+                unique: true,
+                filter: Some("(a > 3)".into()),
+                ..index("two", &["lower(b)", "a DESC"])
+            },
+            IndexInfo {
+                method: Some("gin".into()),
+                ..index("words", &["d e"])
+            },
+        ]
+    );
+    let stored = client.table_detail("jbdb_scratch", "stored").await.expect("stored");
+    assert_eq!(stored.indexes, [index("stored_a", &["a"])]);
+
+    for table in ["to_parts", "to_parts_1"] {
+        let detail = client.table_detail("jbdb_scratch", table).await.expect("parts");
+        let once = ForeignKey {
+            name: "once".into(),
+            columns: vec!["a".into(), "b".into()],
+            ref_schema: "jbdb_scratch".into(),
+            ref_table: "parts".into(),
+            ref_columns: vec!["id".into(), "r".into()],
+            ..Default::default()
+        };
+        assert_eq!(detail.foreign_keys, [once], "{table}");
+    }
+
+    // Building this index fails at the end, and the server keeps what is left.
+    run(
+        &mut client,
+        "CREATE TABLE jbdb_scratch.twice AS SELECT 1 AS a FROM generate_series(1, 2)",
+    )
+    .await;
+    let failing = "CREATE UNIQUE INDEX CONCURRENTLY broken ON jbdb_scratch.twice (a)";
+    let (_, failed) = run_with(&mut client, failing, ExecOptions::default(), &CancellationToken::new()).await;
+    assert!(failed.is_err());
+    let twice = client.table_detail("jbdb_scratch", "twice").await.expect("twice");
+    let broken = IndexInfo {
+        unique: true,
+        unused: Some("invalid"),
+        ..index("broken", &["a"])
+    };
+    assert_eq!(twice.indexes, [broken]);
+
+    // The transaction around the queries leaves nothing behind.
+    run(&mut client, "SET search_path TO jbdb_scratch_2, public").await;
+
+    for table in ["detail", "no such table"] {
+        let _ = client.table_detail("jbdb_scratch", table).await;
+        let path = scalar(&mut client, "SHOW search_path").await;
+        assert_eq!(path.as_deref(), Some("jbdb_scratch_2, public"));
+        assert_eq!(scalar(&mut client, "SHOW lock_timeout").await.as_deref(), Some("0"));
+        let outside = "SELECT now() = statement_timestamp()";
+        assert_eq!(scalar(&mut client, outside).await.as_deref(), Some("true"));
+    }
+
+    run(&mut client, "RESET search_path").await;
+    client.begin().await.unwrap();
+    run(&mut client, "INSERT INTO jbdb_scratch.detail (id) VALUES (1)").await;
+    let error = client.table_detail("jbdb_scratch", "detail").await.unwrap_err();
+    assert!(error.message.contains("open transaction"), "{}", error.message);
+    client.commit().await.unwrap();
+    let kept = scalar(&mut client, "SELECT count(*) FROM jbdb_scratch.detail").await;
+    assert_eq!(kept.as_deref(), Some("1"));
+
+    shared(&POSTGRES, request, &mut client).await;
+    run(&mut client, "DROP SCHEMA jbdb_scratch_2 CASCADE").await;
+}
+
+pub async fn mysql(request: &ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "DROP DATABASE IF EXISTS jbdb_scratch_2").await;
+    run(&mut client, "CREATE DATABASE jbdb_scratch_2").await;
+    keys(&MYSQL, &mut client).await;
+
+    for sql in [
+        "CREATE TABLE detail (id int PRIMARY KEY, a int, b varchar(20), c text, UNIQUE KEY two (b DESC, a), KEY start (c(10)), \
+         KEY expression ((lower(b))), KEY unseen (a) INVISIBLE, FULLTEXT KEY words (c))",
+        "CREATE VIEW detail_view AS SELECT a FROM detail",
+    ] {
+        run(&mut client, sql).await;
+    }
+
+    let detail = client.table_detail("jbdb_scratch", "detail").await.expect("detail");
+    assert_eq!(
+        detail.indexes,
+        [
+            IndexInfo {
+                unique: true,
+                primary_key: true,
+                ..index("PRIMARY", &["id"])
+            },
+            index("expression", &["lower(`b`)"]),
+            index("start", &["c(10)"]),
+            IndexInfo {
+                unique: true,
+                ..index("two", &["b DESC", "a"])
+            },
+            IndexInfo {
+                unused: Some("invisible"),
+                ..index("unseen", &["a"])
+            },
+            IndexInfo {
+                method: Some("FULLTEXT".into()),
+                ..index("words", &["c"])
+            },
+        ]
+    );
+
+    shared(&MYSQL, request, &mut client).await;
+    a_jump_to_another_database_stays_there(request, &mut client).await;
+    // Tables of the other scratch database refer to it.
+    run(&mut client, "SET foreign_key_checks = 0").await;
+    run(&mut client, "DROP DATABASE jbdb_scratch_2").await;
+}
+
+fn index(name: &str, columns: &[&str]) -> IndexInfo {
+    IndexInfo {
+        name: name.into(),
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// Foreign keys, which all engines write the same way.
+async fn keys(dialect: &Dialect, client: &mut DbClient) {
+    let parent = dialect.name(dialect.other, HOSTILE);
+    let child = dialect.name(dialect.schema, "child ]é");
+    let odd = dialect.quote("b `\"]c");
+
+    for sql in [
+        format!("CREATE TABLE {parent} (a int NOT NULL, {odd} int NOT NULL, c int NOT NULL, PRIMARY KEY (a, {odd}))"),
+        // The columns come in another order than in the table.
+        format!(
+            "CREATE TABLE {child} (id int NOT NULL PRIMARY KEY, x int, y int, up int, \
+             CONSTRAINT away FOREIGN KEY (y, x) REFERENCES {parent} (a, {odd}) ON DELETE CASCADE ON UPDATE CASCADE, \
+             CONSTRAINT self FOREIGN KEY (up) REFERENCES {child} (id))"
+        ),
+    ] {
+        run(client, &sql).await;
+    }
+
+    let detail = client
+        .table_detail(dialect.schema, "child ]é")
+        .await
+        .expect("foreign keys");
+    assert_eq!(
+        detail.foreign_keys,
+        [
+            ForeignKey {
+                name: "away".into(),
+                columns: vec!["y".into(), "x".into()],
+                ref_schema: dialect.other.into(),
+                ref_table: HOSTILE.into(),
+                ref_columns: vec!["a".into(), "b `\"]c".into()],
+                on_delete: Some("cascade".into()),
+                on_update: Some("cascade".into()),
+            },
+            ForeignKey {
+                name: "self".into(),
+                columns: vec!["up".into()],
+                ref_schema: dialect.schema.into(),
+                ref_table: "child ]é".into(),
+                ref_columns: vec!["id".into()],
+                ..Default::default()
+            },
+        ],
+        "{:?}",
+        dialect.engine
+    );
+
+    // Each rule that the engine has.
+    let mut rules = vec!["SET NULL"];
+
+    if dialect.engine != Engine::MySql {
+        rules.push("SET DEFAULT");
+    }
+
+    if dialect.engine != Engine::SqlServer {
+        rules.push("RESTRICT");
+    }
+
+    for (number, rule) in rules.into_iter().enumerate() {
+        let name = format!("rule_{number}");
+        let table = dialect.name(dialect.schema, &name);
+        let sql = format!(
+            "CREATE TABLE {table} (id int NOT NULL PRIMARY KEY, x int, \
+             CONSTRAINT {name}_fk FOREIGN KEY (x) REFERENCES {child} (id) ON DELETE {rule})"
+        );
+        run(client, &sql).await;
+        let detail = client.table_detail(dialect.schema, &name).await.expect("rule");
+        let key = &detail.foreign_keys[0];
+        assert_eq!(key.on_delete, Some(rule.to_lowercase()), "{:?}", dialect.engine);
+        assert_eq!(key.on_update, None, "{:?}", dialect.engine);
+    }
+}
+
+async fn shared(dialect: &Dialect, request: &ConnectRequest, client: &mut DbClient) {
+    let engine = dialect.engine;
+    let plain = dialect.name(dialect.schema, "plain");
+    run(client, &format!("CREATE TABLE {plain} (a int)")).await;
+    let detail = client.table_detail(dialect.schema, "plain").await;
+    assert_eq!(detail, Ok(TableDetail::default()), "{engine:?}");
+
+    for (schema, table) in [(dialect.schema, "it's gone"), ("no such schema", "plain")] {
+        let error = client.table_detail(schema, table).await.unwrap_err();
+        assert!(
+            error.message.starts_with("The table no longer exists."),
+            "{engine:?}: {}",
+            error.message
+        );
+        assert!(!error.lost);
+    }
+
+    found_by_its_key(dialect, client).await;
+    read_only(dialect, client).await;
+    locked(dialect, request, client).await;
+}
+
+/// The condition of a jump finds the row again from what the grid shows.
+async fn found_by_its_key(dialect: &Dialect, client: &mut DbClient) {
+    for sql in dialect.typed {
+        run(client, sql).await;
+    }
+
+    let table = dialect.name(dialect.schema, "typed");
+    let shown = run(client, &format!("SELECT * FROM {table} WHERE f IS NOT NULL")).await;
+    let result = &shown.results[0];
+    assert_eq!(result.table.row_count(), 1);
+    let cells: Vec<_> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| (column.name.as_str(), column.kind, result.table.get(0, i)))
+        .collect();
+    let mut failed = Vec::new();
+
+    // Each type alone, and all pairs of neighbours as keys of two columns.
+    for key in cells.chunks(1).chain(cells.windows(2)) {
+        let condition = key_condition(dialect.engine, key).unwrap_or_else(|| panic!("no condition for {key:?}"));
+        let sql = format!("SELECT count(*) FROM {table} WHERE {condition}");
+        let (counted, outcome) = run_with(client, &sql, ExecOptions::default(), &CancellationToken::new()).await;
+        let count = outcome.map(|()| counted.cell(0, 0, 0));
+
+        if count.as_ref().ok().and_then(Option::as_deref) != Some("1") {
+            failed.push(format!("{condition}: {count:?}"));
+        }
+    }
+
+    assert!(failed.is_empty(), "{:?}\n{}", dialect.engine, failed.join("\n"));
+}
+
+/// The queries work where the server itself refuses writes.
+async fn read_only(dialect: &Dialect, client: &mut DbClient) {
+    let set = match dialect.engine {
+        Engine::SqlServer => return,
+        Engine::Postgres => [
+            "SET default_transaction_read_only = on",
+            "RESET default_transaction_read_only",
+        ],
+        Engine::MySql => [
+            "SET SESSION TRANSACTION READ ONLY",
+            "SET SESSION TRANSACTION READ WRITE",
+        ],
+    };
+    run(client, set[0]).await;
+    let detail = client.table_detail(dialect.schema, "detail").await.expect("read-only");
+    assert!(!detail.indexes.is_empty());
+    run(client, set[1]).await;
+}
+
+/// An open ALTER in a tab must not hold up the tree for long.
+async fn locked(dialect: &Dialect, request: &ConnectRequest, client: &mut DbClient) {
+    let mut other = connect(request).await;
+
+    for sql in dialect.lock {
+        run(&mut other, sql).await;
+    }
+
+    let started = Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(8), client.table_detail(dialect.schema, "detail"))
+        .await
+        .unwrap_or_else(|_| panic!("{:?}: the tree waits for the lock", dialect.engine));
+    let waited = started.elapsed();
+    eprintln!(
+        "{:?}: a locked table answered after {} ms: {}",
+        dialect.engine,
+        waited.as_millis(),
+        answer.as_ref().map_or_else(|e| e.message.clone(), |_| "read".into())
+    );
+
+    if let Err(DbError { message, lost, .. }) = answer {
+        assert!(
+            message.starts_with("Another session is changing this table."),
+            "{message}"
+        );
+        assert!(!lost);
+    }
+
+    // The same client goes on.
+    client
+        .table_detail(dialect.schema, "plain")
+        .await
+        .expect("another table");
+    other.close().await;
+    let (_, after) = run_with(
+        client,
+        &format!("SELECT * FROM {}", dialect.name(dialect.schema, "detail")),
+        ExecOptions::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    after.expect("the lock is gone");
+    client
+        .table_detail(dialect.schema, "detail")
+        .await
+        .expect("detail again");
+}
+
+/// Works on what the worker answered until something is true.
+async fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let started = Instant::now();
+
+    while !done(app) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited too long for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        app.handle_events();
+    }
+}
+
+async fn until_ready(app: &mut App, what: &str) {
+    until(app, what, |app| {
+        app.active_tab().is_some_and(|tab| {
+            assert!(tab.error.is_none(), "{:?}", tab.error);
+            !tab.is_running() && tab.edit.is_some()
+        })
+    })
+    .await;
+}
+
+/// MySQL queries name a table without its database. Two databases have a table
+/// of the same name here, so a mistake would read or change the wrong one.
+async fn a_jump_to_another_database_stays_there(request: &ConnectRequest, client: &mut DbClient) {
+    for sql in [
+        "CREATE TABLE jbdb_scratch_2.same (id int PRIMARY KEY, place varchar(20), note longtext, ref int)",
+        "INSERT INTO jbdb_scratch_2.same VALUES (1, 'second', CONCAT('second ', REPEAT('é', 5000)), NULL), (2, 'second', 'x', NULL)",
+        "CREATE TABLE same (id int PRIMARY KEY, place varchar(20), note longtext, ref int, \
+         CONSTRAINT to_second FOREIGN KEY (ref) REFERENCES jbdb_scratch_2.same (id))",
+        "INSERT INTO same VALUES (1, 'first', CONCAT('first ', REPEAT('é', 5000)), 2), (2, 'first', 'x', 1)",
+        // Without a password, so nothing has to go into the Windows vault.
+        "DROP USER IF EXISTS jbdb_scratch",
+        "CREATE USER jbdb_scratch IDENTIFIED BY ''",
+        "GRANT ALL ON jbdb_scratch.* TO jbdb_scratch",
+        "GRANT ALL ON jbdb_scratch_2.* TO jbdb_scratch",
+    ] {
+        run(client, sql).await;
+    }
+
+    let folder = std::env::temp_dir().join(format!("dbfinch-jump-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let dirs = AppDirs {
+        root: folder.join("config"),
+    };
+    let mut app = App::new(&egui::Context::default(), dirs);
+    let connection = Connection {
+        user: "jbdb_scratch".into(),
+        database: "jbdb_scratch".into(),
+        read_only: false,
+        ..request.connection.clone()
+    };
+    let id = connection.id.clone();
+    app.connections = vec![connection];
+    app.select_connection(&id);
+    app.open_table("jbdb_scratch", "same");
+    until_ready(&mut app, "the first table").await;
+    let keys = |app: &App| app.cache().unwrap().foreign_keys_of("jbdb_scratch", "same").to_vec();
+    until(&mut app, "its foreign key", |app| !keys(app).is_empty()).await;
+
+    let key = keys(&app).remove(0);
+    let start = app.active_tab().unwrap();
+    let start_id = start.id;
+    let value = start.results[0].table.get(1, 3);
+    let kind = start.results[0].table.columns[3].kind;
+    let condition = key_condition(Engine::MySql, &[(key.ref_columns[0].as_str(), kind, value)]).unwrap();
+    app.open_table_where(start_id, &key.ref_schema, &key.ref_table, condition);
+    until_ready(&mut app, "the second table").await;
+
+    let cell = |app: &App, col| {
+        app.active_tab().unwrap().results[0]
+            .table
+            .get(0, col)
+            .map(str::to_owned)
+    };
+    assert_eq!(app.active_tab().unwrap().results[0].table.row_count(), 1);
+    assert_eq!(cell(&app, 1).as_deref(), Some("second"));
+
+    // The whole value of a long cell.
+    let tab = app.active_tab().unwrap().id;
+    app.request_full_value(tab, 0, 2);
+    until(&mut app, "the full value", |app| {
+        app.active_tab().unwrap().full_value.is_some()
+    })
+    .await;
+    let full = app.active_tab().unwrap().full_value.clone().unwrap().2;
+    assert!(full.starts_with("second é") && full.chars().count() == 5007);
+
+    // Order and filter run the query again.
+    let index = app.active;
+    app.change_table_view(index, |view| view.sort = Some(("place".into(), true)));
+    until_ready(&mut app, "the order").await;
+    app.change_table_view(index, |view| view.filters.push("`place` <> 'first'".into()));
+    until_ready(&mut app, "the filter").await;
+    assert_eq!(cell(&app, 1).as_deref(), Some("second"));
+
+    let target = folder.join("rows.csv");
+    app.export_all_rows(tab, target.clone());
+    until(&mut app, "the export", |app| {
+        app.active_tab().unwrap().exported.is_some()
+    })
+    .await;
+    let saved = std::fs::read_to_string(&target).unwrap();
+    assert!(saved.contains("\r\n1,second,second é"), "{}", &saved[..80]);
+
+    // An edit, and the rows after it.
+    let shown = app.active_tab_mut().unwrap();
+    let edit = shown.edit.as_mut().unwrap();
+    edit.set(&shown.results[0].table, 0, 1, Some("changed".into()));
+    app.apply_edits(tab);
+    until(&mut app, "the edit", |app| {
+        let tab = app.active_tab().unwrap();
+        assert!(tab.error.is_none(), "{:?}", tab.error);
+        !tab.is_running() && cell(app, 1).as_deref() == Some("changed")
+    })
+    .await;
+
+    let places = async |client: &mut DbClient, database: &str| {
+        let sql = format!("SELECT GROUP_CONCAT(place ORDER BY id) FROM {database}.same");
+        scalar(client, &sql).await.unwrap()
+    };
+    assert_eq!(places(client, "jbdb_scratch").await, "first,first");
+    assert_eq!(places(client, "jbdb_scratch_2").await, "changed,second");
+
+    drop(app);
+    std::fs::remove_dir_all(&folder).unwrap();
+    run(client, "DROP USER jbdb_scratch").await;
+}

@@ -1,7 +1,7 @@
 //! Copy formats for grid selections: TSV (pastes into Excel), CSV, JSON, INSERT.
 
 use crate::config::Engine;
-use crate::result::{CUT_MARK, ColKind, ColumnMeta, is_cut};
+use crate::result::{CUT_MARK, ColKind, ColumnMeta, is_cut, is_shortened};
 
 /// A rectangular selection: column metadata plus rows of cells.
 pub struct Selection<'a> {
@@ -164,7 +164,7 @@ pub fn cell_condition(engine: Engine, column: &ColumnMeta, value: Option<&str>, 
         None => Some(format!("{name} IS {}NULL", if matches { "" } else { "NOT " })),
         Some(value) if is_cut(value) || matches!(column.kind, ColKind::Binary | ColKind::Json) => None,
         Some(value) => {
-            let literal = sql_literal(engine, column.kind, Some(value));
+            let literal = compared_literal(engine, column.kind, value);
             Some(if matches {
                 format!("{name} = {literal}")
             } else {
@@ -172,6 +172,43 @@ pub fn cell_condition(engine: Engine, column: &ColumnMeta, value: Option<&str>, 
                 format!("({name} <> {literal} OR {name} IS NULL)")
             })
         }
+    }
+}
+
+/// The condition that finds the row a foreign key points to, from the columns
+/// it refers to and the values as shown. `None` when a value is NULL or not
+/// fully loaded, or when values of its type cannot be compared.
+pub fn key_condition(engine: Engine, columns: &[(&str, ColKind, Option<&str>)]) -> Option<String> {
+    let parts: Option<Vec<String>> = columns
+        .iter()
+        .map(|(name, kind, value)| {
+            let value = value.filter(|value| !is_shortened(value) && *kind != ColKind::Json)?;
+
+            // Anything else is not written as a value.
+            if *kind == ColKind::Binary {
+                let hex = value.strip_prefix("0x")?;
+
+                if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+            }
+
+            let literal = compared_literal(engine, *kind, value);
+            Some(format!("{} = {literal}", engine.quote_ident(name)))
+        })
+        .collect();
+    parts.filter(|parts| !parts.is_empty()).map(|parts| parts.join(" AND "))
+}
+
+/// A value to compare a column with. PostgreSQL reads `1.1` as a more exact
+/// number than a `real` column can hold, and `'1.1'` as one of its type.
+fn compared_literal(engine: Engine, kind: ColKind, value: &str) -> String {
+    let literal = sql_literal(engine, kind, Some(value));
+
+    if engine == Engine::Postgres && kind == ColKind::Number && literal.contains(['.', 'e', 'E']) && literal == value {
+        format!("'{literal}'")
+    } else {
+        literal
     }
 }
 
@@ -395,6 +432,88 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&to_json(&selection(&columns))).unwrap();
         assert_eq!(json[0]["id"], serde_json::json!(1));
         assert_eq!(json[1]["name"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_key_condition_names_every_column() {
+        use ColKind::{Bool, DateTime, Number, Text};
+        let sql = |engine, columns: &[(&str, ColKind, Option<&str>)]| key_condition(engine, columns);
+
+        assert_eq!(
+            sql(Engine::Postgres, &[("id", Number, Some("5"))]).as_deref(),
+            Some("\"id\" = 5")
+        );
+        assert_eq!(
+            sql(Engine::Postgres, &[("id", Number, Some("1.1"))]).as_deref(),
+            Some("\"id\" = '1.1'")
+        );
+        assert_eq!(
+            sql(
+                Engine::SqlServer,
+                &[("a", Number, Some("-1.50")), ("b ]c", Text, Some("O'Brien"))]
+            )
+            .as_deref(),
+            Some("[a] = -1.50 AND [b ]]c] = 'O''Brien'")
+        );
+        assert_eq!(
+            sql(Engine::SqlServer, &[("a", Text, Some("Zoë"))]).as_deref(),
+            Some("[a] = N'Zoë'")
+        );
+        assert_eq!(
+            sql(Engine::MySql, &[("a`b", Text, Some("c:\\' OR 1=1 -- "))]).as_deref(),
+            Some("`a``b` = 'c:\\\\'' OR 1=1 -- '")
+        );
+        assert_eq!(
+            sql(
+                Engine::Postgres,
+                &[("a\"b", Bool, Some("true")), ("d", DateTime, Some("2026-01-02"))]
+            )
+            .as_deref(),
+            Some("\"a\"\"b\" = TRUE AND \"d\" = '2026-01-02'")
+        );
+        // Text in a number column of a row that was edited stays a value.
+        assert_eq!(
+            sql(Engine::Postgres, &[("id", Number, Some("1 OR 1=1"))]).as_deref(),
+            Some("\"id\" = '1 OR 1=1'")
+        );
+    }
+
+    #[test]
+    fn a_key_condition_needs_whole_values() {
+        use ColKind::{Binary, Json, Number, Text};
+        let long = crate::result::cut_long(&"é".repeat(5000)).into_owned();
+        let key: Vec<u8> = (0..32).collect();
+        let whole = crate::result::binary_preview(&key[..16]);
+        let preview = crate::result::binary_preview(&[7; 33]);
+
+        for (kind, value) in [
+            (Number, None),
+            (Text, Some(long.as_str())),
+            (Binary, Some(preview.as_str())),
+            (Binary, Some("0xABC")),
+            (Binary, Some("typed by hand")),
+            (Json, Some("{}")),
+        ] {
+            for engine in [Engine::SqlServer, Engine::Postgres, Engine::MySql] {
+                assert_eq!(key_condition(engine, &[("a", kind, value)]), None, "{kind:?} {value:?}");
+                assert_eq!(
+                    key_condition(engine, &[("b", Number, Some("1")), ("a", kind, value)]),
+                    None
+                );
+            }
+        }
+
+        assert_eq!(key_condition(Engine::Postgres, &[]), None);
+        assert_eq!(
+            key_condition(Engine::MySql, &[("a", Binary, Some(&whole))]),
+            Some(format!("`a` = {whole}"))
+        );
+        assert_eq!(
+            key_condition(Engine::Postgres, &[("a", Binary, Some(&whole))]),
+            Some(format!("\"a\" = '\\x{}'", &whole[2..]))
+        );
+        let longest = crate::result::binary_preview(&key);
+        assert!(key_condition(Engine::SqlServer, &[("a", Binary, Some(&longest))]).is_some());
     }
 
     #[test]

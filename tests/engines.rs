@@ -4,6 +4,7 @@
 
 mod common;
 mod exports;
+mod schema;
 
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,7 @@ async fn sql_server() {
     sql_server_stop_inside_a_large_row(&scratch).await;
     sql_server_stops_a_loop_of_updates(&scratch).await;
     exports::sql_server(&scratch).await;
+    schema::sql_server(&scratch).await;
 
     run(
         &mut master,
@@ -128,6 +130,7 @@ async fn postgres() {
     postgres_late_cancel(&base).await;
     postgres_writes_are_not_cut_short(&base).await;
     exports::postgres(&base).await;
+    schema::postgres(&base).await;
 
     run(&mut admin, "DROP SCHEMA IF EXISTS jbdb_scratch CASCADE").await;
 }
@@ -146,6 +149,7 @@ async fn mysql() {
     exercise(&MYSQL_DIALECT, &scratch).await;
     mysql_read_only(&scratch).await;
     exports::mysql(&scratch).await;
+    schema::mysql(&scratch).await;
 
     run(&mut admin, "DROP DATABASE IF EXISTS jbdb_scratch").await;
 }

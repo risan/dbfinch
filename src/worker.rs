@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::csv_file::Progress;
 use crate::db::{
     ColumnInfo, ConnectRequest, DbClient, DbError, DbObject, DbResult, ExecEvent, ExecOptions, Exported,
-    ParamStatement, ServerInfo,
+    ParamStatement, ServerInfo, TableDetail,
 };
 use crate::guard;
 
@@ -92,6 +92,12 @@ pub enum Command {
     LoadColumns {
         session: SessionId,
         schema: String,
+    },
+    /// The indexes and foreign keys of a table.
+    LoadDetail {
+        session: SessionId,
+        schema: String,
+        table: String,
     },
     Apply {
         session: SessionId,
@@ -173,6 +179,12 @@ pub enum Event {
         session: SessionId,
         schema: String,
         result: Result<Vec<ColumnInfo>, DbError>,
+    },
+    Detail {
+        session: SessionId,
+        schema: String,
+        table: String,
+        result: Result<TableDetail, DbError>,
     },
     Applied {
         session: SessionId,
@@ -278,6 +290,10 @@ enum SessionCommand {
     LoadSchemas,
     LoadObjects(String),
     LoadColumns(String),
+    LoadDetail {
+        schema: String,
+        table: String,
+    },
     Apply {
         run_id: u64,
         statements: Vec<ParamStatement>,
@@ -389,6 +405,9 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
             }
             Command::LoadColumns { session, schema } => {
                 forward(&sessions, session, SessionCommand::LoadColumns(schema))
+            }
+            Command::LoadDetail { session, schema, table } => {
+                forward(&sessions, session, SessionCommand::LoadDetail { schema, table })
             }
             Command::Apply {
                 session,
@@ -648,6 +667,17 @@ async fn session_task(
                 outbox.send(Event::Columns {
                     session: id,
                     schema,
+                    result,
+                });
+            }
+            SessionCommand::LoadDetail { schema, table } => {
+                let result = session
+                    .with_client(async |c| c.table_detail(&schema, &table).await)
+                    .await;
+                outbox.send(Event::Detail {
+                    session: id,
+                    schema,
+                    table,
                     result,
                 });
             }
