@@ -1,6 +1,7 @@
 //! SQL Server through tiberius.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -20,16 +21,17 @@ use tokio_util::sync::CancellationToken;
 use super::mssql_messages::MessageCapture;
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink,
-    TABLE_GONE, TableDetail, check_one_row, connection_number, is_unreachable_tcp_error, mentions_transaction_control,
-    settle, statement_label,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
+    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, connection_number,
+    is_unreachable_tcp_error, mentions_transaction_control, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
 use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
-use crate::sqltext;
+use crate::sqltext::{self, strip_leading_comments};
 
 type TdsClient = Client<Compat<Counted>>;
+const UNEXPECTED: &str = "The server gave an unexpected answer.";
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cancel waits for the rest of a row that has partly arrived.
 const ROW_TIMEOUT: Duration = Duration::from_millis(250);
@@ -668,7 +670,8 @@ impl Conn {
     pub async fn list_schemas(&mut self) -> DbResult<Vec<String>> {
         self.strings(
             "SELECT s.name FROM sys.schemas s \
-             WHERE s.name = 'dbo' OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id AND o.type IN ('U', 'V')) \
+             WHERE s.name = 'dbo' OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id AND (o.type IN ('U', 'V') \
+               OR (o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') AND o.is_ms_shipped = 0))) \
              ORDER BY CASE WHEN s.name = 'dbo' THEN 0 ELSE 1 END, s.name",
             &[],
         )
@@ -778,16 +781,9 @@ impl Conn {
               WHERE f.parent_object_id = @id \
               ORDER BY f.object_id, k.constraint_column_id";
 
-        let results = self
-            .client
-            .query(SQL, &[&schema, &table])
-            .await
-            .map_err(to_error)?
-            .into_results()
-            .await
-            .map_err(to_error)?;
+        let results = self.results(SQL, &[&schema, &table]).await?;
         let [found, indexes, foreign_keys] = results.as_slice() else {
-            return Err(DbError::new("The server gave an unexpected answer."));
+            return Err(DbError::new(UNEXPECTED));
         };
 
         if found.first().map_or(Ok(None), |row| read::<i32>(row, 0))?.is_none() {
@@ -861,6 +857,106 @@ impl Conn {
         }
 
         Ok(detail)
+    }
+
+    pub async fn list_routines(&mut self, schema: &str) -> DbResult<Vec<Routine>> {
+        const SQL: &str = "\
+            SELECT o.object_id, o.name, RTRIM(o.type) \
+              FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+              WHERE s.name = @P1 AND o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') AND o.is_ms_shipped = 0; \
+            SELECT p.object_id, p.name, TYPE_NAME(p.user_type_id), p.max_length, p.precision, p.scale, p.is_output \
+              FROM sys.parameters p JOIN sys.objects o ON o.object_id = p.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id \
+              WHERE s.name = @P1 AND o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') AND o.is_ms_shipped = 0 AND p.parameter_id > 0 \
+              ORDER BY p.object_id, p.parameter_id";
+        let results = self.results(SQL, &[&schema]).await?;
+        let [objects, parameters] = results.as_slice() else {
+            return Err(DbError::new(UNEXPECTED));
+        };
+        let mut arguments: HashMap<i32, Vec<String>> = HashMap::new();
+
+        for row in parameters {
+            let kind = full_type_name(
+                &text(row, 2)?,
+                read(row, 3)?.unwrap_or_default(),
+                read(row, 4)?.unwrap_or_default(),
+                read(row, 5)?.unwrap_or_default(),
+            );
+            let output = if read(row, 6)?.unwrap_or(false) { " output" } else { "" };
+            arguments
+                .entry(read(row, 0)?.unwrap_or_default())
+                .or_default()
+                .push(format!("{} {kind}{output}", text(row, 1)?));
+        }
+
+        objects
+            .iter()
+            .map(|row| {
+                let id: i32 = read(row, 0)?.unwrap_or_default();
+                Ok(Routine {
+                    name: text(row, 1)?,
+                    arguments: arguments.remove(&id).unwrap_or_default().join(", "),
+                    kind: if text(row, 2)?.starts_with('P') {
+                        RoutineKind::Procedure
+                    } else {
+                        RoutineKind::Function
+                    },
+                    id: None,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_script(&mut self, schema: &str, object: &ScriptOf) -> DbResult<String> {
+        const SQL: &str = "\
+            SELECT RTRIM(o.type), o.name, s.name, m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier \
+              FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+              LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id \
+              WHERE s.name = @P1 AND o.name = @P2 AND o.type IN ('V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')";
+
+        if let ScriptOf::Table(_) = object {
+            return Err(DbError::new(NO_TABLE_SCRIPT));
+        }
+
+        let results = self.results(SQL, &[&schema, &object.name()]).await?;
+        let Some(row) = results.first().and_then(|rows| rows.first()) else {
+            return Err(DbError::new(OBJECT_GONE));
+        };
+
+        if matches!(text(row, 0)?.as_str(), "PC" | "FS" | "FT") {
+            return Err(DbError::new("This routine is a .NET assembly and has no SQL text."));
+        }
+
+        let Some(definition) = read::<&str>(row, 3)? else {
+            return Err(DbError::new(
+                "The definition is encrypted, or your user may not read it.",
+            ));
+        };
+        let mut notes = String::new();
+
+        if !creates(definition, &text(row, 2)?, &text(row, 1)?) {
+            notes.push_str("-- Renamed or moved: this text still has the old name.\n");
+        }
+
+        for (column, setting) in [(4, "ANSI_NULLS"), (5, "QUOTED_IDENTIFIER")] {
+            if !read(row, column)?.unwrap_or(true) {
+                notes.push_str(&format!(
+                    "-- Made with SET {setting} OFF. Set it again before you run this.\n"
+                ));
+            }
+        }
+
+        Ok(notes + definition)
+    }
+
+    /// Runs a batch and reads all its results.
+    async fn results(&mut self, sql: &str, params: &[&dyn ToSql]) -> DbResult<Vec<Vec<tiberius::Row>>> {
+        self.client
+            .query(sql, params)
+            .await
+            .map_err(to_error)?
+            .into_results()
+            .await
+            .map_err(to_error)
     }
 
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
@@ -964,6 +1060,88 @@ impl Conn {
             .filter_map(|row| row.get::<&str, _>(0).map(str::to_owned))
             .collect())
     }
+}
+
+/// Whether the text of a view or routine makes it under its present name. The
+/// server keeps the old text when it is renamed or moved to another schema.
+fn creates(definition: &str, schema: &str, name: &str) -> bool {
+    let mut rest = definition;
+    let mut word = || {
+        rest = strip_leading_comments(Engine::SqlServer, rest);
+        let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        rest = after;
+        word.to_ascii_uppercase()
+    };
+
+    if word() != "CREATE" {
+        return false;
+    }
+
+    let mut kind = word();
+
+    if kind == "OR" {
+        word();
+        kind = word();
+    }
+
+    if !["VIEW", "PROC", "PROCEDURE", "FUNCTION"].contains(&kind.as_str()) {
+        return false;
+    }
+
+    let mut names = Vec::new();
+
+    loop {
+        rest = strip_leading_comments(Engine::SqlServer, rest);
+        let Some((name, after)) = leading_name(rest) else {
+            return false;
+        };
+        names.push(name);
+        rest = strip_leading_comments(Engine::SqlServer, after);
+
+        match rest.strip_prefix('.') {
+            Some(after) => rest = after,
+            None => break,
+        }
+    }
+
+    // Most databases do not tell upper and lower case apart.
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+
+    match names.as_slice() {
+        [found] => same(found, name) && same("dbo", schema),
+        [found_schema, found] => same(found, name) && same(found_schema, schema),
+        _ => false,
+    }
+}
+
+/// A plain or quoted name at the start of the text, and what comes after it.
+fn leading_name(sql: &str) -> Option<(String, &str)> {
+    let close = match sql.chars().next()? {
+        '[' => ']',
+        '"' => '"',
+        _ => {
+            let end = sql
+                .find(|c: char| !(c.is_alphanumeric() || "_@#$".contains(c)))
+                .unwrap_or(sql.len());
+            return (end > 0).then(|| (sql[..end].to_owned(), &sql[end..]));
+        }
+    };
+    let mut name = String::new();
+    let mut chars = sql.char_indices().skip(1).peekable();
+
+    while let Some((at, c)) = chars.next() {
+        if c != close {
+            name.push(c);
+        } else if chars.peek().is_some_and(|(_, next)| *next == close) {
+            name.push(c);
+            chars.next();
+        } else {
+            return Some((name, &sql[at + 1..]));
+        }
+    }
+
+    None
 }
 
 /// `Row::get` panics on a value of another type, and a panic ends the app.
@@ -1446,6 +1624,39 @@ mod tests {
         let chunks = split_batch("DECLARE @x int = 1; SELECT @x;");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].kind, ChunkKind::Rows);
+    }
+
+    #[test]
+    fn notices_a_definition_with_an_old_name() {
+        for text in [
+            "CREATE VIEW dbo.v AS SELECT 1 AS a",
+            "create view v as select 1 as a",
+            "-- note\r\n/* v2 */ CREATE /* x */ OR ALTER\nVIEW [dbo] . [v]\nAS SELECT 1 AS a",
+            "CREATE VIEW \"DBO\".V(a) AS SELECT 1",
+        ] {
+            assert!(creates(text, "dbo", "v"), "{text}");
+            assert!(!creates(text, "dbo", "v2"), "{text}");
+            assert!(!creates(text, "other", "v"), "{text}");
+        }
+
+        assert!(creates(
+            "CREATE PROC [we ]]ird].[p \"é] AS SELECT 1",
+            "we ]ird",
+            "p \"é"
+        ));
+        assert!(creates("CREATE FUNCTION s.f_1(@x int) RETURNS int", "s", "f_1"));
+
+        for text in [
+            "",
+            "CREATE",
+            "CREATE VIEW",
+            "CREATE VIEW [v",
+            "CREATE TRIGGER v",
+            "ALTER VIEW v",
+            "CREATE VIEW a.dbo.v AS",
+        ] {
+            assert!(!creates(text, "dbo", "v"), "{text}");
+        }
     }
 
     #[test]

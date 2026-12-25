@@ -33,6 +33,21 @@ pub fn statement_at(engine: Engine, sql: &str, cursor: usize) -> Option<Range<us
 
     let cursor = cursor.min(sql.len());
 
+    // A procedure goes on to the end of its batch, over every `;`. Its first
+    // statement alone would make another procedure of the same name.
+    if engine == Engine::SqlServer {
+        let batches = split_go_batches(sql);
+        let batch = batches
+            .iter()
+            .rev()
+            .find(|r| r.start <= cursor)
+            .or_else(|| batches.first())?;
+
+        if makes_module(&sql[batch.clone()]) {
+            return Some(batch.clone());
+        }
+    }
+
     if let Some(found) = statements.iter().find(|r| r.start <= cursor && cursor <= r.end) {
         return Some(found.clone());
     }
@@ -43,6 +58,26 @@ pub fn statement_at(engine: Engine, sql: &str, cursor: usize) -> Option<Range<us
         .find(|r| r.end <= cursor)
         .or_else(|| statements.first())
         .cloned()
+}
+
+/// Whether a SQL Server batch makes or changes a view, routine or trigger.
+fn makes_module(batch: &str) -> bool {
+    let mut rest = batch;
+    let words: Vec<String> = (0..4)
+        .map(|_| {
+            rest = strip_leading_comments(Engine::SqlServer, rest);
+            let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            rest = after;
+            word.to_ascii_uppercase()
+        })
+        .collect();
+    let kind = match [&words[0], &words[1], &words[2]].map(String::as_str) {
+        ["CREATE", "OR", "ALTER"] => &words[3],
+        ["CREATE" | "ALTER", ..] => &words[1],
+        _ => return false,
+    };
+    ["VIEW", "PROC", "PROCEDURE", "FUNCTION", "TRIGGER"].contains(&kind.as_str())
 }
 
 /// Splits a SQL Server script on lines that hold only `GO` (as sqlcmd does).
@@ -127,20 +162,67 @@ pub fn strip_leading_comments(engine: Engine, mut sql: &str) -> &str {
 fn semicolons(engine: Engine, sql: &str) -> Vec<usize> {
     let bytes = sql.as_bytes();
     let mut found = Vec::new();
+    let mut body = AtomicBody::default();
     let mut i = 0;
 
     while i < bytes.len() {
         if bytes[i] == b';' {
-            found.push(i);
+            if body.depth == 0 {
+                found.push(i);
+                body = AtomicBody::default();
+            }
+
             i += 1;
         } else if let Some(run) = quoted_run(engine, bytes, i) {
             i = run.end;
+        } else if engine == Engine::Postgres && is_ident_byte(bytes[i]) {
+            let end = bytes[i..]
+                .iter()
+                .position(|b| !is_ident_byte(*b))
+                .map_or(bytes.len(), |length| i + length);
+            // `t.end` is a column.
+            if i == 0 || bytes[i - 1] != b'.' {
+                body.word(&bytes[i..end]);
+            }
+
+            i = end;
         } else {
             i += 1;
         }
     }
 
     found
+}
+
+/// Follows the words of a PostgreSQL statement to the body of a function that
+/// is written as statements: `CREATE FUNCTION … BEGIN ATOMIC …; …; END`.
+#[derive(Default)]
+struct AtomicBody {
+    words: usize,
+    /// The statement starts with `CREATE [OR REPLACE] FUNCTION | PROCEDURE`.
+    routine: bool,
+    after_begin: bool,
+    /// Open `BEGIN ATOMIC` and `CASE`.
+    depth: usize,
+}
+
+impl AtomicBody {
+    fn word(&mut self, word: &[u8]) {
+        let is = |wanted: &str| word.eq_ignore_ascii_case(wanted.as_bytes());
+        self.words += 1;
+
+        match self.words {
+            1 => self.routine = is("CREATE"),
+            2 => self.routine &= is("OR") || is("FUNCTION") || is("PROCEDURE"),
+            _ if !self.routine => {}
+            _ if self.depth > 0 && is("CASE") => self.depth += 1,
+            _ if self.depth > 0 && is("END") => self.depth -= 1,
+            _ if self.after_begin && is("ATOMIC") => self.depth = 1,
+            _ => {}
+        }
+
+        self.after_begin = is("BEGIN");
+    }
 }
 
 /// True when `byte` sits inside a string, quoted name or comment, where
@@ -334,6 +416,57 @@ mod tests {
     fn handles_dollar_quotes() {
         let sql = "create function f() returns int as $$ begin; return 1; end $$ language plpgsql; select $1";
         assert_eq!(texts(Engine::Postgres, sql).len(), 2);
+    }
+
+    #[test]
+    fn keeps_a_function_of_statements_whole() {
+        let body = "CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql\n\
+                    BEGIN ATOMIC\n SELECT CASE WHEN a > 1 THEN ';' ELSE 'end' END; SELECT t.end FROM t; -- end\n SELECT 2;\nEND";
+        assert_eq!(
+            texts(Engine::Postgres, &format!("SELECT 1; {body}; SELECT 3")),
+            ["SELECT 1", body, "SELECT 3"]
+        );
+        let procedure = "create procedure p() begin atomic insert into t values (1); end";
+        assert_eq!(
+            texts(Engine::Postgres, &format!("{procedure};\nCOMMIT")),
+            [procedure, "COMMIT"]
+        );
+
+        // Nothing else may hide a statement from the checks before a run.
+        for sql in [
+            "BEGIN; COMMIT",
+            "BEGIN ATOMIC; COMMIT",
+            "CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMIT",
+            "CREATE TABLE begin (atomic int); COMMIT",
+            "SELECT 1 AS begin, 2 AS atomic; COMMIT",
+            "SELECT 'CREATE FUNCTION f() BEGIN ATOMIC'; COMMIT",
+        ] {
+            assert_eq!(texts(Engine::Postgres, sql).len(), 2, "{sql}");
+        }
+
+        assert_eq!(texts(Engine::MySql, &format!("{procedure};\nCOMMIT")).len(), 3);
+    }
+
+    #[test]
+    fn a_sql_server_procedure_goes_on_to_the_end_of_its_batch() {
+        let procedure = "-- note; here\nCREATE OR ALTER PROC p AS\nSELECT 1;\nDELETE t WHERE a = 1;";
+        let sql = format!("SELECT 0; SELECT 1\nGO\n{procedure}\nGO\nSELECT 2; SELECT 3");
+        let at = |needle: &str| {
+            let cursor = sql.find(needle).unwrap();
+            &sql[statement_at(Engine::SqlServer, &sql, cursor).unwrap()]
+        };
+        assert_eq!(at("CREATE"), procedure);
+        assert_eq!(at("DELETE"), procedure);
+        assert_eq!(at("SELECT 0"), "SELECT 0");
+        assert_eq!(at("SELECT 3"), "SELECT 3");
+
+        for (engine, sql) in [
+            (Engine::SqlServer, "CREATE TABLE view_a (a int); SELECT 2"),
+            (Engine::MySql, "CREATE VIEW v AS SELECT 1; SELECT 2"),
+        ] {
+            let found = statement_at(engine, sql, sql.len()).unwrap();
+            assert_eq!(&sql[found], "SELECT 2");
+        }
     }
 
     #[test]

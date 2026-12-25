@@ -150,6 +150,7 @@ impl App {
         self.follow_update(ctx);
         self.follow_saves(ctx);
         self.follow_files(ctx);
+        self.follow_scripts(ctx);
 
         if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             self.look_at_files();

@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use dbfinch::config::{AppDirs, Connection, Engine};
-use dbfinch::db::{ConnectRequest, DbClient, DbError, ExecOptions, ForeignKey, IndexInfo, TableDetail};
+use dbfinch::db::{
+    ConnectRequest, DbClient, DbError, ExecOptions, ForeignKey, IndexInfo, Routine, RoutineKind, ScriptOf, TableDetail,
+};
 use dbfinch::editsql::{EditTarget, RowEdit, apply_statements};
 use dbfinch::export::key_condition;
 use dbfinch::ui::App;
@@ -132,6 +134,7 @@ pub async fn sql_server(request: &ConnectRequest) {
     assert_eq!(parts.indexes, [index("hidden", &["b"])]);
 
     shared(&SQL_SERVER, request, &mut client).await;
+    sql_server_definitions(&mut client).await;
 }
 
 pub async fn postgres(request: &ConnectRequest) {
@@ -253,6 +256,7 @@ pub async fn postgres(request: &ConnectRequest) {
     assert_eq!(kept.as_deref(), Some("1"));
 
     shared(&POSTGRES, request, &mut client).await;
+    postgres_definitions(&mut client).await;
     run(&mut client, "DROP SCHEMA jbdb_scratch_2 CASCADE").await;
 }
 
@@ -300,6 +304,7 @@ pub async fn mysql(request: &ConnectRequest) {
     let view = client.table_detail("jbdb_scratch", "detail_view").await;
     assert_eq!(view.expect("view"), TableDetail::default());
     shared(&MYSQL, request, &mut client).await;
+    mysql_definitions(request, &mut client).await;
     a_jump_to_another_database_stays_there(request, &mut client).await;
     // Tables of the other scratch database refer to it.
     run(&mut client, "SET foreign_key_checks = 0").await;
@@ -689,5 +694,270 @@ async fn a_jump_to_another_database_stays_there(request: &ConnectRequest, client
 
     drop(app);
     std::fs::remove_dir_all(&folder).unwrap();
+    run(client, "DROP USER jbdb_scratch").await;
+}
+
+/// Name, arguments and kind of each routine in a schema.
+async fn listed(client: &mut DbClient, schema: &str) -> Vec<(String, String, RoutineKind)> {
+    let routines = client.list_routines(schema).await.expect("routines");
+    routines.into_iter().map(|r| (r.name, r.arguments, r.kind)).collect()
+}
+
+async fn routine(client: &mut DbClient, schema: &str, name: &str, arguments: &str) -> ScriptOf {
+    let routines = client.list_routines(schema).await.expect("routines");
+    let found = routines
+        .into_iter()
+        .find(|r| r.name == name && r.arguments == arguments);
+    ScriptOf::Routine(found.unwrap_or_else(|| panic!("no routine {name}({arguments})")))
+}
+
+/// Reads a script, drops the object, runs the script and reads it again.
+async fn round_trip(client: &mut DbClient, schema: &str, object: &ScriptOf, drop: &str) -> String {
+    let script = client.create_script(schema, object).await;
+    let script = script.unwrap_or_else(|e| panic!("{object:?}: {}", e.message));
+    run(client, drop).await;
+    let gone = client.create_script(schema, object).await.unwrap_err();
+    assert!(
+        gone.message.contains("no longer exists"),
+        "{object:?}: {}",
+        gone.message
+    );
+    run(client, &script).await;
+
+    // The new function has another number.
+    let object = match object {
+        ScriptOf::Routine(r) => routine(client, schema, &r.name, &r.arguments).await,
+        other => other.clone(),
+    };
+    assert_eq!(client.create_script(schema, &object).await.as_ref(), Ok(&script));
+    script
+}
+
+fn view(name: &str) -> ScriptOf {
+    ScriptOf::View(name.into())
+}
+
+async fn refused(client: &mut DbClient, schema: &str, object: &ScriptOf, reason: &str) {
+    let error = client.create_script(schema, object).await.unwrap_err();
+    assert!(error.message.contains(reason), "{object:?}: {}", error.message);
+    assert!(!error.lost);
+}
+
+async fn sql_server_definitions(client: &mut DbClient) {
+    use RoutineKind::{Function, Procedure};
+
+    for sql in [
+        "CREATE SCHEMA only_code",
+        "CREATE PROCEDURE only_code.[p ]]é] @x int, @y nvarchar(20) = N'日本' OUTPUT, @z decimal(10,2) AS\nBEGIN\n  SELECT 1;\n  SELECT N'日本; é';\nEND",
+        "CREATE PROCEDURE only_code.bare AS SELECT 1",
+        "CREATE FUNCTION only_code.f(@x int) RETURNS int AS BEGIN RETURN @x + 1 END",
+        "CREATE FUNCTION only_code.t(@x int) RETURNS table AS RETURN SELECT @x AS x",
+        "CREATE PROCEDURE only_code.secret WITH ENCRYPTION AS SELECT 1",
+        "/* a view */ CREATE VIEW dbo.[v ]]é] AS SELECT id, b FROM dbo.detail",
+        "SET ANSI_NULLS OFF",
+        "CREATE VIEW dbo.old_nulls AS SELECT 1 AS a",
+        "SET ANSI_NULLS ON",
+        "CREATE USER reader WITHOUT LOGIN",
+        "GRANT SELECT ON dbo.old_nulls TO reader",
+    ] {
+        run(client, sql).await;
+    }
+
+    let schemas = client.list_schemas().await.unwrap();
+    assert!(schemas.iter().any(|s| s == "only_code"), "{schemas:?}");
+    assert_eq!(
+        listed(client, "only_code").await,
+        [
+            ("bare".into(), String::new(), Procedure),
+            ("f".into(), "@x int".into(), Function),
+            (
+                "p ]é".into(),
+                "@x int, @y nvarchar(20) output, @z decimal(10,2)".into(),
+                Procedure
+            ),
+            ("secret".into(), String::new(), Procedure),
+            ("t".into(), "@x int".into(), Function),
+        ]
+    );
+
+    let p = routine(
+        client,
+        "only_code",
+        "p ]é",
+        "@x int, @y nvarchar(20) output, @z decimal(10,2)",
+    )
+    .await;
+    let script = round_trip(client, "only_code", &p, "DROP PROCEDURE only_code.[p ]]é]").await;
+    assert!(script.starts_with("CREATE PROCEDURE") && script.contains("N'日本; é'"));
+    let f = routine(client, "only_code", "f", "@x int").await;
+    round_trip(client, "only_code", &f, "DROP FUNCTION only_code.f").await;
+    let script = round_trip(client, "dbo", &view("v ]é"), "DROP VIEW dbo.[v ]]é]").await;
+    assert!(script.starts_with("/* a view */ CREATE VIEW"));
+
+    let secret = routine(client, "only_code", "secret", "").await;
+    refused(
+        client,
+        "only_code",
+        &secret,
+        "is encrypted, or your user may not read it",
+    )
+    .await;
+    refused(
+        client,
+        "dbo",
+        &ScriptOf::Table("detail".into()),
+        "CREATE script of a table",
+    )
+    .await;
+
+    let nulls = client.create_script("dbo", &view("old_nulls")).await.unwrap();
+    assert!(nulls.starts_with("-- Made with SET ANSI_NULLS OFF."), "{nulls}");
+
+    // The server keeps the old text.
+    run(client, "EXEC sp_rename 'dbo.old_nulls', 'new name'").await;
+    let renamed = client.create_script("dbo", &view("new name")).await.unwrap();
+    assert!(
+        renamed.starts_with("-- Renamed or moved: this text still has the old name.\n"),
+        "{renamed}"
+    );
+    run(client, "ALTER SCHEMA only_code TRANSFER dbo.[v ]]é]").await;
+    let moved = client.create_script("only_code", &view("v ]é")).await.unwrap();
+    assert!(moved.starts_with("-- Renamed or moved"), "{moved}");
+
+    // A user who may select from the view, and no more.
+    run(client, "EXECUTE AS USER = 'reader'").await;
+    refused(client, "dbo", &view("new name"), "your user may not read it").await;
+    run(client, "REVERT").await;
+}
+
+async fn postgres_definitions(client: &mut DbClient) {
+    use RoutineKind::{Function, Procedure};
+
+    for sql in [
+        "DROP SCHEMA IF EXISTS jbdb_scratch_3 CASCADE",
+        "CREATE SCHEMA jbdb_scratch_3",
+        "CREATE FUNCTION jbdb_scratch_3.\"f é\"(x int) RETURNS int LANGUAGE sql AS $$ SELECT x; SELECT x + 1; $$",
+        "CREATE FUNCTION jbdb_scratch_3.\"f é\"(x text, y int DEFAULT 3) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$",
+        "CREATE PROCEDURE jbdb_scratch_3.p(INOUT x int) LANGUAGE plpgsql AS $$ BEGIN x := 1; END $$",
+        "CREATE FUNCTION jbdb_scratch_3.atomic() RETURNS bigint BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; SELECT count(*) FROM jbdb_scratch.detail; END",
+        "CREATE AGGREGATE jbdb_scratch_3.agg(int) (SFUNC = int4pl, STYPE = int)",
+        "CREATE VIEW jbdb_scratch_3.\"v \"\"é\" WITH (security_barrier, check_option = local) AS SELECT id, b AS \"b c\" FROM jbdb_scratch.detail WHERE a > 1",
+        "CREATE MATERIALIZED VIEW jbdb_scratch_3.m WITH (fillfactor = 70) AS SELECT id, a FROM jbdb_scratch.detail WITH NO DATA",
+        "CREATE UNIQUE INDEX m_id ON jbdb_scratch_3.m (id DESC)",
+        "CREATE MATERIALIZED VIEW jbdb_scratch_3.filled AS SELECT 1 AS a",
+    ] {
+        run(client, sql).await;
+    }
+
+    assert_eq!(
+        listed(client, "jbdb_scratch_3").await,
+        [
+            ("atomic".into(), String::new(), Function),
+            ("f é".into(), "x integer".into(), Function),
+            ("f é".into(), "x text, y integer".into(), Function),
+            ("p".into(), "INOUT x integer".into(), Procedure),
+        ]
+    );
+
+    let schema = "jbdb_scratch_3";
+    let atomic = routine(client, schema, "atomic", "").await;
+    let script = round_trip(client, schema, &atomic, "DROP FUNCTION jbdb_scratch_3.atomic").await;
+    assert!(script.contains("jbdb_scratch.detail"), "the schema is named: {script}");
+    let second = routine(client, schema, "f é", "x text, y integer").await;
+    let script = round_trip(
+        client,
+        schema,
+        &second,
+        "DROP FUNCTION jbdb_scratch_3.\"f é\"(text, int)",
+    )
+    .await;
+    assert!(script.contains("y integer DEFAULT 3"), "{script}");
+    let p = routine(client, schema, "p", "INOUT x integer").await;
+    round_trip(client, schema, &p, "DROP PROCEDURE jbdb_scratch_3.p").await;
+
+    let script = round_trip(client, schema, &view("v \"é"), "DROP VIEW jbdb_scratch_3.\"v \"\"é\"").await;
+    assert!(
+        script.contains("security_barrier='true', check_option='local'"),
+        "{script}"
+    );
+    let script = round_trip(client, schema, &view("m"), "DROP MATERIALIZED VIEW jbdb_scratch_3.m").await;
+    assert!(
+        script.contains("WITH NO DATA;") && script.contains("CREATE UNIQUE INDEX m_id"),
+        "{script}"
+    );
+    let script = round_trip(
+        client,
+        schema,
+        &view("filled"),
+        "DROP MATERIALIZED VIEW jbdb_scratch_3.filled",
+    )
+    .await;
+    assert!(!script.contains("NO DATA"));
+    refused(
+        client,
+        "jbdb_scratch",
+        &ScriptOf::Table("detail".into()),
+        "CREATE script of a table",
+    )
+    .await;
+    run(client, "DROP SCHEMA jbdb_scratch_3 CASCADE").await;
+}
+
+async fn mysql_definitions(request: &ConnectRequest, client: &mut DbClient) {
+    use RoutineKind::{Function, Procedure};
+
+    for sql in [
+        "CREATE PROCEDURE `p ``é`(IN x int, OUT y varchar(20)) BEGIN SET y = '日本; é'; SELECT x; END",
+        "CREATE PROCEDURE twin() SELECT 1",
+        "CREATE FUNCTION twin(a decimal(10,2)) RETURNS int DETERMINISTIC RETURN a + 1",
+        "CREATE VIEW `v ``é` AS SELECT id, b FROM detail",
+        "CREATE TABLE `t ``é` (id int AUTO_INCREMENT PRIMARY KEY, a varchar(20) DEFAULT 'it''s; é', FULLTEXT KEY (a)) COMMENT 'x'",
+    ] {
+        run(client, sql).await;
+    }
+
+    let schema = "jbdb_scratch";
+    // The export tests leave functions in this database.
+    let mut own = listed(client, schema).await;
+    own.retain(|(name, ..)| ["p `é", "twin"].contains(&name.as_str()));
+    assert_eq!(
+        own,
+        [
+            ("p `é".into(), "IN x int, OUT y varchar(20)".into(), Procedure),
+            ("twin".into(), String::new(), Procedure),
+            ("twin".into(), "a decimal(10,2)".into(), Function),
+        ]
+    );
+    let p = routine(client, schema, "p `é", "IN x int, OUT y varchar(20)").await;
+    let script = round_trip(client, schema, &p, "DROP PROCEDURE `p ``é`").await;
+    assert!(script.contains("'日本; é'"));
+    let twin = routine(client, schema, "twin", "a decimal(10,2)").await;
+    let script = round_trip(client, schema, &twin, "DROP FUNCTION twin").await;
+    assert!(script.contains("FUNCTION `twin`"));
+    round_trip(client, schema, &view("v `é"), "DROP VIEW `v ``é`").await;
+    round_trip(client, schema, &ScriptOf::Table("t `é".into()), "DROP TABLE `t ``é`").await;
+
+    // A user who may run these and select from them, and no more.
+    for sql in [
+        "DROP USER IF EXISTS jbdb_scratch",
+        "CREATE USER jbdb_scratch IDENTIFIED BY ''",
+        "GRANT SELECT, EXECUTE ON jbdb_scratch.* TO jbdb_scratch",
+    ] {
+        run(client, sql).await;
+    }
+
+    let mut low = request.clone();
+    low.connection.user = "jbdb_scratch".into();
+    low.password = None;
+    let mut reader = connect(&low).await;
+    refused(&mut reader, schema, &view("v `é"), "may not read this definition").await;
+    let hidden = ScriptOf::Routine(Routine {
+        name: "twin".into(),
+        arguments: String::new(),
+        kind: Procedure,
+        id: None,
+    });
+    refused(&mut reader, schema, &hidden, "may not read this definition").await;
+    reader.close().await;
     run(client, "DROP USER jbdb_scratch").await;
 }

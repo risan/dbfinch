@@ -243,6 +243,49 @@ pub struct ForeignKey {
     pub period: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoutineKind {
+    Procedure,
+    Function,
+}
+
+/// A stored procedure or function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Routine {
+    pub name: String,
+    /// As shown, such as `x int, y text`. PostgreSQL tells functions of the
+    /// same name apart by them.
+    pub arguments: String,
+    pub kind: RoutineKind,
+    /// The number of the function in PostgreSQL.
+    pub id: Option<u32>,
+}
+
+/// What a CREATE script is wanted of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptOf {
+    Table(String),
+    View(String),
+    Routine(Routine),
+}
+
+impl ScriptOf {
+    pub fn name(&self) -> &str {
+        match self {
+            ScriptOf::Table(name) | ScriptOf::View(name) => name,
+            ScriptOf::Routine(routine) => &routine.name,
+        }
+    }
+
+    /// Whether DBFinch can write it for this engine.
+    pub fn is_available(&self, engine: Engine) -> bool {
+        engine == Engine::MySql || !matches!(self, ScriptOf::Table(_))
+    }
+}
+
+const OBJECT_GONE: &str = "It no longer exists. Refresh the tree.";
+const NO_TABLE_SCRIPT: &str = "DBFinch cannot write the CREATE script of a table of this engine.";
+const MAY_NOT_READ: &str = "Your user may not read this definition.";
 const TABLE_GONE: &str = "The table no longer exists. Refresh the tree.";
 const TABLE_LOCKED: &str = "Another session is changing this table. Try again when it is done.";
 
@@ -507,6 +550,29 @@ impl DbClient {
             .sort_by_cached_key(|index| (!index.primary_key, index.name.to_lowercase()));
         detail.foreign_keys.sort_by_cached_key(|key| key.name.to_lowercase());
         Ok(detail)
+    }
+
+    /// Procedures and functions, without those of PostgreSQL extensions.
+    pub async fn list_routines(&mut self, schema: &str) -> DbResult<Vec<Routine>> {
+        let routines = match self {
+            DbClient::SqlServer(c) => c.list_routines(schema).await,
+            DbClient::Postgres(c) => c.list_routines(schema).await,
+            DbClient::MySql(c) => c.list_routines(schema).await,
+        };
+        let mut routines = routines.map_err(|error| explain_lock(self.engine(), error))?;
+        routines.sort_by_cached_key(|routine| (routine.name.to_lowercase(), routine.arguments.clone()));
+        Ok(routines)
+    }
+
+    /// The SQL that makes a table, view or routine again. For the session of
+    /// the tree, like `table_detail`.
+    pub async fn create_script(&mut self, schema: &str, object: &ScriptOf) -> DbResult<String> {
+        let script = match self {
+            DbClient::SqlServer(c) => c.create_script(schema, object).await,
+            DbClient::Postgres(c) => c.create_script(schema, object).await,
+            DbClient::MySql(c) => c.create_script(schema, object).await,
+        };
+        script.map_err(|error| explain_lock(self.engine(), error))
     }
 
     /// Runs statements in one transaction; returns rows affected per statement.

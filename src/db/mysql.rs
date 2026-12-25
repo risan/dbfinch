@@ -1,6 +1,7 @@
 //! MySQL through mysql_async (text protocol for queries).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
@@ -11,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
-    ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ObjectKind, ParamStatement, Sink, TABLE_GONE, TableDetail,
-    check_one_row, connection_number, export_savepoint, is_unreachable_tcp_error, settle, statement_label,
+    ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, OBJECT_GONE, ObjectKind, ParamStatement, Routine,
+    RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, connection_number, export_savepoint,
+    is_unreachable_tcp_error, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -760,6 +762,102 @@ impl Conn {
         }
 
         Ok(detail)
+    }
+
+    pub async fn list_routines(&mut self, schema: &str) -> DbResult<Vec<Routine>> {
+        let conn = self.conn()?;
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = ?",
+                (schema,),
+            )
+            .await
+            .map_err(to_error)?;
+        // GROUP_CONCAT would cut long lists.
+        let parameters: Vec<Row> = conn
+            .exec(
+                "SELECT specific_name, routine_type, parameter_mode, parameter_name, dtd_identifier \
+                 FROM information_schema.parameters WHERE specific_schema = ? AND ordinal_position > 0 \
+                 ORDER BY specific_name, routine_type, ordinal_position",
+                (schema,),
+            )
+            .await
+            .map_err(to_error)?;
+        let mut arguments: HashMap<(String, String), Vec<String>> = HashMap::new();
+
+        for row in &parameters {
+            // A function takes only `IN`, and may not say so.
+            let mode = if text(row, 1)? == "PROCEDURE" {
+                text(row, 2)?
+            } else {
+                String::new()
+            };
+            let words = [mode, text(row, 3)?, text(row, 4)?];
+            let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+            arguments
+                .entry((text(row, 0)?, text(row, 1)?))
+                .or_default()
+                .push(words.join(" "));
+        }
+
+        rows.iter()
+            .map(|row| {
+                let (name, kind) = (text(row, 0)?, text(row, 1)?);
+                let key = (name, kind);
+                let arguments = arguments.remove(&key).unwrap_or_default().join(", ");
+                Ok(Routine {
+                    arguments,
+                    kind: if key.1 == "PROCEDURE" {
+                        RoutineKind::Procedure
+                    } else {
+                        RoutineKind::Function
+                    },
+                    name: key.0,
+                    id: None,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_script(&mut self, schema: &str, object: &ScriptOf) -> DbResult<String> {
+        self.simple("SET SESSION lock_wait_timeout = 5").await?;
+        let (kind, column) = match object {
+            ScriptOf::Table(_) => ("TABLE", "Create Table"),
+            ScriptOf::View(_) => ("VIEW", "Create View"),
+            ScriptOf::Routine(routine) => match routine.kind {
+                RoutineKind::Procedure => ("PROCEDURE", "Create Procedure"),
+                RoutineKind::Function => ("FUNCTION", "Create Function"),
+            },
+        };
+        let quote = |name| Engine::MySql.quote_ident(name);
+        let row: Option<Row> = self
+            .conn()?
+            .query_first(format!("SHOW CREATE {kind} {}.{}", quote(schema), quote(object.name())))
+            .await
+            .map_err(|error| {
+                let error = to_error(error);
+                let is = |codes: &[&str]| {
+                    codes
+                        .iter()
+                        .any(|code| error.message.starts_with(&format!("ERROR {code} ")))
+                };
+
+                if is(&["1142", "1370"]) {
+                    DbError::new(MAY_NOT_READ)
+                } else if is(&["1146", "1049", "1305"]) {
+                    DbError::new(OBJECT_GONE)
+                } else {
+                    error
+                }
+            })?;
+        let row = row.ok_or_else(|| DbError::new(OBJECT_GONE))?;
+
+        match read::<String>(&row, column)? {
+            // The body of a routine has its own `;`.
+            Some(script) if matches!(object, ScriptOf::Routine(_)) => Ok(format!("{script}\n")),
+            Some(script) => Ok(format!("{script};\n")),
+            None => Err(DbError::new(MAY_NOT_READ)),
+        }
     }
 
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {

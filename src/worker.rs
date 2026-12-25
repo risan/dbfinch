@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::csv_file::Progress;
 use crate::db::{
     ColumnInfo, ConnectRequest, DbClient, DbError, DbObject, DbResult, ExecEvent, ExecOptions, Exported,
-    ParamStatement, ServerInfo, TableDetail,
+    ParamStatement, Routine, ScriptOf, ServerInfo, TableDetail,
 };
 use crate::guard;
 
@@ -98,6 +98,16 @@ pub enum Command {
         session: SessionId,
         schema: String,
         table: String,
+    },
+    LoadRoutines {
+        session: SessionId,
+        schema: String,
+    },
+    LoadScript {
+        session: SessionId,
+        request_id: u64,
+        schema: String,
+        object: ScriptOf,
     },
     Apply {
         session: SessionId,
@@ -185,6 +195,16 @@ pub enum Event {
         schema: String,
         table: String,
         result: Result<TableDetail, DbError>,
+    },
+    Routines {
+        session: SessionId,
+        schema: String,
+        result: Result<Vec<Routine>, DbError>,
+    },
+    /// The CREATE script of one object.
+    Script {
+        request_id: u64,
+        result: Result<String, DbError>,
     },
     Applied {
         session: SessionId,
@@ -293,6 +313,12 @@ enum SessionCommand {
     LoadDetail {
         schema: String,
         table: String,
+    },
+    LoadRoutines(String),
+    LoadScript {
+        request_id: u64,
+        schema: String,
+        object: ScriptOf,
     },
     Apply {
         run_id: u64,
@@ -409,6 +435,23 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
             Command::LoadDetail { session, schema, table } => {
                 forward(&sessions, session, SessionCommand::LoadDetail { schema, table })
             }
+            Command::LoadRoutines { session, schema } => {
+                forward(&sessions, session, SessionCommand::LoadRoutines(schema))
+            }
+            Command::LoadScript {
+                session,
+                request_id,
+                schema,
+                object,
+            } => forward(
+                &sessions,
+                session,
+                SessionCommand::LoadScript {
+                    request_id,
+                    schema,
+                    object,
+                },
+            ),
             Command::Apply {
                 session,
                 run_id,
@@ -680,6 +723,24 @@ async fn session_task(
                     table,
                     result,
                 });
+            }
+            SessionCommand::LoadRoutines(schema) => {
+                let result = session.with_client(async |c| c.list_routines(&schema).await).await;
+                outbox.send(Event::Routines {
+                    session: id,
+                    schema,
+                    result,
+                });
+            }
+            SessionCommand::LoadScript {
+                request_id,
+                schema,
+                object,
+            } => {
+                let result = session
+                    .with_client(async |c| c.create_script(&schema, &object).await)
+                    .await;
+                outbox.send(Event::Script { request_id, result });
             }
             SessionCommand::Apply { run_id, statements } => {
                 let result = session.with_client(async |c| c.apply(&statements).await).await;

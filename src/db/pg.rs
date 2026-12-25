@@ -16,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink,
-    TABLE_GONE, TableDetail, TxVerb, check_one_row, connection_number, export_savepoint, is_unreachable_tcp_error,
-    mentions_transaction_control, settle, statement_label, transaction_verb,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
+    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
+    connection_number, export_savepoint, is_unreachable_tcp_error, mentions_transaction_control, settle,
+    statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -955,6 +956,64 @@ impl Conn {
         .await
     }
 
+    pub async fn list_routines(&mut self, schema: &str) -> DbResult<Vec<Routine>> {
+        // Older servers tell aggregates apart in another way.
+        if self.version < 11 {
+            return Ok(Vec::new());
+        }
+
+        let rows = self
+            .client
+            .query(
+                "SELECT p.oid, p.proname::text, pg_get_function_identity_arguments(p.oid), p.prokind::text \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1 AND p.prokind <> 'a' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                     WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')",
+                &[&schema],
+            )
+            .await
+            .map_err(|e| to_error(e, None))?;
+
+        rows.iter()
+            .map(|row| {
+                let kind: String = read(row, 3)?;
+                Ok(Routine {
+                    name: read(row, 1)?,
+                    arguments: read::<Option<String>>(row, 2)?.unwrap_or_default(),
+                    kind: if kind == "p" {
+                        RoutineKind::Procedure
+                    } else {
+                        RoutineKind::Function
+                    },
+                    id: Some(read(row, 0)?),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_script(&mut self, schema: &str, object: &ScriptOf) -> DbResult<String> {
+        if self.version < 12 {
+            return Err(DbError::new("CREATE scripts need PostgreSQL 12 or newer."));
+        }
+
+        self.reading_catalog(async |client| match object {
+            ScriptOf::Table(_) => Err(DbError::new(NO_TABLE_SCRIPT)),
+            ScriptOf::View(name) => view_script(client, schema, name).await,
+            ScriptOf::Routine(routine) => {
+                let id = routine.id.unwrap_or_default();
+                let row = client
+                    .query_one("SELECT pg_get_functiondef($1)", &[&id])
+                    .await
+                    .map_err(|e| to_error(e, None))?;
+                let definition: Option<String> = read(&row, 0)?;
+                let definition = definition.ok_or_else(|| DbError::new(OBJECT_GONE))?;
+                Ok(format!("{};\n", definition.trim_end()))
+            }
+        })
+        .await
+    }
+
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
@@ -1005,6 +1064,60 @@ impl Conn {
         let rows = self.client.query(sql, params).await.map_err(|e| to_error(e, None))?;
         rows.iter().map(|row| read(row, 0)).collect()
     }
+}
+
+async fn view_script(client: &Client, schema: &str, name: &str) -> DbResult<String> {
+    let failed = |e| to_error(e, None);
+    let row = client
+        .query_opt(
+            "SELECT c.oid, c.relkind = 'm', c.relispopulated, pg_get_viewdef(c.oid), \
+               ARRAY(SELECT quote_ident(split_part(o, '=', 1)) || '=' || quote_literal(substr(o, strpos(o, '=') + 1)) \
+                     FROM unnest(c.reloptions) o) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v', 'm')",
+            &[&schema, &name],
+        )
+        .await
+        .map_err(failed)?;
+    let Some(row) = row else {
+        return Err(DbError::new(OBJECT_GONE));
+    };
+    let id: u32 = read(&row, 0)?;
+    let stored: bool = read(&row, 1)?;
+    let filled: bool = read(&row, 2)?;
+    let query: Option<String> = read(&row, 3)?;
+    let query = query.ok_or_else(|| DbError::new(OBJECT_GONE))?;
+    let query = query.trim_end().trim_end_matches(';');
+    let options: Vec<String> = read(&row, 4)?;
+
+    let engine = Engine::Postgres;
+    let name = format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(name));
+    let options = match options.as_slice() {
+        [] => String::new(),
+        options => format!(" WITH ({})", options.join(", ")),
+    };
+
+    if !stored {
+        return Ok(format!("CREATE OR REPLACE VIEW {name}{options} AS\n{query};\n"));
+    }
+
+    let data = if filled { "" } else { "\nWITH NO DATA" };
+    let mut script = format!("CREATE MATERIALIZED VIEW {name}{options} AS\n{query}{data};\n");
+    let indexes = client
+        .query(
+            "SELECT pg_get_indexdef(x.indexrelid) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
+             WHERE x.indrelid = $1 ORDER BY i.relname",
+            &[&id],
+        )
+        .await
+        .map_err(failed)?;
+
+    for index in &indexes {
+        let index: String = read(index, 0)?;
+        script.push_str(&format!("\n{index};\n"));
+    }
+
+    Ok(script)
 }
 
 /// 17 for "17.2 (Debian 17.2-1)", 9 for "9.6.24".

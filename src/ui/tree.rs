@@ -4,11 +4,11 @@ use egui::{RichText, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
 use crate::config::Engine;
-use crate::db::{ColumnInfo, ForeignKey, IndexInfo, ObjectKind, TableDetail};
+use crate::db::{ColumnInfo, ForeignKey, IndexInfo, ObjectKind, Routine, RoutineKind, ScriptOf, TableDetail};
 use crate::sqltext::contains_ignore_case;
 use crate::theme;
 
-use super::app::{App, Detail, Group, SchemaNode, SessionState};
+use super::app::{App, Detail, Group, Loaded, SchemaNode, SessionState};
 use super::widgets;
 
 enum TreeAction {
@@ -17,6 +17,10 @@ enum TreeAction {
     ToggleTable(String, String),
     LoadDetail(String, String),
     ToggleGroup(String, String, Group),
+    LoadRoutines(String),
+    ToggleRoutines(String, RoutineKind),
+    /// `true` opens it in a tab, `false` copies it.
+    Script(String, ScriptOf, bool),
     Open(String, String),
     SelectTop(String, String),
     Copy(String),
@@ -93,7 +97,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         ui.label(RichText::new(icon::MAGNIFYING_GLASS).color(palette.text_faint));
         let filter = ui.add(
             egui::TextEdit::singleline(&mut app.tree_filter)
-                .hint_text("Filter tables")
+                .hint_text("Filter")
                 .frame(egui::Frame::NONE)
                 .align(egui::Align2::LEFT_CENTER)
                 .min_size(Vec2::new(0.0, 26.0))
@@ -116,16 +120,16 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         return;
     };
     // Views have neither indexes nor foreign keys in MySQL.
-    let views_have_detail = app.current_connection().is_some_and(|c| c.engine != Engine::MySql);
+    let engine = app.current_connection().map(|c| c.engine);
+    let views_have_detail = engine != Some(Engine::MySql);
     let filter = app.tree_filter.to_lowercase();
     let matching = !filter.is_empty();
     let matches_name = name_matcher(
         &filter,
-        cache
-            .schemas
-            .iter()
-            .flat_map(|schema| schema.objects.iter().flatten())
-            .map(|object| object.name.as_str()),
+        cache.schemas.iter().flat_map(|schema| {
+            let objects = schema.objects.iter().flatten().map(|object| object.name.as_str());
+            objects.chain(routines_of(schema).iter().map(|routine| routine.name.as_str()))
+        }),
     );
 
     if let Some(error) = &cache.error {
@@ -154,12 +158,24 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 .filter(|object| matches_name(&object.name, &filter))
                 .peekable();
 
+            let showing_objects = schema.expanded || matching;
+
+            // After the tables, which the user waits for.
+            if showing_objects && schema.objects.is_some() && Loaded::is_missing(schema.routines.as_ref(), meta.session)
+            {
+                actions.push(TreeAction::LoadRoutines(schema.name.clone()));
+            }
+
+            let routines: Vec<&Routine> = routines_of(schema)
+                .iter()
+                .filter(|routine| matches_name(&routine.name, &filter))
+                .collect();
+
             // While filtering, hide schemas with nothing that matches.
-            if matching && schema.objects.is_some() && visible.peek().is_none() {
+            if matching && schema.objects.is_some() && visible.peek().is_none() && routines.is_empty() {
                 continue;
             }
 
-            let showing_objects = schema.expanded || matching;
             let caret = if showing_objects {
                 icon::CARET_DOWN
             } else {
@@ -267,6 +283,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                         actions.push(TreeAction::Copy(list));
                         ui.close();
                     }
+
+                    let object = match object.kind {
+                        ObjectKind::Table => ScriptOf::Table(object.name.clone()),
+                        ObjectKind::View => ScriptOf::View(object.name.clone()),
+                    };
+
+                    if engine.is_some_and(|engine| object.is_available(engine)) {
+                        script_items(ui, &schema.name, object, &mut actions);
+                    }
                 });
 
                 if expanded {
@@ -279,19 +304,13 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 
                     let detail = if object.kind == ObjectKind::Table || views_have_detail {
                         let key = (schema.name.clone(), object.name.clone());
+                        let detail = cache.details.get(&key);
 
-                        match cache.details.get(&key) {
-                            None => {
-                                actions.push(TreeAction::LoadDetail(key.0, key.1));
-                                None
-                            }
-                            // The session that was asked is closed.
-                            Some(Detail::Loading(session)) if *session != meta.session => {
-                                actions.push(TreeAction::LoadDetail(key.0, key.1));
-                                None
-                            }
-                            detail => detail,
+                        if Detail::is_missing(detail, meta.session) {
+                            actions.push(TreeAction::LoadDetail(key.0, key.1));
                         }
+
+                        detail
                     } else {
                         None
                     };
@@ -327,6 +346,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     }
                 }
             }
+
+            routine_rows(ui, &palette, schema, &routines, matching, &mut actions);
         }
 
         ui.add_space(8.0);
@@ -374,6 +395,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     }
                 }
             }
+            TreeAction::LoadRoutines(schema) => app.load_routines(&schema),
+            TreeAction::ToggleRoutines(schema, kind) => {
+                if let Some(node) = app.cache_mut().and_then(|c| c.schema_mut(&schema))
+                    && !node.open_routines.remove(&kind)
+                {
+                    node.open_routines.insert(kind);
+                }
+            }
+            TreeAction::Script(schema, object, open) => app.request_script(&schema, object, open),
             TreeAction::Open(schema, table) => app.open_table(&schema, &table),
             TreeAction::SelectTop(schema, table) => {
                 let sql = app.select_sql(&schema, &table, 1000);
@@ -384,6 +414,95 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 ui.ctx().copy_text(text);
                 app.toasts.show("Copied");
             }
+        }
+    }
+}
+
+fn routines_of(schema: &SchemaNode) -> &[Routine] {
+    match &schema.routines {
+        Some(Loaded::Ready(routines)) => routines,
+        _ => &[],
+    }
+}
+
+/// The procedures and functions of a schema, each in a group that opens. A
+/// filter opens both.
+fn routine_rows(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    schema: &SchemaNode,
+    routines: &[&Routine],
+    matching: bool,
+    actions: &mut Vec<TreeAction>,
+) {
+    if let Some(Loaded::Failed(error)) = &schema.routines {
+        ui.horizontal(|ui| {
+            ui.add_space(36.0);
+
+            if ui.link("Retry").on_hover_text(error).clicked() {
+                actions.push(TreeAction::LoadRoutines(schema.name.clone()));
+            }
+
+            let text = format!("No procedures and functions: {error}");
+            ui.add(egui::Label::new(RichText::new(text).color(palette.error)).wrap());
+        });
+    }
+
+    for (kind, name) in [
+        (RoutineKind::Procedure, "Procedures"),
+        (RoutineKind::Function, "Functions"),
+    ] {
+        let group: Vec<&Routine> = routines.iter().copied().filter(|r| r.kind == kind).collect();
+
+        if group.is_empty() {
+            continue;
+        }
+
+        let open = matching || schema.open_routines.contains(&kind);
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        let glyph = match kind {
+            RoutineKind::Procedure => icon::GEAR_SIX,
+            RoutineKind::Function => icon::FUNCTION,
+        };
+        let count = group.len().to_string();
+
+        if tree_row(ui, palette, 1, caret, glyph, name, &count, true)
+            .response
+            .clicked()
+        {
+            actions.push(TreeAction::ToggleRoutines(schema.name.clone(), kind));
+        }
+
+        for routine in group.into_iter().filter(|_| open) {
+            let arguments = format!("({})", routine.arguments);
+            let glyph = (icon::DOT_OUTLINE, palette.text_faint);
+            let row = leaf_row(ui, palette, 2, glyph, &routine.name, &arguments, true);
+            let row = row.on_hover_ui(|ui| {
+                ui.label(format!("{}{arguments}", routine.name));
+            });
+            let script = || ScriptOf::Routine(routine.clone());
+
+            if row.clicked() {
+                actions.push(TreeAction::Script(schema.name.clone(), script(), true));
+            }
+
+            row.context_menu(|ui| {
+                if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
+                    actions.push(TreeAction::Copy(routine.name.clone()));
+                    ui.close();
+                }
+
+                script_items(ui, &schema.name, script(), actions);
+            });
+        }
+    }
+}
+
+fn script_items(ui: &mut Ui, schema: &str, object: ScriptOf, actions: &mut Vec<TreeAction>) {
+    for (label, open) in [("     Copy CREATE script", false), ("     Open CREATE script", true)] {
+        if ui.button(label).clicked() {
+            actions.push(TreeAction::Script(schema.to_owned(), object.clone(), open));
+            ui.close();
         }
     }
 }
@@ -898,6 +1017,242 @@ mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    fn routine(name: &str, arguments: &str, kind: RoutineKind) -> Routine {
+        Routine {
+            name: name.into(),
+            arguments: arguments.into(),
+            kind,
+            id: Some(7),
+        }
+    }
+
+    fn answer_routines(window: &mut Window, session: SessionId, result: Result<Vec<Routine>, &str>) {
+        window.app.handle_event(Event::Routines {
+            session,
+            schema: "public".into(),
+            result: result.map_err(DbError::new),
+        });
+        window.wait();
+    }
+
+    /// A window whose tree has one procedure and two functions of one name.
+    fn window_with_routines() -> Window {
+        let mut window = window();
+        let session = session(&window);
+        let routines = vec![
+            routine("add_order", "IN a integer", RoutineKind::Procedure),
+            routine("total", "a integer", RoutineKind::Function),
+            routine("total", "a text, b text", RoutineKind::Function),
+        ];
+        answer_routines(&mut window, session, Ok(routines));
+        window
+    }
+
+    /// Everything sent since the last call, but not the details of a table.
+    fn sent(window: &mut Window) -> Vec<Command> {
+        let mut commands = Vec::new();
+
+        while let Ok(command) = window.commands.try_recv() {
+            commands.push(command);
+        }
+
+        commands
+    }
+
+    /// The scripts asked for since the last call. Nothing may run by itself.
+    fn scripts(window: &mut Window) -> Vec<(u64, ScriptOf)> {
+        let mut scripts = Vec::new();
+
+        for command in sent(window) {
+            assert!(!matches!(command, Command::Execute { .. }));
+
+            if let Command::LoadScript { request_id, object, .. } = command {
+                scripts.push((request_id, object));
+            }
+        }
+
+        scripts
+    }
+
+    fn answer_script(window: &mut Window, request_id: u64, result: Result<&str, &str>) {
+        window.app.handle_event(Event::Script {
+            request_id,
+            result: result.map(str::to_owned).map_err(DbError::new),
+        });
+    }
+
+    #[test]
+    fn a_schema_shows_its_procedures_and_functions() {
+        let mut window = window_with_routines();
+        assert!(window.shows("Procedures") && window.shows("Functions"));
+        assert!(!window.shows("add_order"), "closed at first");
+        window.click_at(window.place("Functions").center());
+        assert!(window.shows("(a integer)") && window.shows("(a text, b text)"));
+        assert!(!window.shows("add_order"));
+
+        // Both stay as they are when the tree is read again.
+        let objects = window
+            .app
+            .cache_mut()
+            .unwrap()
+            .schema_mut("public")
+            .unwrap()
+            .objects
+            .take();
+        sent(&mut window);
+        window.app.refresh_tree();
+        window.wait();
+        let asks = |commands: &[Command]| {
+            commands
+                .iter()
+                .filter(|c| matches!(c, Command::LoadRoutines { .. }))
+                .count()
+        };
+        assert_eq!(asks(&sent(&mut window)), 0, "the tables come first");
+        let session = session(&window);
+        window.app.handle_event(Event::Objects {
+            session,
+            schema: "public".into(),
+            result: Ok(objects.unwrap()),
+        });
+        window.wait();
+        assert_eq!(asks(&sent(&mut window)), 1);
+        let again = vec![routine("total", "a integer", RoutineKind::Function)];
+        answer_routines(&mut window, session, Ok(again));
+        assert!(window.shows("(a integer)"));
+        assert!(!window.shows("Procedures"), "an empty group is not shown");
+    }
+
+    #[test]
+    fn an_error_in_the_routines_leaves_the_tables() {
+        let mut window = window();
+        let session = session(&window);
+        answer_routines(&mut window, session, Err("denied"));
+        assert!(window.shows("orders") && window.shows("No procedures and functions: denied"));
+        sent(&mut window);
+        window.wait();
+        assert!(sent(&mut window).is_empty(), "not again by itself");
+        window.click_at(window.place("Retry").center());
+        assert!(matches!(sent(&mut window)[..], [Command::LoadRoutines { .. }]));
+
+        // The session closes before it answers.
+        let new = window.app.next_id();
+        window.app.meta.as_mut().unwrap().session = new;
+        window.wait();
+        assert!(matches!(sent(&mut window)[..], [Command::LoadRoutines { session, .. }] if session == new));
+        answer_routines(&mut window, new, Ok(vec![routine("p", "", RoutineKind::Procedure)]));
+        assert!(window.shows("Procedures"));
+    }
+
+    #[test]
+    fn the_filter_finds_routines() {
+        let mut window = window_with_routines();
+        window.app.tree_filter = "add".into();
+        window.wait();
+        assert!(window.shows("add_order") && window.shows("Procedures"));
+        assert!(!window.shows("Functions") && !window.shows("orders") && !window.shows("total"));
+        window.app.tree_filter = "nothing like it".into();
+        window.wait();
+        assert!(!window.shows("public"));
+    }
+
+    #[test]
+    fn a_click_on_a_routine_opens_its_script() {
+        let mut window = window_with_routines();
+        window.click_at(window.place("Functions").center());
+        window.click_at(window.place("(a text, b text)").center());
+        window.click_at(window.place("(a text, b text)").center());
+        let asked = scripts(&mut window);
+        let wanted = routine("total", "a text, b text", RoutineKind::Function);
+        assert_eq!(asked.len(), 1, "a second click does not ask again");
+        assert_eq!(asked[0].1, ScriptOf::Routine(wanted));
+
+        // The user goes on to another connection meanwhile.
+        let own = window.app.current.clone().unwrap();
+        let other = crate::config::Connection {
+            name: "Other".into(),
+            ..Default::default()
+        };
+        window.app.connections.push(other.clone());
+        window.app.select_connection(&other.id);
+        answer_script(&mut window, asked[0].0, Ok("CREATE FUNCTION total"));
+        window.wait();
+        let tab = window.app.active_tab().unwrap();
+        assert_eq!((tab.title.as_str(), &tab.kind), ("total", &TabKind::Query));
+        assert_eq!((&tab.connection, tab.database.as_str()), (&own, "db"));
+        assert_eq!(tab.editor.text, "CREATE FUNCTION total");
+        assert!(!tab.is_running());
+        assert!(scripts(&mut window).is_empty());
+    }
+
+    #[test]
+    fn scripts_are_copied_from_the_menu_in_any_order() {
+        let mut window = window();
+
+        for (object, engine, items) in [
+            ("totals", Engine::Postgres, 2),
+            ("orders", Engine::MySql, 2),
+            ("users", Engine::SqlServer, 0),
+        ] {
+            window.app.connections[0].engine = engine;
+            window.menu_at(window.place(object).center());
+            let shown = window
+                .texts
+                .iter()
+                .filter(|(t, _)| t.ends_with("CREATE script"))
+                .count();
+            assert_eq!(shown, items, "{object}");
+
+            if items > 0 {
+                window.click_at(window.place("Copy CREATE script").center());
+            } else {
+                window.press(crate::ui::test_window::NONE, egui::Key::Escape);
+            }
+        }
+
+        let asked = scripts(&mut window);
+        assert_eq!(asked[0].1, ScriptOf::View("totals".into()));
+        assert_eq!(asked[1].1, ScriptOf::Table("orders".into()));
+        let tabs = window.app.tabs.len();
+
+        answer_script(&mut window, asked[1].0, Ok("CREATE TABLE orders"));
+        assert_eq!(window.app.to_copy.as_deref(), Some("CREATE TABLE orders"));
+        assert_eq!(window.app.toasts.last(), Some("Copied the CREATE script of orders"));
+        window.wait();
+        assert_eq!(window.copied.as_deref(), Some("CREATE TABLE orders"));
+        assert_eq!(window.app.to_copy, None, "it is copied once");
+        answer_script(&mut window, asked[0].0, Err("Your user may not read this definition."));
+        assert_eq!(
+            window.app.toasts.last(),
+            Some("No CREATE script of totals: Your user may not read this definition.")
+        );
+        assert_eq!(window.app.to_copy, None);
+        assert_eq!(window.app.tabs.len(), tabs);
+    }
+
+    #[test]
+    fn a_slow_script_and_a_closed_connection_are_told() {
+        let mut window = window();
+        window
+            .app
+            .request_script("public", ScriptOf::View("totals".into()), false);
+        window.wait();
+        assert_eq!(window.app.toasts.last(), None);
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        window.wait();
+        assert_eq!(window.app.toasts.last(), Some("Reading the script…"));
+
+        let asked = scripts(&mut window);
+        let connection = window.app.current.clone().unwrap();
+        window.app.forget_sessions(&connection);
+        assert_eq!(
+            window.app.toasts.last(),
+            Some("The connection was closed before the script arrived")
+        );
+        answer_script(&mut window, asked[0].0, Ok("CREATE VIEW totals"));
+        assert_eq!(window.app.to_copy, None);
     }
 
     fn session(window: &Window) -> SessionId {

@@ -37,7 +37,8 @@ When a new version is out, a button appears at the top of the window. Press it t
 
 ## What it does
 
-- **Browse** databases, schemas, tables, views, columns, indexes and foreign keys. Sort and filter a table from its header and cells, and go from a foreign key to the row it points to.
+- **Browse** databases, schemas, tables, views, columns, indexes, foreign keys, procedures and functions. Sort and filter a table from its header and cells, and go from a foreign key to the row it points to.
+- **See how it was made.** Copy or open the `CREATE` script of a view, procedure or function, and of a table in MySQL.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
 - **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
@@ -70,6 +71,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Updates** are checked once a day by asking GitHub, and nothing else is sent. DBFinch installs one only when you say so, and only if it is signed with the DBFinch key. Turn the check off in **Settings**.
 - **Encryption** is on and certificates are checked by default. You can add your own CA certificate under **Advanced**.
 - **Recovery hint**, also under **Advanced**, is a note to yourself, such as how to start a tunnel. DBFinch shows it when the server can't be reached.
+- **MySQL procedures and functions** contain `;`, so **Ctrl+Enter** runs only a part of one. Run its script with **Ctrl+Shift+Enter**.
 - **Manual** mode gives you **Commit** and **Rollback** buttons. If a SQL Server query can't be confirmed as stopped, DBFinch may drop the connection, which rolls back the open transaction.
 
 <details>
