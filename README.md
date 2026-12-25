@@ -39,6 +39,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 
 - **Browse** databases, schemas, tables, views and columns. Sort and filter a table from its header and cells.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
+- **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
 - **Export every row** of a query to a CSV file of any size, with progress and Cancel.
 - **Copy or save** results as CSV, or copy them as TSV, JSON or `INSERT` statements.
@@ -57,6 +58,8 @@ When a new version is out, a button appears at the top of the window. Press it t
 | Ctrl+/ | Comment or uncomment |
 | Ctrl+F | Find in the tab (F3: next match) |
 | Ctrl+R | Find and replace |
+| Ctrl+O | Open `.sql` files |
+| Ctrl+S | Save the tab to its file (with Shift: as another file) |
 | Ctrl+H | Query history |
 | F1 | All shortcuts |
 

@@ -195,6 +195,8 @@ pub struct EditorState {
     reveal: bool,
     /// Whether the number of undo steps was adjusted to the size of the text.
     undo_ready: bool,
+    /// The text was replaced from outside since the last frame.
+    replaced: bool,
 }
 
 /// Every undo step is a copy of the text, so a large one gets fewer than egui's 100.
@@ -213,6 +215,7 @@ impl EditorState {
             found: None,
             reveal: false,
             undo_ready: false,
+            replaced: false,
         }
     }
 
@@ -437,7 +440,10 @@ pub fn show(
         changed |= accept_completion(ui.ctx(), id, state, index);
     }
 
-    EditorOutput { run, changed }
+    EditorOutput {
+        run,
+        changed: changed | std::mem::take(&mut state.replaced),
+    }
 }
 
 fn limit_undo(ctx: &egui::Context, id: egui::Id, state: &mut EditorState) {
@@ -1140,6 +1146,7 @@ pub fn replace_text(ctx: &egui::Context, id: egui::Id, state: &mut EditorState, 
     state.completion = None;
     // Its line may have moved.
     state.error_line = None;
+    state.replaced = true;
 }
 
 fn draw_completion(

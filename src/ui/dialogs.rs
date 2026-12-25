@@ -9,7 +9,7 @@ use crate::config::ThemeChoice;
 use crate::update::{self, State as UpdateState};
 use crate::worker::TxAction;
 
-use super::app::App;
+use super::app::{Answered, App};
 use super::connections::{self, ConnectionForm, FormResult};
 use super::widgets;
 use crate::theme;
@@ -31,12 +31,27 @@ pub enum Dialog {
     StopExport {
         tab: u64,
     },
+    /// Closing a tab with text that is not in its file.
+    UnsavedFile {
+        tab: u64,
+    },
+    /// Saving stopped: another program changed the file.
+    FileChanged {
+        tab: u64,
+        /// The fingerprint it has now.
+        disk: String,
+    },
     RenameTab {
         tab: u64,
         title: String,
         focus: bool,
     },
     Quit,
+    /// The window closes, but the text of these tabs could not be stored.
+    TextNotStored {
+        tabs: Vec<String>,
+        error: String,
+    },
     /// The window closes by itself once the files are written.
     FinishingSaves,
     /// Something the user must not miss.
@@ -109,6 +124,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+F", "Find in the tab"),
             ("Ctrl+R", "Find and replace"),
             ("F3", "Next match (with Shift: previous)"),
+            ("Ctrl+O", "Open .sql files"),
+            ("Ctrl+S", "Save the tab to its file"),
+            ("Ctrl+Shift+S", "Save the tab as another file"),
             ("Ctrl+H", "Query history"),
         ],
     ),
@@ -172,11 +190,14 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let stays_open = match dialog {
         Dialog::Quit => !app.allow_close,
         Dialog::FinishingSaves => !app.saves.is_empty(),
+        Dialog::TextNotStored { .. } => !app.lose_text,
         _ => false,
     };
 
     if !keep && stays_open {
         app.updater.restart.store(false, Ordering::Relaxed);
+        app.allow_close = false;
+        app.lose_text = false;
     }
 
     if keep {
@@ -207,6 +228,31 @@ fn answer(ui: &mut Ui, palette: &theme::Palette, label: &str, danger: bool) -> O
             Some(true)
         } else {
             cancel.clicked().then_some(false)
+        }
+    })
+    .inner
+}
+
+enum Answer {
+    First,
+    Second,
+    Cancel,
+}
+
+/// Like `answer`, for a question with two ways to go on. The first is the safe one.
+fn three_answers(ui: &mut Ui, palette: &theme::Palette, first: &str, second: &str) -> Option<Answer> {
+    ui.add_space(8.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let first = widgets::primary_button(ui, palette, first).clicked();
+        let second = widgets::secondary_button(ui, second).clicked();
+        let cancel = widgets::secondary_button(ui, "Cancel").clicked();
+
+        if first {
+            Some(Answer::First)
+        } else if second {
+            Some(Answer::Second)
+        } else {
+            cancel.then_some(Answer::Cancel)
         }
     })
     .inner
@@ -253,7 +299,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             match answer(ui, &palette, "Discard and close", true) {
                 Some(true) => {
                     if let Some(index) = app.tab_index(*tab) {
-                        app.close_tab(index, true);
+                        app.close_tab(index, Answered::Edits);
                     }
                 }
                 Some(false) => {}
@@ -395,10 +441,88 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             match answer(ui, &palette, "Close without it", true) {
                 Some(true) => {
                     // Closing still asks about other unsaved work.
-                    app.saves.clear();
+                    app.abandon_saves();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::TextNotStored { tabs, error } => {
+            ui.set_width(440.0);
+            title(ui, "Your text could not be stored");
+            ui.label(format!(
+                "DBFinch keeps the text of your tabs for the next start, but it could not write it now. If you quit, \
+                 the text of these tabs is lost: {}",
+                tabs.join(", ")
+            ));
+            widgets::muted(ui, &palette, error.as_str());
+
+            match answer(ui, &palette, "Quit and lose this text", true) {
+                Some(true) => {
+                    app.allow_close = true;
+                    app.lose_text = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::UnsavedFile { tab } => {
+            let tab = *tab;
+            let Some(index) = app.tab_index(tab) else {
+                return Outcome::Close;
+            };
+
+            // A save that was running has ended while the question was open.
+            if app.tabs[index].saving.is_none() {
+                match &app.tabs[index].file {
+                    Some(file) if file.unsaved => {}
+                    Some(_) => {
+                        app.close_tab(index, Answered::File);
+                        return Outcome::Close;
+                    }
+                    // It failed, and the tab never had a file: the only copy is here.
+                    None => return Outcome::Close,
+                }
+            }
+
+            ui.set_width(440.0);
+            title(ui, "Save your changes?");
+            ui.label(format!(
+                "The changes in {} are not in the file yet.",
+                app.tabs[index].title
+            ));
+
+            match three_answers(ui, &palette, "Save", "Don't save") {
+                Some(Answer::First) => app.save_and_close(tab),
+                Some(Answer::Second) => app.close_tab(index, Answered::File),
+                Some(Answer::Cancel) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
+        Dialog::FileChanged { tab, disk } => {
+            let Some(index) = app.tab_index(*tab) else {
+                return Outcome::Close;
+            };
+            ui.set_width(440.0);
+            title(ui, "The file has changed");
+            ui.label(format!(
+                "Another program changed {} since you opened or saved it here. If you overwrite it, those changes are \
+                 lost.",
+                app.tabs[index].title
+            ));
+
+            match three_answers(ui, &palette, "Save as…", "Overwrite") {
+                Some(Answer::First) => super::ask_and_save(app, *tab),
+                Some(Answer::Second) => app.overwrite_file(*tab, disk),
+                Some(Answer::Cancel) => {}
                 None => return Outcome::Keep,
             }
 

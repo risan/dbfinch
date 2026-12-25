@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sqlfile::Format;
+
 pub const APP_NAME: &str = "DBFinch";
 pub const APP_ID: &str = "dbfinch";
 pub(crate) const LEGACY_APP_IDS: [&str; 2] = ["sqldesk", "jb-db-browser"];
@@ -305,6 +307,28 @@ pub struct SavedTab {
     pub sql: String,
     pub connection: Option<String>,
     pub database: Option<String>,
+    /// Last, as TOML wants it. A file entry that this version does not
+    /// understand must not cost the text, or the other tabs.
+    #[serde(deserialize_with = "or_none")]
+    pub file: Option<SavedFile>,
+}
+
+/// The `.sql` file of a tab.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: String,
+    /// The fingerprint that the file should have.
+    pub disk: String,
+    /// The text of the tab is not in the file.
+    pub unsaved: bool,
+    /// The user was not told yet that saving changes the encoding.
+    #[serde(default)]
+    pub from_ansi: bool,
+    pub format: Format,
+}
+
+fn or_none<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(toml::Value::deserialize(from)?.try_into().ok())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

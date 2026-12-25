@@ -14,6 +14,7 @@ use crate::guard;
 use crate::history::History;
 use crate::result::{BYTE_BUDGET, Capped, ColKind, ResultTable};
 use crate::secrets;
+use crate::sqlfile;
 use crate::sqltext;
 use crate::theme::Palette;
 use crate::update::Updater;
@@ -21,6 +22,7 @@ use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHand
 
 use super::dialogs::Dialog;
 use super::editor::{CompletionSource, EditorState, RunRequest};
+use super::files::{Looking, Opening, Saving, TabFile};
 use super::find_bar::FindBar;
 use super::grid::{GridState, TableEdit};
 use super::widgets::Toasts;
@@ -169,6 +171,9 @@ pub struct Tab {
     pub shown_value: (String, String),
     pub close_after_transaction: bool,
     pub close_after_export: bool,
+    /// The `.sql` file of a query tab.
+    pub file: Option<TabFile>,
+    pub saving: Option<Saving>,
 }
 
 impl Tab {
@@ -362,8 +367,27 @@ pub struct TestState {
 /// A CSV file that is being written.
 pub struct Save {
     pub file: String,
-    pub rows: usize,
-    pub result: Receiver<csv_file::Saved>,
+    pub kind: SaveKind,
+}
+
+pub enum SaveKind {
+    Csv {
+        rows: usize,
+        result: Receiver<csv_file::Saved>,
+    },
+    /// The text of a tab, to its `.sql` file.
+    Tab { id: u64, result: Receiver<sqlfile::Saved> },
+}
+
+/// What the user was asked already about a tab that closes. Each answer covers
+/// the questions before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answered {
+    Nothing,
+    /// Drop the changed rows.
+    Edits,
+    /// Drop the text that is not in the file.
+    File,
 }
 
 pub struct App {
@@ -399,6 +423,10 @@ pub struct App {
     /// tabs and in table tabs.
     pub results_height: [Option<f32>; 2],
     pub results_limited: [bool; 2],
+    pub opening: Vec<Opening>,
+    pub looking: Looking,
+    /// The user quits although some text cannot be stored.
+    pub lose_text: bool,
     pub repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -458,6 +486,9 @@ impl App {
             find: FindBar::default(),
             results_height: [None; 2],
             results_limited: [false; 2],
+            opening: Vec::new(),
+            looking: Looking::default(),
+            lose_text: false,
             repaint,
         };
 
@@ -466,6 +497,7 @@ impl App {
 
         // Tabs first, so opening the last connection does not add an empty tab.
         app.restore_tabs();
+        app.look_at_files();
         let restored = app
             .active_tab()
             .and_then(|t| app.connection(&t.connection))
@@ -894,22 +926,22 @@ impl App {
         self.active
     }
 
-    pub fn close_tab(&mut self, index: usize, force: bool) {
+    pub fn close_tab(&mut self, index: usize, answered: Answered) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
 
-        if tab.exporting().is_some() && !force {
+        if tab.exporting().is_some() {
             self.dialogs.push(Dialog::StopExport { tab: tab.id });
             return;
         }
 
-        if tab.in_transaction && !force {
+        if tab.in_transaction {
             self.dialogs.push(Dialog::CloseTab { tab: tab.id });
             return;
         }
 
-        if tab.pending_edits() > 0 && !force {
+        if tab.pending_edits() > 0 && answered < Answered::Edits {
             self.dialogs.push(Dialog::DiscardEdits {
                 tab: tab.id,
                 count: tab.pending_edits(),
@@ -917,14 +949,12 @@ impl App {
             return;
         }
 
-        let tab = self.tabs.remove(index);
-
-        if let Some(session) = tab.session {
-            self.worker.send(Command::Close { session });
+        if answered < Answered::File && self.waits_or_asks(index) {
+            return;
         }
 
-        self.apply_runs.retain(|_, id| *id != tab.id);
-        self.value_requests.retain(|_, (id, _, _)| *id != tab.id);
+        let tab = self.tabs.remove(index);
+        self.release_tab(&tab);
 
         if index < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -933,6 +963,16 @@ impl App {
         // The tree follows the tab that is shown now.
         self.activate(self.active);
         self.save_state();
+    }
+
+    /// Lets go of what a removed tab had.
+    pub(super) fn release_tab(&mut self, tab: &Tab) {
+        if let Some(session) = tab.session {
+            self.worker.send(Command::Close { session });
+        }
+
+        self.apply_runs.retain(|_, id| *id != tab.id);
+        self.value_requests.retain(|_, (id, _, _)| *id != tab.id);
     }
 
     /// Stops the export of a tab, then closes the tab. The file must be gone
@@ -946,7 +986,7 @@ impl App {
             self.tabs[index].close_after_export = true;
             self.cancel_tab(index);
         } else {
-            self.close_tab(index, false);
+            self.close_tab(index, Answered::Nothing);
         }
     }
 
@@ -956,12 +996,13 @@ impl App {
             .tabs
             .iter()
             .filter(|t| t.id != id && !t.in_transaction && !t.is_running() && t.pending_edits() == 0)
+            .filter(|t| t.saving.is_none() && !t.has_unsaved_file())
             .map(|t| t.id)
             .collect();
 
         for other in others {
             if let Some(index) = self.tab_index(other) {
-                self.close_tab(index, true);
+                self.close_tab(index, Answered::Nothing);
             }
         }
 
@@ -1463,7 +1504,7 @@ impl App {
         }
 
         if std::mem::take(&mut self.tabs[index].close_after_export) {
-            self.close_tab(index, false);
+            self.close_tab(index, Answered::Nothing);
         }
     }
 
@@ -1563,7 +1604,7 @@ impl App {
             tab.messages.push("Cancelled before the connection opened.".into());
 
             if std::mem::take(&mut tab.close_after_export) {
-                self.close_tab(index, false);
+                self.close_tab(index, Answered::Nothing);
             }
         } else if tab.is_running()
             && let Some(session) = tab.session
@@ -1775,7 +1816,7 @@ impl App {
         self.tabs.iter_mut().find(|t| t.session == Some(session))
     }
 
-    fn handle_event(&mut self, event: Event) {
+    pub(super) fn handle_event(&mut self, event: Event) {
         match event {
             Event::TestResult { request_id, result } => {
                 if let Some(test) = self.tests.get_mut(&request_id) {
@@ -1847,7 +1888,11 @@ impl App {
                     tab.in_transaction = in_transaction;
 
                     match result {
-                        Ok(()) if tab.close_after_transaction => close = Some(index),
+                        Ok(()) if tab.close_after_transaction => {
+                            // Not again after a later commit, if a question keeps the tab.
+                            tab.close_after_transaction = false;
+                            close = Some(index);
+                        }
                         Ok(()) => {}
                         Err(error) => {
                             tab.close_after_transaction = false;
@@ -1857,7 +1902,7 @@ impl App {
                 }
 
                 if let Some(index) = close {
-                    self.close_tab(index, true);
+                    self.close_tab(index, Answered::Nothing);
                 }
 
                 self.toasts.show(toast);
@@ -2275,7 +2320,12 @@ impl App {
 
     // ----- Saved state -----
 
+    /// Remembers the tabs. Before the window closes, `try_save_state` must work.
     pub fn save_state(&self) {
+        let _ = self.try_save_state();
+    }
+
+    pub(super) fn try_save_state(&self) -> Result<(), String> {
         let state = SavedState {
             tabs: self
                 .tabs
@@ -2286,6 +2336,7 @@ impl App {
                     sql: t.editor.text.clone(),
                     connection: Some(t.connection.clone()).filter(|c| !c.is_empty()),
                     database: Some(t.database.clone()).filter(|d| !d.is_empty()),
+                    file: t.file.as_ref().map(TabFile::to_saved),
                 })
                 .collect(),
             // Counted among the tabs that are saved.
@@ -2296,7 +2347,7 @@ impl App {
                 .filter(|t| t.kind == TabKind::Query)
                 .count(),
         };
-        let _ = config::save_state(&self.dirs, &state);
+        config::save_state(&self.dirs, &state)
     }
 
     fn restore_tabs(&mut self) {
@@ -2314,7 +2365,9 @@ impl App {
                 .filter(|_| !connection.is_empty())
                 .or_else(|| self.connection(&connection).map(|c| c.database.clone()))
                 .unwrap_or_default();
+            let file = saved.file.map(|file| TabFile::restore(file, &saved.sql));
             let mut tab = new_tab(id, saved.title, TabKind::Query, connection, database, saved.sql);
+            tab.file = file;
             tab.editor.focus_next_frame = false;
             self.tabs.push(tab);
         }
@@ -2345,7 +2398,7 @@ pub fn qualified_name(engine: Engine, schema: &str, table: &str) -> String {
     }
 }
 
-fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: String, sql: String) -> Tab {
+pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: String, sql: String) -> Tab {
     Tab {
         id,
         title,
@@ -2382,6 +2435,8 @@ fn new_tab(id: u64, title: String, kind: TabKind, connection: String, database: 
         shown_value: Default::default(),
         close_after_transaction: false,
         close_after_export: false,
+        file: None,
+        saving: None,
     }
 }
 
@@ -2582,7 +2637,7 @@ pub(super) mod tests {
         assert_eq!((tab.pending_edits(), &tab.view_sql), (1, &sql));
 
         // Closing asks first.
-        app.close_tab(0, false);
+        app.close_tab(0, Answered::Nothing);
         assert_eq!(app.tabs.len(), 1);
         assert!(matches!(app.dialogs.pop(), Some(Dialog::DiscardEdits { count: 1, .. })));
 
@@ -2620,9 +2675,9 @@ pub(super) mod tests {
         app.save_state();
         assert_eq!(config::load_state(&app.dirs).active_tab, 1);
 
-        app.close_tab(0, false);
+        app.close_tab(0, Answered::Nothing);
         assert_eq!(app.active_tab().unwrap().editor.text, "SELECT 2");
-        app.close_tab(0, false);
+        app.close_tab(0, Answered::Nothing);
         app.new_query_tab(String::new());
         let titles: Vec<&str> = app.tabs.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["query 2", "query 1"]);
@@ -2712,8 +2767,7 @@ pub(super) mod tests {
             let (finish, result) = std::sync::mpsc::channel();
             app.saves.push(Save {
                 file: "users.csv".into(),
-                rows: 1,
-                result,
+                kind: SaveKind::Csv { rows: 1, result },
             });
             finish
         };
@@ -3200,7 +3254,7 @@ pub(super) mod tests {
         let (session, run_id, ..) = sent_export(&mut commands).unwrap();
         assert!(app.has_unsaved_work(), "quitting asks too");
 
-        app.close_tab(app.active, false);
+        app.close_tab(app.active, Answered::Nothing);
         assert!(matches!(app.dialogs.pop(), Some(Dialog::StopExport { tab }) if tab == tab_id));
         // The user looks at another tab before answering.
         app.activate(0);
@@ -3267,6 +3321,7 @@ pub(super) mod tests {
                 sql: "SELECT 1".into(),
                 connection: Some(connection.id.clone()),
                 database: Some(database.into()),
+                file: None,
             })
             .collect();
         config::save_state(&dirs, &SavedState { tabs, active_tab: 1 }).unwrap();
