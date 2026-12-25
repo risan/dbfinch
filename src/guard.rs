@@ -181,7 +181,8 @@ const ACTS_WHILE_PLANNING: &[&str] = &[
 
 /// The functions that belong to MySQL whichever way they are written. Both
 /// lists come from asking MySQL 8.4 and 9.5 for each word they know: for one of
-/// these they do not answer that the function does not exist.
+/// these they do not answer that the function does not exist. Functions that only
+/// 9.x has, such as `vector_dim`, are not here: on 8.4 they can be the user's.
 #[rustfmt::skip]
 pub const MYSQL_FUNCTIONS: &[&str] = &[
     "abs", "acos", "addtime", "aes_decrypt", "aes_encrypt", "any_value", "asin", "atan", "atan2", "benchmark",
@@ -194,54 +195,62 @@ pub const MYSQL_FUNCTIONS: &[&str] = &[
     "inet_ntoa", "instr", "is_free_lock", "is_ipv4", "is_ipv4_compat", "is_ipv4_mapped", "is_ipv6",
     "is_used_lock", "is_uuid", "isnull", "json_array", "json_array_append", "json_array_insert",
     "json_contains", "json_contains_path", "json_depth", "json_extract", "json_insert", "json_keys",
-    "json_length", "json_merge", "json_object", "json_overlaps", "json_pretty", "json_quote", "json_remove",
-    "json_replace", "json_schema_valid", "json_schema_validation_report", "json_search", "json_set",
-    "json_storage_free", "json_storage_size", "json_type", "json_unquote", "json_valid", "last_day",
-    "last_insert_id", "lcase", "least", "length", "ln", "load_file", "locate", "log", "log10", "log2",
-    "lower", "lpad", "ltrim", "make_set", "makedate", "maketime", "master_pos_wait", "mbrcontains",
-    "mbrcoveredby", "mbrcovers", "mbrdisjoint", "mbrequals", "mbrintersects", "mbroverlaps", "mbrtouches",
-    "mbrwithin", "md5", "monthname", "name_const", "nullif", "oct", "octet_length", "ord", "period_add",
-    "period_diff", "pi", "pow", "power", "ps_current_thread_id", "ps_thread_id", "quote", "radians", "rand",
-    "random_bytes", "regexp_instr", "regexp_like", "regexp_replace", "regexp_substr", "release_all_locks",
-    "release_lock", "reverse", "roles_graphml", "round", "rpad", "rtrim", "sec_to_time", "sha1", "sha2",
-    "sign", "sin", "sleep", "soundex", "source_pos_wait", "space", "sqrt", "st_area", "st_asbinary",
-    "st_asgeojson", "st_astext", "st_buffer", "st_buffer_strategy", "st_centroid", "st_contains",
-    "st_convexhull", "st_crosses", "st_difference", "st_dimension", "st_disjoint", "st_distance",
-    "st_distance_sphere", "st_endpoint", "st_envelope", "st_equals", "st_exteriorring", "st_frechetdistance",
-    "st_geohash", "st_geomcollfromtext", "st_geomcollfromwkb", "st_geometryn", "st_geometrytype",
-    "st_geomfromgeojson", "st_geomfromtext", "st_geomfromwkb", "st_hausdorffdistance", "st_interiorringn",
-    "st_intersection", "st_intersects", "st_isclosed", "st_isempty", "st_issimple", "st_isvalid",
-    "st_latfromgeohash", "st_latitude", "st_length", "st_linefromtext", "st_linefromwkb",
-    "st_lineinterpolatepoint", "st_lineinterpolatepoints", "st_longfromgeohash", "st_longitude",
-    "st_makeenvelope", "st_mlinefromtext", "st_mlinefromwkb", "st_mpointfromtext", "st_mpointfromwkb",
-    "st_mpolyfromtext", "st_mpolyfromwkb", "st_numgeometries", "st_numinteriorrings", "st_numpoints",
-    "st_overlaps", "st_pointatdistance", "st_pointfromgeohash", "st_pointfromtext", "st_pointfromwkb",
-    "st_pointn", "st_polyfromtext", "st_polyfromwkb", "st_simplify", "st_srid", "st_startpoint", "st_swapxy",
-    "st_symdifference", "st_touches", "st_transform", "st_union", "st_validate", "st_within", "st_x", "st_y",
-    "statement_digest", "statement_digest_text", "str_to_date", "strcmp", "substring_index", "subtime", "tan",
-    "time_format", "time_to_sec", "timediff", "to_base64", "to_days", "to_seconds", "ucase", "uncompress",
-    "uncompressed_length", "unhex", "unix_timestamp", "updatexml", "upper", "uuid", "uuid_short",
-    "uuid_to_bin", "validate_password_strength", "version", "wait_for_executed_gtid_set", "weekday",
-    "weekofyear", "yearweek",
+    "json_length", "json_merge", "json_merge_patch", "json_merge_preserve", "json_object", "json_overlaps",
+    "json_pretty", "json_quote", "json_remove", "json_replace", "json_schema_valid",
+    "json_schema_validation_report", "json_search", "json_set", "json_storage_free", "json_storage_size",
+    "json_type", "json_unquote", "json_valid", "last_day", "last_insert_id", "lcase", "least", "length", "ln",
+    "load_file", "locate", "log", "log10", "log2", "lower", "lpad", "ltrim", "make_set", "makedate",
+    "maketime", "master_pos_wait", "mbrcontains", "mbrcoveredby", "mbrcovers", "mbrdisjoint", "mbrequals",
+    "mbrintersects", "mbroverlaps", "mbrtouches", "mbrwithin", "md5", "monthname", "name_const", "nullif",
+    "oct", "octet_length", "ord", "period_add", "period_diff", "pi", "pow", "power", "ps_current_thread_id",
+    "ps_thread_id", "quote", "radians", "rand", "random_bytes", "regexp_instr", "regexp_like",
+    "regexp_replace", "regexp_substr", "release_all_locks", "release_lock", "reverse", "roles_graphml",
+    "round", "rpad", "rtrim", "sec_to_time", "sha", "sha1", "sha2", "sign", "sin", "sleep", "soundex",
+    "source_pos_wait", "space", "sqrt", "st_area", "st_asbinary", "st_asgeojson", "st_astext", "st_aswkb",
+    "st_aswkt", "st_buffer", "st_buffer_strategy", "st_centroid", "st_contains", "st_convexhull",
+    "st_crosses", "st_difference", "st_dimension", "st_disjoint", "st_distance", "st_distance_sphere",
+    "st_endpoint", "st_envelope", "st_equals", "st_exteriorring", "st_frechetdistance", "st_geohash",
+    "st_geomcollfromtext", "st_geomcollfromtxt", "st_geomcollfromwkb", "st_geometrycollectionfromtext",
+    "st_geometrycollectionfromwkb", "st_geometryfromtext", "st_geometryfromwkb", "st_geometryn",
+    "st_geometrytype", "st_geomfromgeojson", "st_geomfromtext", "st_geomfromwkb", "st_hausdorffdistance",
+    "st_interiorringn", "st_intersection", "st_intersects", "st_isclosed", "st_isempty", "st_issimple",
+    "st_isvalid", "st_latfromgeohash", "st_latitude", "st_length", "st_linefromtext", "st_linefromwkb",
+    "st_lineinterpolatepoint", "st_lineinterpolatepoints", "st_linestringfromtext", "st_linestringfromwkb",
+    "st_longfromgeohash", "st_longitude", "st_makeenvelope", "st_mlinefromtext", "st_mlinefromwkb",
+    "st_mpointfromtext", "st_mpointfromwkb", "st_mpolyfromtext", "st_mpolyfromwkb",
+    "st_multilinestringfromtext", "st_multilinestringfromwkb", "st_multipointfromtext",
+    "st_multipointfromwkb", "st_multipolygonfromtext", "st_multipolygonfromwkb", "st_numgeometries",
+    "st_numinteriorring", "st_numinteriorrings", "st_numpoints", "st_overlaps", "st_pointatdistance",
+    "st_pointfromgeohash", "st_pointfromtext", "st_pointfromwkb", "st_pointn", "st_polyfromtext",
+    "st_polyfromwkb", "st_polygonfromtext", "st_polygonfromwkb", "st_simplify", "st_srid", "st_startpoint",
+    "st_swapxy", "st_symdifference", "st_touches", "st_transform", "st_union", "st_validate", "st_within",
+    "st_x", "st_y", "statement_digest", "statement_digest_text", "str_to_date", "strcmp", "substring_index",
+    "subtime", "tan", "time_format", "time_to_sec", "timediff", "to_base64", "to_days", "to_seconds", "ucase",
+    "uncompress", "uncompressed_length", "unhex", "unix_timestamp", "updatexml", "upper", "uuid",
+    "uuid_short", "uuid_to_bin", "validate_password_strength", "version", "wait_for_executed_gtid_set",
+    "weekday", "weekofyear", "yearweek",
 ];
 
 /// Other words before a bracket that are no call of a stored function, if they
 /// are not quoted.
 #[rustfmt::skip]
 pub const MYSQL_WORDS: &[&str] = &[
-    "against", "all", "and", "any", "as", "ascii", "between", "bigint", "binary", "bit", "blob", "by", "case",
-    "char", "charset", "coalesce", "collation", "columns", "convert", "cross", "cume_dist", "current_date",
-    "current_time", "current_timestamp", "current_user", "database", "date", "datetime", "day", "dec",
-    "decimal", "default", "dense_rank", "distinct", "distinctrow", "div", "double", "else", "escape",
-    "except", "exists", "first_value", "fixed", "float", "for", "force", "format", "from", "geomcollection",
-    "geometrycollection", "get_format", "grouping", "having", "hour", "if", "ignore", "in", "index", "insert",
-    "int", "integer", "intersect", "interval", "is", "join", "json_table", "json_value", "key", "lag",
-    "last_value", "lateral", "lead", "left", "like", "limit", "linestring", "localtime", "localtimestamp",
-    "match", "mediumint", "microsecond", "minute", "mod", "month", "multilinestring", "multipoint",
-    "multipolygon", "natural", "nchar", "not", "nth_value", "ntile", "numeric", "nvarchar", "of", "offset",
-    "on", "or", "over", "partition", "percent_rank", "point", "polygon", "quarter", "rank", "real", "regexp",
-    "repeat", "replace", "right", "rlike", "row", "row_count", "row_number", "schema", "second", "select",
-    "set", "smallint", "some", "sounds", "straight_join", "text", "then", "time", "timestamp", "timestampadd",
+    "against", "all", "and", "any", "as", "ascii", "avg", "between", "bigint", "binary", "bit", "blob", "by",
+    "case", "char", "character", "charset", "coalesce", "collation", "columns", "convert", "cross",
+    "cume_dist", "current_date", "current_time", "current_timestamp", "current_user", "database", "date",
+    "datetime", "day", "dec", "decimal", "default", "dense_rank", "distinct", "distinctrow", "div", "double",
+    "else", "escape", "except", "exists", "first_value", "fixed", "float", "for", "force", "format", "from",
+    "geomcollection", "geometrycollection", "get_format", "grouping", "having", "high_priority", "hour", "if",
+    "ignore", "in", "index", "insert", "int", "integer", "intersect", "interval", "is", "join", "json_table",
+    "json_value", "key", "lag", "last_value", "lateral", "lead", "left", "like", "limit", "linestring",
+    "localtime", "localtimestamp", "match", "mediumint", "microsecond", "minute", "mod", "month",
+    "multilinestring", "multipoint", "multipolygon", "natural", "nchar", "not", "nth_value", "ntile",
+    "numeric", "nvarchar", "of", "offset", "on", "or", "over", "partition", "percent_rank", "point",
+    "polygon", "quarter", "rank", "real", "regexp", "repeat", "replace", "right", "rlike", "rollup", "row",
+    "row_count", "row_number", "schema", "second", "select", "set", "smallint", "some", "sounds",
+    "sql_big_result", "sql_buffer_result", "sql_calc_found_rows", "sql_no_cache", "sql_small_result",
+    "sql_tsi_day", "sql_tsi_hour", "sql_tsi_minute", "sql_tsi_month", "sql_tsi_quarter", "sql_tsi_second",
+    "sql_tsi_week", "sql_tsi_year", "straight_join", "text", "then", "time", "timestamp", "timestampadd",
     "timestampdiff", "tinyint", "truncate", "union", "use", "user", "using", "utc_date", "utc_time",
     "utc_timestamp", "value", "values", "varbinary", "varchar", "week", "weight_string", "when", "where",
     "with", "xor", "year",
@@ -448,6 +457,14 @@ fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
         return Err("A plan is not possible with executable comments (/*! … */).".into());
     }
 
+    // After these characters, only one of the parser and the server takes `--` for
+    // a comment.
+    let unclear = |c: char| !matches!(c, ' ' | '\t' | '\r' | '\n') && (c.is_whitespace() || c.is_control());
+
+    if sql.split("--").skip(1).any(|rest| rest.starts_with(unclear)) {
+        return Err("Put a normal space after --. What is there now can be read in two ways.".into());
+    }
+
     for (index, token) in tokens.iter().enumerate() {
         // With ANSI_QUOTES, a name can be in double quotes too.
         let name = match token {
@@ -524,11 +541,17 @@ fn check_calls_mysql(tokens: &[Token]) -> Result<(), String> {
 
         // A list of columns: `INSERT INTO t (a)`, `(SELECT 1) AS t (a)`.
         let previous = before(start).map(|i| &tokens[i]);
-        let names_a_table = previous.is_some_and(|token| {
-            *token == Token::RParen
-                || bare_word(token)
-                    .is_some_and(|word| matches!(word.as_str(), "INTO" | "INSERT" | "REPLACE" | "IGNORE" | "AS"))
-        });
+        let mut words = (0..start).rev().filter(|&i| !matches!(tokens[i], Token::Whitespace(_)));
+        let mut word = || words.next().and_then(|i| bare_word(&tokens[i])).unwrap_or_default();
+        // Not after SELECT, which can have a priority too.
+        let has_priority = matches!(word().as_str(), "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED")
+            && matches!(word().as_str(), "INSERT" | "REPLACE");
+        let names_a_table = has_priority
+            || previous.is_some_and(|token| {
+                *token == Token::RParen
+                    || bare_word(token)
+                        .is_some_and(|word| matches!(word.as_str(), "INTO" | "INSERT" | "REPLACE" | "IGNORE" | "AS"))
+            });
 
         // `WITH t (a) AS (`
         let names_a_query = || {
@@ -545,8 +568,8 @@ fn check_calls_mysql(tokens: &[Token]) -> Result<(), String> {
             format!("Remove the space after {name}. With it, MySQL can take {name} for a stored function.")
         } else {
             format!(
-                "A plan is not possible with {name}(…), because it is not one of MySQL's own functions. \
-                 MySQL can run it while it plans."
+                "A plan is not possible with {name}(…), because DBFinch does not know it as one of \
+                 MySQL's own functions. MySQL can run others while it plans."
             )
         });
     }
@@ -1401,6 +1424,10 @@ mod tests {
             "WITH c (a) AS (SELECT h()) SELECT a FROM c",
             "SELECT HIGH_PRIORITY h()",
             "SELECT asynchronous_connection_failover_reset()",
+            "SELECT LOW_PRIORITY h()",
+            "SELECT 3--\u{a0} FROM t, (SELECT 1 AS `\u{a0}`) n WHERE id IN (h(), 2)\nLIMIT 5",
+            "SELECT 1 --\u{1} '\n, h() -- '",
+            "SELECT 1 --\u{b} '\n, h() -- '",
         ] {
             assert!(plan(Engine::MySql, sql).is_err(), "{sql}");
         }
@@ -1409,6 +1436,9 @@ mod tests {
             "SELECT UPPER(a), upper (a), `upper`(a), COUNT(*), NOW(), IF(a, 1, 2), LEFT(a, 2) FROM t",
             "SELECT a FROM t WHERE a IN (1, 2) AND (b = 1 OR (c = 2)) AND EXISTS (SELECT 1)",
             "SELECT CAST(a AS DECIMAL(10, 2)), CAST(a AS CHAR (3)), CONVERT(a, CHAR(3)) FROM t",
+            "SELECT AVG(a), avg (a), SHA(b), JSON_MERGE_PATCH(b, c), ST_AsWKT(d), CAST(b AS CHARACTER(3)) FROM t",
+            "SELECT SQL_NO_CACHE (a) FROM t -- a note\nWHERE b = '--x' --\tanother",
+            "INSERT LOW_PRIORITY h (id) VALUES (1)",
             "INSERT INTO h (id) VALUES (1), (2)",
             "INSERT INTO d . `h` (id) VALUES (1)",
             "INSERT IGNORE INTO h (id) VALUES (1) ON DUPLICATE KEY UPDATE id = VALUES(id)",

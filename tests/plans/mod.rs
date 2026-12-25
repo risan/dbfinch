@@ -727,6 +727,22 @@ async fn functions_of_mysql(client: &mut DbClient) {
         MYSQL.check(client, "3-0-2", sql).await;
     }
 
+    // The server reads the last byte of the letter and the quote as one letter.
+    let hidden = "SELECT 1 AS `中`, 2 AS `, id FROM plan_rows WHERE id IN (plan_variable(), 2) -- `";
+    assert_eq!(check_plan(Engine::MySql, hidden, false), Ok(()));
+    run(client, "SET character_set_client = gbk").await;
+    let error = explain(client, hidden).await.unwrap_err();
+    run(client, "SET character_set_client = utf8mb4").await;
+    assert!(
+        error.message.contains("character_set_client is gbk"),
+        "{}",
+        error.message
+    );
+    explain(client, "SELECT * FROM plan_rows WHERE note = '中'")
+        .await
+        .unwrap();
+    assert_eq!(scalar(client, "SELECT @plan").await, None);
+
     explain(client, "SELECT * FROM plan_rows WHERE note = 'a\\'b'")
         .await
         .unwrap();

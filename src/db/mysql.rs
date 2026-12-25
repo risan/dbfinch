@@ -592,6 +592,20 @@ impl Conn {
             }
         }
 
+        // The server takes the bytes for other letters then, and a quote for a part
+        // of one.
+        if !sql.is_ascii() {
+            let charset = settle(self.setting("character_set_client"), cancel).await?;
+            let charset = charset.unwrap_or_default();
+
+            if !charset.starts_with("utf8") {
+                return Err(DbError::new(format!(
+                    "A plan is not possible with letters outside ASCII while character_set_client is {charset}. \
+                     DBFinch sends UTF-8."
+                )));
+            }
+        }
+
         // The server refuses the plan of a write in a read-only transaction.
         let (scope, mut undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));
         self.open_scope(&scope, cancel).await?;
