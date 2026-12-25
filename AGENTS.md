@@ -37,7 +37,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 | Opening and saving `.sql` files | `src/sqlfile.rs`, `src/ui/files.rs` |
 | Schema browsing, results, and table edits | `src/ui/tree.rs`, `src/ui/grid.rs`, `src/result.rs`, `src/export.rs`, `src/csv_file.rs`, `src/editsql.rs` |
 | Indexes, foreign keys and the jump to a row | `table_detail` in `src/db/`, `src/ui/tree.rs`, `open_table_where` in `src/ui/app.rs`, `tests/schema` |
-| Procedures, functions and `CREATE` scripts | `list_routines` and `create_script` in `src/db/`, `src/ui/tree.rs`, `request_script` in `src/ui/app.rs`, `tests/schema` |
+| Procedures, functions and `CREATE` scripts | `list_routines` and `create_script` in `src/db/`, `src/db/script.rs` (tables of SQL Server and PostgreSQL), `src/ui/tree.rs`, `request_script` in `src/ui/app.rs`, `tests/schema` |
 | Saving every row to a file | `CsvOut` in `src/csv_file.rs`, `export` in `src/db/`, `run_export` in `src/worker.rs`, `tests/exports` |
 | SQL Server driver | `vendor/tiberius`, changes listed in its `DBFINCH.md` |
 | Updates | `src/update.rs`, `src/main.rs` (restart) |
@@ -49,6 +49,7 @@ The normal release binary is `target\release\dbfinch.exe`. The Credential Manage
 - Keep row and byte budgets in the streaming path and keep the grid virtualized. Preserve NULL, empty text, and truncated previews as distinct states. SQL text ranges use UTF-8 byte offsets and egui editor cursors use character indices. Exercise non-ASCII text when changing editor or result handling.
 - An export runs a query a second time, so `guard::check_export` must accept it first: one statement that only reads. Each engine undoes what the query may have changed, asks the server and not our own flag whether a transaction is open, and never ends the user's transaction. The file appears only after that cleanup. `tests/exports` checks this on live servers.
 - MySQL queries and edits name a table without its database, so a table tab must be connected to the database that has the table (`show_table` in `src/ui/app.rs`). Otherwise an edit can reach a table of the same name. `tests/schema` checks this.
+- A table script must make the same table. `src/db/script.rs` takes what it writes out of whole catalog rows, names every other value that is not NULL, 0, false or empty in a comment, and refuses a kind of table it cannot write. Handle a setting whose 0 or false is unusual before that. Do not hide a value from the comment unless it means nothing for the new table. `tests/schema/scripts.rs` makes tables again from their scripts and compares the catalog.
 - Read catalog values only in ways that return an error (`read` in `src/db/`). A panic ends the app, and any catalog column can be NULL.
 - Never write over a `.sql` file whose fingerprint is not the one DBFinch last read or wrote, unless the user chose to. Keep file work off the UI thread, and write through `csv_file::replace`, so the old file stays until the new one is complete.
 - Store passwords in Windows Credential Manager. Keep legacy config and credential migration compatible and preserve existing destination data if both old and new settings are present.

@@ -289,9 +289,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                         ObjectKind::View => ScriptOf::View(object.name.clone()),
                     };
 
-                    if engine.is_some_and(|engine| object.is_available(engine)) {
-                        script_items(ui, &schema.name, object, &mut actions);
-                    }
+                    script_items(ui, &schema.name, object, &mut actions);
                 });
 
                 if expanded {
@@ -1191,10 +1189,10 @@ mod tests {
     fn scripts_are_copied_from_the_menu_in_any_order() {
         let mut window = window();
 
-        for (object, engine, items) in [
-            ("totals", Engine::Postgres, 2),
-            ("orders", Engine::MySql, 2),
-            ("users", Engine::SqlServer, 0),
+        for (object, engine) in [
+            ("totals", Engine::Postgres),
+            ("orders", Engine::MySql),
+            ("users", Engine::SqlServer),
         ] {
             window.app.connections[0].engine = engine;
             window.menu_at(window.place(object).center());
@@ -1203,18 +1201,14 @@ mod tests {
                 .iter()
                 .filter(|(t, _)| t.ends_with("CREATE script"))
                 .count();
-            assert_eq!(shown, items, "{object}");
-
-            if items > 0 {
-                window.click_at(window.place("Copy CREATE script").center());
-            } else {
-                window.press(crate::ui::test_window::NONE, egui::Key::Escape);
-            }
+            assert_eq!(shown, 2, "{object}");
+            window.click_at(window.place("Copy CREATE script").center());
         }
 
         let asked = scripts(&mut window);
         assert_eq!(asked[0].1, ScriptOf::View("totals".into()));
         assert_eq!(asked[1].1, ScriptOf::Table("orders".into()));
+        assert_eq!(asked[2].1, ScriptOf::Table("users".into()));
         let tabs = window.app.tabs.len();
 
         answer_script(&mut window, asked[1].0, Ok("CREATE TABLE orders"));

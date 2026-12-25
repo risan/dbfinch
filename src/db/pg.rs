@@ -14,12 +14,13 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{AsyncMessage, Client, Row, SimpleQueryMessage, SimpleQueryStream};
 use tokio_util::sync::CancellationToken;
 
+use super::script::{self, CatalogRow, PostgresTable};
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
-    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
-    connection_number, export_savepoint, is_unreachable_tcp_error, left_out, mentions_transaction_control, settle,
-    statement_label, transaction_verb,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, OBJECT_GONE, ONE_RESULT, ObjectKind, ParamStatement,
+    Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row, connection_number,
+    export_savepoint, is_unreachable_tcp_error, left_out, mentions_transaction_control, settle, statement_label,
+    transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -860,13 +861,19 @@ impl Conn {
     /// the schema of every name, and gives up on a lock after 5 seconds. What
     /// the session had set is back afterwards.
     async fn reading_catalog<T>(&mut self, work: impl AsyncFnOnce(&Client) -> DbResult<T>) -> DbResult<T> {
+        // Values in definitions are written in the style of the session, so that
+        // another session could read another date.
+        //
         // `BEGIN` would join an open transaction, and `ROLLBACK` would end it.
         if self.in_transaction {
             return Err(DbError::new("Commit or roll back the open transaction first."));
         }
 
         let begun = self
-            .simple("BEGIN READ ONLY; SET LOCAL lock_timeout = '5s'; SET LOCAL search_path TO ''")
+            .simple(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout = '5s'; SET LOCAL search_path TO ''; \
+                 SET LOCAL datestyle = 'ISO, YMD'; SET LOCAL intervalstyle = 'postgres'; SET LOCAL extra_float_digits = 1",
+            )
             .await;
         let outcome = match begun {
             Ok(()) => work(&self.client).await,
@@ -997,8 +1004,10 @@ impl Conn {
             return Err(DbError::new("CREATE scripts need PostgreSQL 12 or newer."));
         }
 
+        let version = self.version;
+
         self.reading_catalog(async |client| match object {
-            ScriptOf::Table(_) => Err(DbError::new(NO_TABLE_SCRIPT)),
+            ScriptOf::Table(name) => table_script(client, version, schema, name).await,
             ScriptOf::View(name) => view_script(client, schema, name).await,
             ScriptOf::Routine(routine) => {
                 let id = routine.id.unwrap_or_default();
@@ -1077,6 +1086,208 @@ impl Conn {
 async fn things(client: &Client, sql: &str, id: u32) -> DbResult<Vec<String>> {
     let rows = client.query(sql, &[&id]).await.map_err(|e| to_error(e, None))?;
     rows.iter().map(|row| read(row, 0)).collect()
+}
+
+/// The options of a table or index as they are written in SQL.
+const OPTIONS: &str = "(SELECT string_agg(prefix || quote_ident(split_part(o, '=', 1)) || '=' || quote_literal(substr(o, strpos(o, '=') + 1)), ', ') \
+     FROM unnest(options) o)";
+
+fn options_of(row: &str, prefix: &str) -> String {
+    OPTIONS
+        .replace("prefix", &format!("'{prefix}'"))
+        .replace("unnest(options)", &format!("unnest({row}.reloptions)"))
+}
+
+async fn table_script(client: &Client, version: u32, schema: &str, name: &str) -> DbResult<String> {
+    let failed = |e| to_error(e, None);
+    let rows = async |sql: &str, id: u32| -> DbResult<Vec<CatalogRow>> {
+        let rows = client.query(sql, &[&id]).await.map_err(failed)?;
+        rows.iter()
+            .map(|row| CatalogRow::from_json(&read::<String>(row, 0)?))
+            .collect()
+    };
+
+    let table = client
+        .query_opt(
+            &format!(
+                "SELECT c.oid, (to_jsonb(c) || jsonb_build_object( \
+                   'x_access', (SELECT amname FROM pg_am WHERE oid = c.relam), \
+                   'x_space', (SELECT spcname FROM pg_tablespace WHERE oid = c.reltablespace), \
+                   'x_owner', CASE WHEN pg_get_userbyid(c.relowner) <> current_user THEN pg_get_userbyid(c.relowner) END, \
+                   'x_partition_key', CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END, \
+                   'x_bound', pg_get_expr(c.relpartbound, c.oid), \
+                   'x_options', {}, \
+                   'x_toast_options', (SELECT {} FROM pg_class t WHERE t.oid = c.reltoastrelid), \
+                   'x_comment', quote_literal(obj_description(c.oid, 'pg_class'))))::text \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f')",
+                options_of("c", ""),
+                options_of("t", "toast.")
+            ),
+            &[&schema, &name],
+        )
+        .await
+        .map_err(failed)?;
+    let Some(table) = table else {
+        return Err(DbError::new(OBJECT_GONE));
+    };
+    let id: u32 = read(&table, 0)?;
+    let table = CatalogRow::from_json(&read::<String>(&table, 1)?)?;
+
+    let parents = things(
+        client,
+        "SELECT quote_ident(n.nspname) || '.' || quote_ident(p.relname) FROM pg_inherits i \
+         JOIN pg_class p ON p.oid = i.inhparent JOIN pg_namespace n ON n.oid = p.relnamespace \
+         WHERE i.inhrelid = $1 ORDER BY i.inhseqno",
+        id,
+    )
+    .await?;
+    let parent_columns = things(
+        client,
+        "SELECT p.attname::text FROM pg_inherits i \
+         JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attnum > 0 AND NOT p.attisdropped \
+         WHERE i.inhrelid = $1 GROUP BY p.attname ORDER BY min(ARRAY[i.inhseqno::int, p.attnum::int])",
+        id,
+    )
+    .await?;
+    // One with NO INHERIT is not for the children.
+    let inherited_not_null = if version >= 18 {
+        "AND EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = p.attrelid AND k.contype = 'n' \
+           AND k.conkey[1] = p.attnum AND NOT k.connoinherit)"
+    } else {
+        ""
+    };
+    let not_null = if version >= 18 {
+        "|| COALESCE((SELECT jsonb_build_object('x_not_null_name', k.conname, 'x_not_null_no_inherit', k.connoinherit, \
+             'x_not_null_not_valid', NOT k.convalidated, 'x_not_null_local', k.conislocal, \
+             'x_not_null_comment', quote_literal(obj_description(k.oid, 'pg_constraint')), \
+             'x_parent_not_null_name', (SELECT pk.conname FROM pg_inherits i \
+               JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attname = a.attname AND NOT p.attisdropped \
+               JOIN pg_constraint pk ON pk.conrelid = p.attrelid AND pk.contype = 'n' AND pk.conkey[1] = p.attnum \
+                 AND NOT pk.connoinherit \
+               WHERE i.inhrelid = a.attrelid ORDER BY i.inhseqno LIMIT 1)) \
+           FROM pg_constraint k WHERE k.conrelid = a.attrelid AND k.contype = 'n' AND k.conkey[1] = a.attnum), '{}')"
+    } else {
+        ""
+    };
+    let columns = rows(
+        &format!(
+            "SELECT (to_jsonb(a) || jsonb_build_object( \
+               'x_type', format_type(a.atttypid, a.atttypmod), 'x_storage', t.typstorage, \
+               'x_default', pg_get_expr(d.adbin, d.adrelid), \
+               'x_collation', (SELECT quote_ident(n.nspname) || '.' || quote_ident(l.collname) \
+                 FROM pg_collation l JOIN pg_namespace n ON n.oid = l.collnamespace \
+                 WHERE l.oid = a.attcollation AND a.attcollation <> t.typcollation), \
+               'x_comment', quote_literal(col_description(a.attrelid, a.attnum)), \
+               'x_parent_default', (SELECT pg_get_expr(pd.adbin, pd.adrelid) FROM pg_inherits i \
+                 JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attname = a.attname AND NOT p.attisdropped \
+                 JOIN pg_attrdef pd ON pd.adrelid = p.attrelid AND pd.adnum = p.attnum \
+                 WHERE i.inhrelid = a.attrelid ORDER BY i.inhseqno LIMIT 1), \
+               'x_parent_defaults', (SELECT count(DISTINCT pg_get_expr(pd.adbin, pd.adrelid)) FROM pg_inherits i \
+                 JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attname = a.attname AND NOT p.attisdropped \
+                 JOIN pg_attrdef pd ON pd.adrelid = p.attrelid AND pd.adnum = p.attnum \
+                 WHERE i.inhrelid = a.attrelid), \
+               'x_parent_identity', EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid AND c.relispartition \
+                 JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attname = a.attname AND p.attidentity <> '' AND NOT p.attisdropped \
+                 WHERE i.inhrelid = a.attrelid), \
+               'x_parent_not_null', EXISTS (SELECT 1 FROM pg_inherits i \
+                 JOIN pg_attribute p ON p.attrelid = i.inhparent AND p.attname = a.attname AND p.attnotnull AND NOT p.attisdropped \
+                 {inherited_not_null} WHERE i.inhrelid = a.attrelid)) {not_null})::text \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        ),
+        id,
+    )
+    .await?;
+    let sequences = rows(
+        "SELECT (to_jsonb(s) || jsonb_build_object('x_type', format_type(s.seqtypid, NULL), 'x_column', a.attname, \
+           'x_kind', d.deptype, 'x_schema', n.nspname, 'x_name', c.relname, 'x_persistence', c.relpersistence, \
+           'x_column_type', format_type(a.atttypid, NULL), 'x_acl', c.relacl, 'x_comment', quote_literal(obj_description(c.oid, 'pg_class'))))::text \
+         FROM pg_depend d JOIN pg_class c ON c.oid = d.objid AND c.relkind = 'S' JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_sequence s ON s.seqrelid = c.oid \
+         JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+         WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+           AND d.refobjid = $1 AND d.deptype IN ('a', 'i') ORDER BY c.relname",
+        id,
+    )
+    .await?;
+    let index_state = format!(
+        "'x_options', {}, 'x_space', (SELECT spcname FROM pg_tablespace WHERE oid = i.reltablespace), \
+         'x_invalid', NOT x.indisvalid, 'x_clustered', x.indisclustered",
+        options_of("i", "")
+    );
+    // Those that a partition gets from its parent are written too. The parent
+    // takes them over when the partition is attached. It makes foreign keys
+    // itself, unless the partition had one of another name. Those with a parent
+    // on the same table are the server's own.
+    let parent_key =
+        "FROM pg_constraint p WHERE p.oid = k.conparentid AND p.conrelid <> k.conrelid AND p.confrelid = k.confrelid";
+    let constraints = rows(
+        &format!(
+            "SELECT jsonb_build_object('x_name', k.conname, 'x_kind', k.contype, 'x_text', pg_get_constraintdef(k.oid), \
+               'x_comment', quote_literal(obj_description(k.oid, 'pg_constraint')), 'x_local', k.conislocal, \
+               'x_from_parent', k.contype = 'f' AND EXISTS (SELECT 1 {parent_key} AND p.conname = k.conname), \
+               'x_other_validity', k.contype = 'f' AND EXISTS (SELECT 1 {parent_key} AND p.convalidated <> k.convalidated), \
+               'x_index_comment', quote_literal(obj_description(i.oid, 'pg_class')), {index_state})::text \
+             FROM pg_constraint k LEFT JOIN pg_index x ON x.indexrelid = k.conindid AND k.contype IN ('p', 'u', 'x') \
+             LEFT JOIN pg_class i ON i.oid = x.indexrelid \
+             WHERE k.conrelid = $1 AND k.contype NOT IN ('n', 't') \
+               AND (k.contype <> 'f' OR k.conparentid = 0 OR EXISTS (SELECT 1 {parent_key})) \
+             ORDER BY array_position('{{p,u,x,c,f}}'::text[], k.contype::text), k.conname"
+        ),
+        id,
+    )
+    .await?;
+    let indexes = rows(
+        &format!(
+            "SELECT jsonb_build_object('x_name', i.relname, 'x_text', pg_get_indexdef(i.oid), \
+               'x_comment', quote_literal(obj_description(i.oid, 'pg_class')), {index_state})::jsonb::text \
+             FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
+             WHERE x.indrelid = $1 AND NOT EXISTS (SELECT 1 FROM pg_constraint k \
+               WHERE k.conindid = x.indexrelid AND k.conrelid = x.indrelid AND k.contype IN ('p', 'u', 'x')) \
+             ORDER BY i.relname"
+        ),
+        id,
+    )
+    .await?;
+    let missing = things(
+        client,
+        "SELECT thing FROM ( \
+           SELECT 1 AS place, 'trigger ' || tgname AS thing FROM pg_trigger t WHERE tgrelid = $1 AND NOT tgisinternal \
+             AND COALESCE(to_jsonb(t)->>'tgparentid', '0') = '0' \
+           UNION ALL SELECT 2, 'rule ' || rulename FROM pg_rewrite WHERE ev_class = $1 \
+           UNION ALL SELECT 3, 'policy ' || polname FROM pg_policy WHERE polrelid = $1 \
+           UNION ALL SELECT 4, 'statistics ' || stxname FROM pg_statistic_ext WHERE stxrelid = $1 \
+           UNION ALL SELECT DISTINCT 5, 'partitions of this table' FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = $1 AND c.relispartition \
+           UNION ALL SELECT 6, 'publication ' || p.pubname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid \
+             WHERE r.prrelid = $1 \
+           UNION ALL SELECT DISTINCT 7, CASE WHEN tgisinternal AND tgconstraint <> 0 THEN 'the disabled state of constraint checks' \
+               ELSE 'the state of trigger ' || tgname END \
+             FROM pg_trigger t WHERE tgrelid = $1 AND tgenabled <> 'O' \
+             AND (tgisinternal OR COALESCE(to_jsonb(t)->>'tgparentid', '0') <> '0') \
+           UNION ALL SELECT DISTINCT 8, 'the statistics target of index ' || i.relname FROM pg_index x \
+             JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_attribute a ON a.attrelid = i.oid \
+             WHERE x.indrelid = $1 AND a.attstattarget <> -1 \
+         ) x ORDER BY place, thing",
+        id,
+    )
+    .await?;
+
+    script::postgres(PostgresTable {
+        version,
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+        table,
+        parents,
+        parent_columns,
+        columns,
+        sequences,
+        constraints,
+        indexes,
+        missing,
+    })
 }
 
 async fn view_script(client: &Client, schema: &str, name: &str) -> DbResult<String> {
