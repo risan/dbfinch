@@ -261,6 +261,28 @@ pub struct Routine {
     pub id: Option<u32>,
 }
 
+/// A line of comment. Names in it come from the database, and a line break in
+/// one would end the comment.
+fn comment_line(text: &str) -> String {
+    let safe = |c: char| {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        }
+    };
+    let text: String = text.chars().map(safe).collect();
+    format!("-- {text}\n")
+}
+
+/// Says what a script lacks. Empty when it has everything.
+fn left_out(things: &[String]) -> String {
+    match things {
+        [] => String::new(),
+        things => comment_line(&format!("Not in this script: {}", things.join(", "))),
+    }
+}
+
 /// What a CREATE script is wanted of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptOf {
@@ -942,6 +964,13 @@ pub(crate) fn format_offset_datetime(value: time::OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_cannot_end_a_comment() {
+        let names = ["a\r\nDROP TABLE x".to_owned(), "b\u{2028}c\u{85}d\u{b}e é".to_owned()];
+        assert_eq!(left_out(&names), "-- Not in this script: a  DROP TABLE x, b c d e é\n");
+        assert_eq!(left_out(&[]), "");
+    }
 
     #[test]
     fn fixes_the_order_of_a_date() {

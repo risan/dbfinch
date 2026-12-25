@@ -1009,10 +1009,16 @@ impl App {
         let Some(meta) = &self.meta else {
             return;
         };
+        // The script names a MySQL table without its database.
+        let mysql = self
+            .connection(&meta.connection)
+            .is_some_and(|c| c.engine == Engine::MySql);
+        let own = !mysql || self.is_only_schema(&meta.connection, &meta.database, schema);
+        let database = if own { meta.database.as_str() } else { schema };
         let request = ScriptRequest {
             session: meta.session,
             connection: meta.connection.clone(),
-            database: meta.database.clone(),
+            database: database.to_owned(),
             schema: schema.to_owned(),
             object,
             open,
@@ -1509,6 +1515,17 @@ impl App {
     /// Runs the selection or statement under the cursor, or the whole tab.
     pub fn run_request(&mut self, request: RunRequest) {
         if let Some((sql, first_line)) = self.requested_sql(request) {
+            let chosen = |tab: &Tab| request == RunRequest::All || tab.editor.selection_bytes().is_some();
+            let whole = self.active_tab().filter(|tab| !chosen(tab)).is_some_and(|tab| {
+                self.connection(&tab.connection)
+                    .is_some_and(|c| sqltext::is_long_module(c.engine, &sql))
+            });
+
+            if whole {
+                self.toasts
+                    .show("Everything up to the next GO belongs to it, so all of that runs");
+            }
+
             self.run_sql(sql, first_line, true);
         }
     }
@@ -3244,6 +3261,27 @@ pub(super) mod tests {
                 .starts_with("SELECT * FROM \"public\".\"customers\" WHERE \"id\" = 5")
         );
         assert_eq!(app.meta.as_ref().unwrap().connection, own, "the tree follows");
+    }
+
+    #[test]
+    fn a_run_says_when_it_takes_the_whole_batch() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        app.connections[0].engine = Engine::SqlServer;
+        let long = "CREATE PROC p AS SELECT 1; SELECT 2";
+        let mut run = |sql: &str, cursor: (usize, usize), request| {
+            app.new_query_tab(sql.into());
+            app.active_tab_mut().unwrap().editor.cursor = cursor;
+            app.toasts = Default::default();
+            app.run_request(request);
+            assert!(app.active_tab().unwrap().is_running());
+            app.toasts.last().is_some_and(|text| text.contains("next GO"))
+        };
+        assert!(run(long, (3, 3), RunRequest::Current));
+        assert!(!run(long, (30, 30), RunRequest::Current), "only SELECT 2");
+        assert!(!run(long, (0, long.len()), RunRequest::Current), "the user chose it");
+        assert!(!run(long, (3, 3), RunRequest::All));
+        assert!(!run("CREATE PROC p AS SELECT 1", (3, 3), RunRequest::Current));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
     ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
     ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
-    connection_number, export_savepoint, is_unreachable_tcp_error, mentions_transaction_control, settle,
+    connection_number, export_savepoint, is_unreachable_tcp_error, left_out, mentions_transaction_control, settle,
     statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
@@ -1008,7 +1008,14 @@ impl Conn {
                     .map_err(|e| to_error(e, None))?;
                 let definition: Option<String> = read(&row, 0)?;
                 let definition = definition.ok_or_else(|| DbError::new(OBJECT_GONE))?;
-                Ok(format!("{};\n", definition.trim_end()))
+                let missing = things(
+                    client,
+                    "SELECT 'permissions' FROM pg_proc WHERE oid = $1 AND proacl IS NOT NULL \
+                     UNION ALL SELECT 'the comment' FROM pg_description WHERE objoid = $1 AND classoid = 'pg_catalog.pg_proc'::regclass",
+                    id,
+                )
+                .await?;
+                Ok(format!("{}{};\n", left_out(&missing), definition.trim_end()))
             }
         })
         .await
@@ -1066,6 +1073,12 @@ impl Conn {
     }
 }
 
+/// Reads the list of what a script lacks.
+async fn things(client: &Client, sql: &str, id: u32) -> DbResult<Vec<String>> {
+    let rows = client.query(sql, &[&id]).await.map_err(|e| to_error(e, None))?;
+    rows.iter().map(|row| read(row, 0)).collect()
+}
+
 async fn view_script(client: &Client, schema: &str, name: &str) -> DbResult<String> {
     let failed = |e| to_error(e, None);
     let row = client
@@ -1097,12 +1110,30 @@ async fn view_script(client: &Client, schema: &str, name: &str) -> DbResult<Stri
         options => format!(" WITH ({})", options.join(", ")),
     };
 
+    let missing = things(
+        client,
+        "SELECT thing FROM ( \
+           SELECT 1 AS place, 'trigger ' || tgname AS thing FROM pg_trigger WHERE tgrelid = $1 AND NOT tgisinternal \
+           UNION ALL SELECT 2, 'rule ' || rulename FROM pg_rewrite WHERE ev_class = $1 AND rulename <> '_RETURN' \
+           UNION ALL SELECT DISTINCT 3, 'column defaults' FROM pg_attrdef WHERE adrelid = $1 \
+           UNION ALL SELECT DISTINCT 4, 'comments' FROM pg_description WHERE objoid = $1 AND classoid = 'pg_catalog.pg_class'::regclass \
+           UNION ALL SELECT 5, 'permissions' FROM pg_class WHERE oid = $1 AND (relacl IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = $1 AND attacl IS NOT NULL)) \
+           UNION ALL SELECT 6, 'TOAST options' FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid \
+             WHERE c.oid = $1 AND t.reloptions IS NOT NULL \
+           UNION ALL SELECT 7, 'tablespace ' || s.spcname FROM pg_class c JOIN pg_tablespace s ON s.oid = c.reltablespace WHERE c.oid = $1 \
+         ) x ORDER BY place, thing",
+        id,
+    )
+    .await?;
+    let notes = left_out(&missing);
+
     if !stored {
-        return Ok(format!("CREATE OR REPLACE VIEW {name}{options} AS\n{query};\n"));
+        return Ok(format!("{notes}CREATE OR REPLACE VIEW {name}{options} AS\n{query};\n"));
     }
 
     let data = if filled { "" } else { "\nWITH NO DATA" };
-    let mut script = format!("CREATE MATERIALIZED VIEW {name}{options} AS\n{query}{data};\n");
+    let mut script = format!("{notes}CREATE MATERIALIZED VIEW {name}{options} AS\n{query}{data};\n");
     let indexes = client
         .query(
             "SELECT pg_get_indexdef(x.indexrelid) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \

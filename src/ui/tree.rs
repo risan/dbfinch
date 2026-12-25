@@ -1232,6 +1232,59 @@ mod tests {
         assert_eq!(window.app.tabs.len(), tabs);
     }
 
+    /// The script names no database, so its tab must be on the right one.
+    #[test]
+    fn a_mysql_script_opens_in_the_database_of_its_object() {
+        let mut window = window();
+        window.app.connections[0].engine = Engine::MySql;
+
+        for (database, wanted) in [("", "public"), ("db", "public"), ("PUBLIC", "PUBLIC")] {
+            let mut cache = crate::ui::app::SchemaCache::default();
+            cache.schemas.push(SchemaNode {
+                name: "public".into(),
+                ..Default::default()
+            });
+            let meta = window.app.meta.as_mut().unwrap();
+            meta.database = database.into();
+            let key = (meta.connection.clone(), database.to_owned());
+            window.app.caches.insert(key, cache);
+            window
+                .app
+                .request_script("public", ScriptOf::Table("orders".into()), true);
+            let asked = scripts(&mut window);
+            answer_script(&mut window, asked[0].0, Ok("CREATE TABLE orders"));
+            assert_eq!(window.app.active_tab().unwrap().database, wanted, "{database:?}");
+            window.app.activate(0);
+            window.app.tabs.truncate(2);
+            window.app.meta.as_mut().unwrap().state = SessionState::Ready;
+            sent(&mut window);
+        }
+    }
+
+    #[test]
+    fn a_script_is_not_waited_for_when_its_session_is_parked_away() {
+        let mut window = window();
+        window
+            .app
+            .request_script("public", ScriptOf::View("totals".into()), true);
+        let asked = scripts(&mut window);
+        let connection = window.app.connections[0].clone();
+        let tabs = window.app.tabs.len();
+
+        for n in 0..20 {
+            window.app.open_meta(&connection, format!("other{n}"));
+            window.app.meta.as_mut().unwrap().state = SessionState::Ready;
+        }
+
+        assert!(window.app.scripts.is_empty());
+        assert_eq!(
+            window.app.toasts.last(),
+            Some("The connection was closed before the script arrived")
+        );
+        answer_script(&mut window, asked[0].0, Ok("CREATE VIEW totals"));
+        assert_eq!(window.app.tabs.len(), tabs);
+    }
+
     #[test]
     fn a_slow_script_and_a_closed_connection_are_told() {
         let mut window = window();

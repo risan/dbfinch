@@ -14,7 +14,7 @@
 - An open table in the tree also shows its indexes and foreign keys. Click a foreign key to open the table it points to, and hover for its rules, the included columns or the filter.
 - Right-click a cell of a foreign key and choose **Go to customers where id = 5** to open the row it points to. It opens in a tab of its own, so your filters, order and edits stay where they are.
 - The tree lists procedures and functions with their arguments, and its filter finds them. Click one to open its `CREATE` script in a new tab. Nothing runs by itself.
-- Right-click a view, procedure or function and choose **Copy CREATE script** or **Open CREATE script**. In MySQL this also works for tables. A comment says so when SQL Server still has the name from before a rename.
+- Right-click a view, procedure or function and choose **Copy CREATE script** or **Open CREATE script**. In MySQL this also works for tables. A comment names what the script lacks, such as triggers and permissions, and says so when SQL Server still has the name from before a rename. PostgreSQL needs version 11 for the lists and 12 for the scripts.
 - **Refresh** keeps the tables open that you had open in the tree.
 - Closing a tab asks about unsaved changes in its file. Quitting does not have to: tabs come back with their files and unsaved text.
 
@@ -24,7 +24,8 @@
 - The window opens where it was, and as large, when DBFinch was closed while minimized. It used to come back small, in a corner of the screen.
 - SQL Server: with a login whose language writes the day first, such as British, a date in a `datetime` or `smalldatetime` column could swap its day and month: when you saved an edited cell, filtered by a cell, or ran rows copied as `INSERT`. Dates are now sent in a form that every login reads the same.
 - Editing a connection while one of its tabs is still connecting takes effect in that tab at once. Its query used to run with the old settings.
-- SQL Server: **Ctrl+Enter** inside `CREATE PROCEDURE`, `FUNCTION`, `VIEW` or `TRIGGER` runs all of it, up to the next `GO`. It used to run only up to the first `;`, which could save half a procedure over the whole one.
+- SQL Server: **Ctrl+Enter** on `CREATE PROCEDURE`, `FUNCTION` or `TRIGGER` runs all of it, up to the next `GO`, and says so. It used to run only up to the first `;`, which could save half a procedure over the whole one.
+- SQL Server: **Ctrl+Enter** on the first statement after a `GO` no longer runs the end of the batch before it too.
 - PostgreSQL: a function with a `BEGIN ATOMIC` body is one statement. It used to be cut at its first `;`.
 - PostgreSQL: **Show only rows with** finds the rows of a `real` column. It used to find none for a number such as `1.1`.
 - MySQL: a connection without a database can open tables and select their first rows. Both used to fail with "No database selected". The database list has **All databases** to go back.

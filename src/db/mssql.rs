@@ -23,7 +23,7 @@ use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
     ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
     ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, connection_number,
-    is_unreachable_tcp_error, mentions_transaction_control, settle, statement_label,
+    is_unreachable_tcp_error, left_out, mentions_transaction_control, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -911,7 +911,16 @@ impl Conn {
             SELECT RTRIM(o.type), o.name, s.name, m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier \
               FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
               LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id \
-              WHERE s.name = @P1 AND o.name = @P2 AND o.type IN ('V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT')";
+              WHERE s.name = @P1 AND o.name = @P2 AND o.type IN ('V', 'P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT'); \
+            WITH o AS (SELECT o.object_id FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+              WHERE s.name = @P1 AND o.name = @P2) \
+            SELECT x.thing FROM ( \
+              SELECT 1 AS place, CAST('trigger ' + t.name AS nvarchar(200)) AS thing FROM o JOIN sys.triggers t ON t.parent_id = o.object_id \
+              UNION ALL SELECT 2, 'index ' + i.name FROM o JOIN sys.indexes i ON i.object_id = o.object_id \
+                WHERE i.name IS NOT NULL AND OBJECTPROPERTY(o.object_id, 'IsView') = 1 \
+              UNION ALL SELECT DISTINCT 3, 'permissions' FROM o JOIN sys.database_permissions p ON p.class = 1 AND p.major_id = o.object_id \
+              UNION ALL SELECT DISTINCT 4, 'extended properties' FROM o JOIN sys.extended_properties e ON e.class = 1 AND e.major_id = o.object_id \
+            ) x ORDER BY x.place, x.thing";
 
         if let ScriptOf::Table(_) = object {
             return Err(DbError::new(NO_TABLE_SCRIPT));
@@ -931,6 +940,8 @@ impl Conn {
                 "The definition is encrypted, or your user may not read it.",
             ));
         };
+        let missing: DbResult<Vec<String>> = results.iter().skip(1).flatten().map(|row| text(row, 0)).collect();
+        let missing = left_out(&missing?);
         let mut notes = String::new();
 
         if !creates(definition, &text(row, 2)?, &text(row, 1)?) {
@@ -945,7 +956,7 @@ impl Conn {
             }
         }
 
-        Ok(notes + definition)
+        Ok(notes + &missing + definition)
     }
 
     /// Runs a batch and reads all its results.

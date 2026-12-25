@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::{
     APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
     ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, OBJECT_GONE, ObjectKind, ParamStatement, Routine,
-    RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, connection_number, export_savepoint,
-    is_unreachable_tcp_error, settle, statement_label,
+    RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line, connection_number,
+    export_savepoint, is_unreachable_tcp_error, left_out, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -768,7 +768,8 @@ impl Conn {
         let conn = self.conn()?;
         let rows: Vec<Row> = conn
             .exec(
-                "SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = ?",
+                "SELECT routine_name, routine_type FROM information_schema.routines \
+                 WHERE routine_schema = ? AND routine_type IN ('PROCEDURE', 'FUNCTION')",
                 (schema,),
             )
             .await
@@ -852,11 +853,41 @@ impl Conn {
             })?;
         let row = row.ok_or_else(|| DbError::new(OBJECT_GONE))?;
 
-        match read::<String>(&row, column)? {
+        let Some(script) = read::<String>(&row, column)? else {
+            return Err(DbError::new(MAY_NOT_READ));
+        };
+
+        match object {
             // The body of a routine has its own `;`.
-            Some(script) if matches!(object, ScriptOf::Routine(_)) => Ok(format!("{script}\n")),
-            Some(script) => Ok(format!("{script};\n")),
-            None => Err(DbError::new(MAY_NOT_READ)),
+            ScriptOf::Routine(_) => {
+                let mode = text(&row, "sql_mode")?;
+                let current: Option<String> = self
+                    .conn()?
+                    .query_first("SELECT @@SESSION.sql_mode")
+                    .await
+                    .map_err(to_error)?;
+                let note = if current.as_deref() == Some(mode.as_str()) {
+                    String::new()
+                } else {
+                    comment_line(&format!(
+                        "Made with sql_mode '{mode}'. Set it again before you run this."
+                    ))
+                };
+                Ok(format!("{note}{script}\n"))
+            }
+            ScriptOf::View(_) => Ok(format!("{script};\n")),
+            ScriptOf::Table(name) => {
+                let triggers: Vec<String> = self
+                    .conn()?
+                    .exec(
+                        "SELECT CONCAT('trigger ', trigger_name) FROM information_schema.triggers \
+                         WHERE event_object_schema = ? AND event_object_table = ? ORDER BY trigger_name",
+                        (schema, name),
+                    )
+                    .await
+                    .map_err(to_error)?;
+                Ok(format!("{}{script};\n", left_out(&triggers)))
+            }
         }
     }
 

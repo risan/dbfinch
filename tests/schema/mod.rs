@@ -813,6 +813,30 @@ async fn sql_server_definitions(client: &mut DbClient) {
     let nulls = client.create_script("dbo", &view("old_nulls")).await.unwrap();
     assert!(nulls.starts_with("-- Made with SET ANSI_NULLS OFF."), "{nulls}");
 
+    for sql in [
+        "SET QUOTED_IDENTIFIER OFF",
+        "CREATE VIEW dbo.old_quotes AS SELECT 1 AS a",
+        "SET QUOTED_IDENTIFIER ON",
+        "CREATE VIEW dbo.indexed WITH SCHEMABINDING AS SELECT id, a FROM dbo.detail",
+        "CREATE UNIQUE CLUSTERED INDEX [i é] ON dbo.indexed (id)",
+        "CREATE TRIGGER dbo.[t\r\nDROP TABLE x] ON dbo.indexed INSTEAD OF DELETE AS SELECT 1",
+        "GRANT SELECT ON dbo.indexed TO reader",
+    ] {
+        run(client, sql).await;
+    }
+
+    let quotes = client.create_script("dbo", &view("old_quotes")).await.unwrap();
+    assert!(
+        quotes.starts_with("-- Made with SET QUOTED_IDENTIFIER OFF."),
+        "{quotes}"
+    );
+    let indexed = client.create_script("dbo", &view("indexed")).await.unwrap();
+    assert!(
+        indexed.starts_with("-- Not in this script: trigger t  DROP TABLE x, index i é, permissions\nCREATE VIEW"),
+        "{indexed}"
+    );
+    run(client, "DROP VIEW dbo.indexed").await;
+
     // The server keeps the old text.
     run(client, "EXEC sp_rename 'dbo.old_nulls', 'new name'").await;
     let renamed = client.create_script("dbo", &view("new name")).await.unwrap();
@@ -860,6 +884,8 @@ async fn postgres_definitions(client: &mut DbClient) {
     );
 
     let schema = "jbdb_scratch_3";
+    // The names must not depend on this.
+    run(client, "SET search_path TO jbdb_scratch, jbdb_scratch_3").await;
     let atomic = routine(client, schema, "atomic", "").await;
     let script = round_trip(client, schema, &atomic, "DROP FUNCTION jbdb_scratch_3.atomic").await;
     assert!(script.contains("jbdb_scratch.detail"), "the schema is named: {script}");
@@ -900,6 +926,34 @@ async fn postgres_definitions(client: &mut DbClient) {
         "CREATE script of a table",
     )
     .await;
+
+    for sql in [
+        "CREATE FUNCTION nothing() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE VIEW jbdb_scratch_3.busy AS SELECT id FROM detail",
+        "CREATE TRIGGER \"t\nDROP\" INSTEAD OF DELETE ON busy FOR EACH ROW EXECUTE FUNCTION nothing()",
+        "CREATE RULE r AS ON INSERT TO busy DO INSTEAD NOTHING",
+        "ALTER VIEW busy ALTER COLUMN id SET DEFAULT 5",
+        "COMMENT ON COLUMN busy.id IS 'x'",
+        "GRANT SELECT (id) ON busy TO PUBLIC",
+        "COMMENT ON FUNCTION jbdb_scratch_3.atomic() IS 'x'",
+    ] {
+        run(client, sql).await;
+    }
+
+    let busy = client.create_script(schema, &view("busy")).await.unwrap();
+    assert!(
+        busy.starts_with(
+            "-- Not in this script: trigger t DROP, rule r, column defaults, comments, permissions\nCREATE OR REPLACE VIEW"
+        ),
+        "{busy}"
+    );
+    let atomic = routine(client, schema, "atomic", "").await;
+    let script = client.create_script(schema, &atomic).await.unwrap();
+    assert!(
+        script.starts_with("-- Not in this script: the comment\nCREATE"),
+        "{script}"
+    );
+    run(client, "RESET search_path").await;
     run(client, "DROP SCHEMA jbdb_scratch_3 CASCADE").await;
 }
 
@@ -936,6 +990,31 @@ async fn mysql_definitions(request: &ConnectRequest, client: &mut DbClient) {
     assert!(script.contains("FUNCTION `twin`"));
     round_trip(client, schema, &view("v `é"), "DROP VIEW `v ``é`").await;
     round_trip(client, schema, &ScriptOf::Table("t `é".into()), "DROP TABLE `t ``é`").await;
+
+    for sql in [
+        "CREATE TRIGGER `t é` BEFORE INSERT ON `t ``é` FOR EACH ROW SET NEW.a = 'x'",
+        "SET @jbdb_mode = @@sql_mode",
+        "SET sql_mode = 'PIPES_AS_CONCAT'",
+        "CREATE FUNCTION piped() RETURNS varchar(9) DETERMINISTIC RETURN 'a' || 'b'",
+        "SET sql_mode = @jbdb_mode",
+    ] {
+        run(client, sql).await;
+    }
+
+    let script = client
+        .create_script(schema, &ScriptOf::Table("t `é".into()))
+        .await
+        .unwrap();
+    assert!(
+        script.starts_with("-- Not in this script: trigger t é\nCREATE TABLE"),
+        "{script}"
+    );
+    let piped = routine(client, schema, "piped", "").await;
+    let script = client.create_script(schema, &piped).await.unwrap();
+    assert!(
+        script.starts_with("-- Made with sql_mode 'PIPES_AS_CONCAT'. Set it"),
+        "{script}"
+    );
 
     // A user who may run these and select from them, and no more.
     for sql in [
