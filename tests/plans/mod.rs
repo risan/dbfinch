@@ -143,9 +143,7 @@ const MYSQL: Dialect = Dialect {
         "DELETE FROM {rows} WHERE id < 3;",
         "DELETE r FROM {rows} r JOIN kept k ON k.a <> r.id",
         "-- first\nWITH d AS (SELECT 1 AS id) DELETE FROM {rows} WHERE id IN (SELECT id FROM d) -- last",
-        "INSERT INTO {log} SELECT plan_write() FROM {rows}",
-        "INSERT INTO {rows} (id) SELECT a FROM (SELECT plan_write() + 20 AS a) d",
-        "DELETE FROM {rows} WHERE id = plan_write()",
+        "INSERT INTO {rows} (id, note) SELECT id + 10, UPPER(note) FROM {rows}",
         "(SELECT 1) UNION ALL (SELECT id FROM {rows})",
     ],
     past_the_guard: &[
@@ -213,9 +211,16 @@ async fn shared(dialect: &Dialect, request: &ConnectRequest) -> DbClient {
     for sql in dialect.plans {
         let sql = dialect.text(sql);
         assert_eq!(check_plan(dialect.engine, &sql, false), Ok(()), "{sql}");
-        let plan = explain(&mut client, &sql)
-            .await
-            .unwrap_or_else(|e| panic!("{sql}\n{}", e.message));
+        let plan = match explain(&mut client, &sql).await {
+            Ok(plan) => plan,
+            // With GTIDs, the default since MySQL 9.5, no statement may write to
+            // both kinds of tables. The server would not run it either.
+            Err(error) if error.message.starts_with("ERROR 1785") => {
+                dialect.check(&mut client, "3-0-2", &sql).await;
+                continue;
+            }
+            Err(error) => panic!("{sql}\n{}", error.message),
+        };
         assert_eq!(plan.problem, None, "{sql}\n{}", plan.raw);
         let has_plan = plan
             .statements
@@ -446,6 +451,10 @@ pub async fn sql_server(request: &ConnectRequest) {
     let mut stuck = connect(request).await;
     let error = explain(&mut stuck, "SET PARSEONLY ON").await.unwrap_err();
     assert!(error.lost, "{}", error.message);
+    // This one would stay, and the user would not know.
+    let mut changed = connect(request).await;
+    let error = explain(&mut changed, "SET QUOTED_IDENTIFIER OFF").await.unwrap_err();
+    assert!(error.lost && error.message.contains("settings"), "{}", error.message);
 
     for setting in ["NOEXEC", "PARSEONLY"] {
         run(&mut client, &format!("SET {setting} ON")).await;
@@ -453,6 +462,33 @@ pub async fn sql_server(request: &ConnectRequest) {
         run(&mut client, &format!("SET {setting} OFF")).await;
         explain(&mut client, "SELECT 1").await.unwrap();
     }
+
+    // A table without a clustered index.
+    run(
+        &mut client,
+        "CREATE TABLE dbo.plan_heap (a int, b int); CREATE INDEX a ON dbo.plan_heap (a)",
+    )
+    .await;
+    let sql = "SELECT b FROM dbo.plan_heap WITH (INDEX (a)) WHERE a = 1";
+    let plan = explain(&mut client, sql).await.unwrap();
+    assert!(
+        plan.statements[0].steps.iter().any(|step| step.name == "RID Lookup"),
+        "{}",
+        plan.raw
+    );
+
+    // The name of a database can look like two names.
+    let dot = "[jbdb_scratch.dot]";
+    run(&mut client, &format!("DROP DATABASE IF EXISTS {dot}")).await;
+    run(&mut client, &format!("CREATE DATABASE {dot}")).await;
+    let mut dotted = connect(&with_database(request, "jbdb_scratch.dot")).await;
+    explain(&mut dotted, "SELECT 1 AS a WHERE 1 = 1").await.unwrap();
+    dotted.close().await;
+    let alone = format!("ALTER DATABASE {dot} SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
+    run(&mut client, &alone).await;
+    run(&mut client, &format!("DROP DATABASE {dot}")).await;
+
+    through_the_worker(&SQL_SERVER, request);
 }
 
 pub async fn postgres(request: &ConnectRequest) {
@@ -510,7 +546,7 @@ pub async fn postgres(request: &ConnectRequest) {
     run(&mut other, POSTGRES.block[1]).await;
     explain(&mut client, "SELECT * FROM plan_rows").await.unwrap();
 
-    through_the_worker(request);
+    through_the_worker(&POSTGRES, request);
 }
 
 pub async fn mysql(request: &ConnectRequest) {
@@ -526,16 +562,7 @@ pub async fn mysql(request: &ConnectRequest) {
     assert!(error.message.starts_with("Replace ?"), "{}", error.message);
     MYSQL.check(&mut client, "3-0-2", "a question mark").await;
 
-    // A query that writes through a function is refused by the server.
-    let error = explain(&mut client, "SELECT plan_write() FROM plan_rows")
-        .await
-        .unwrap_err();
-    assert!(
-        error.message.contains("calls a function that writes"),
-        "{}",
-        error.message
-    );
-    MYSQL.check(&mut client, "3-0-2", "a function that writes").await;
+    functions_of_mysql(&mut client).await;
 
     // A plain DELETE has no tree, so it comes from the other format.
     let plan = explain(&mut client, "DELETE FROM plan_rows WHERE id = 1")
@@ -578,15 +605,92 @@ pub async fn mysql(request: &ConnectRequest) {
     other.begin().await.unwrap();
     run(&mut other, "UPDATE plan_rows SET note = 'x' WHERE id = 2").await;
     let sql = "DELETE r FROM plan_rows r JOIN kept k ON r.id = 2";
-    let outcome = client.explain(sql, &cancel_after(700)).await;
-    assert!(outcome.is_ok() || outcome.is_err_and(|error| error.is_cancelled()));
+    let error = client.explain(sql, &cancel_after(700)).await.unwrap_err();
+    assert!(error.is_cancelled(), "{}", error.message);
     other.rollback().await.unwrap();
     MYSQL.check(&mut client, "3-0-2", "a locked row").await;
+
+    // Of the session, and not of a write in a transaction that is read-only.
+    run(&mut client, "SET SESSION TRANSACTION READ ONLY").await;
+    let error = explain(&mut client, "DELETE FROM plan_rows WHERE id = 1")
+        .await
+        .unwrap_err();
+    assert!(error.message.starts_with("ERROR 1792"), "{}", error.message);
+    explain(&mut client, "SELECT * FROM plan_rows").await.unwrap();
+    run(&mut client, "SET SESSION TRANSACTION READ WRITE").await;
+
+    // The newer format, which is the default since 9.5, has no steps for it.
+    let version = "SHOW VARIABLES LIKE 'explain_json_format_version'";
+    let (rows, _) = run_with(&mut client, version, ExecOptions::default(), &CancellationToken::new()).await;
+
+    if rows.results.iter().any(|result| result.table.row_count() > 0) {
+        run(&mut client, "SET SESSION explain_json_format_version = 2").await;
+        let plan = explain(&mut client, "DELETE FROM plan_rows WHERE id = 1")
+            .await
+            .unwrap();
+        assert!(
+            plan.problem.is_none() && !plan.statements[0].steps.is_empty(),
+            "{}",
+            plan.raw
+        );
+        let now = scalar(&mut client, "SELECT @@explain_json_format_version").await;
+        assert_eq!(now.as_deref(), Some("2"));
+    }
+
     assert_eq!(client.connection_number(), number);
+    through_the_worker(&MYSQL, request);
+}
+
+/// MySQL runs a function while it plans when that gives it a constant. What
+/// the function does to a MyISAM table, a lock or a variable is not undone.
+async fn functions_of_mysql(client: &mut DbClient) {
+    for sql in [
+        "CREATE FUNCTION plan_lock() RETURNS int DETERMINISTIC RETURN GET_LOCK('plan_lock', 0)",
+        "CREATE FUNCTION plan_variable() RETURNS int DETERMINISTIC BEGIN SET @plan = 1; RETURN 1; END",
+        "CREATE TABLE plan_parts (id int NOT NULL PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 4",
+        "CREATE VIEW plan_view AS SELECT id FROM plan_rows WHERE id IN (plan_write(), 2)",
+        "SET @plan = NULL",
+    ] {
+        run(client, sql).await;
+    }
+
+    for sql in [
+        "UPDATE plan_rows SET note = 'x' WHERE id IN (plan_write(), 2)",
+        "DELETE FROM plan_rows WHERE id IN (plan_write(), 2)",
+        "DELETE FROM plan_rows WHERE id IN (jbdb_scratch . `plan_write` /* a */ (), 2)",
+        "DELETE FROM plan_rows WHERE id IN (PLAN_WRITE(), 2)",
+        "INSERT INTO plan_parts (id) VALUES (plan_write())",
+        "INSERT INTO plan_rows (id) SELECT id FROM plan_rows WHERE id IN (plan_variable(), 2)",
+        "INSERT INTO plan_log SELECT plan_write() FROM plan_rows",
+        "SELECT id FROM plan_rows WHERE id IN (plan_lock(), 2)",
+        "SELECT id FROM plan_rows WHERE id IN (plan_variable(), 2)",
+        "SELECT plan_write() FROM plan_rows",
+    ] {
+        let error = explain(client, sql).await.unwrap_err();
+        assert!(
+            error.message.contains("can run a stored function"),
+            "{sql}: {}",
+            error.message
+        );
+        MYSQL.check(client, "3-0-2", sql).await;
+    }
+
+    // Inside a view it is not found, but a query cannot write.
+    let error = explain(client, "SELECT * FROM plan_view").await.unwrap_err();
+    assert!(
+        error.message.contains("calls a function that writes"),
+        "{}",
+        error.message
+    );
+    MYSQL.check(client, "3-0-2", "a view that writes").await;
+    let state = "SELECT CAST(CONCAT(IS_FREE_LOCK('plan_lock'), COALESCE(@plan, '-')) AS CHAR)";
+    assert_eq!(scalar(client, state).await.as_deref(), Some("1-"));
 }
 
 /// The guard is checked again there, and a plan opens no transaction.
-fn through_the_worker(request: &ConnectRequest) {
+fn through_the_worker(dialect: &Dialect, request: &ConnectRequest) {
+    let delete = dialect.text("DELETE FROM {rows}");
+    let select = dialect.text("SELECT * FROM {rows}");
     let worker = dbfinch::worker::start(std::sync::Arc::new(|| {}));
     worker.send(Command::Open {
         session: 1,
@@ -618,23 +722,27 @@ fn through_the_worker(request: &ConnectRequest) {
         }
     };
 
-    ask(1, "DELETE FROM jbdb_scratch.plan_rows", false);
+    ask(1, &delete, false);
     let (plan, open) = answer(1);
-    assert_eq!(plan.unwrap().statements[0].steps[0].name, "Delete");
+    assert!(!plan.unwrap().statements[0].steps.is_empty());
     assert!(!open);
 
-    ask(2, "DELETE FROM jbdb_scratch.plan_rows", true);
+    ask(2, &delete, true);
     assert!(answer(2).0.unwrap_err().message.starts_with("Read-only connection: "));
-    ask(3, "SELECT * FROM jbdb_scratch.plan_rows", true);
+    ask(3, &select, true);
     answer(3).0.unwrap();
-    ask(4, "SELECT 1; DELETE FROM jbdb_scratch.plan_rows", false);
-    assert!(answer(4).0.unwrap_err().message.contains("one statement"));
+    let two = match dialect.engine {
+        Engine::SqlServer => format!("SELECT 1\nGO\n{delete}"),
+        Engine::Postgres | Engine::MySql => format!("SELECT 1; {delete}"),
+    };
+    ask(4, &two, false);
+    assert!(answer(4).0.unwrap_err().message.starts_with("Only one "));
 
     // A typed BEGIN: the answer tells that a transaction is open.
     worker.send(Command::Execute {
         session: 1,
         run_id: 5,
-        sql: "BEGIN; DELETE FROM jbdb_scratch.plan_rows".into(),
+        sql: format!("{}; {delete}", dialect.begin),
         options: ExecOptions::default(),
         manual: false,
     });

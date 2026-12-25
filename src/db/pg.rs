@@ -19,8 +19,8 @@ use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
     ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT, OPEN_TRANSACTION,
     ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
-    connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, own_savepoint, settle,
-    statement_label, transaction_verb,
+    connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, not_undone, own_savepoint,
+    settle, statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -691,10 +691,8 @@ impl Conn {
         }
 
         settle(self.simple("ROLLBACK"), cancel).await.map_err(|error| {
-            DbError::lost(format!(
-                "The connection was closed, because the plan could not be undone: {}",
-                error.message
-            ))
+            let reason = "The connection was closed, because the plan could not be undone";
+            not_undone(reason, &error, &outcome)
         })?;
         outcome
     }
@@ -1489,8 +1487,6 @@ fn read<'a, T: FromSql<'a>>(row: &'a Row, column: usize) -> DbResult<T> {
     row.try_get(column).map_err(|_| not_utf8(row.columns()[column].name()))
 }
 
-/// The server sends such text after `SET client_encoding`, or from a database
-/// whose encoding is `SQL_ASCII`.
 /// The text of a `json` value. The driver has no `&str` for it.
 struct JsonText<'a>(&'a str);
 
@@ -1504,6 +1500,8 @@ impl<'a> FromSql<'a> for JsonText<'a> {
     }
 }
 
+/// The server sends such text after `SET client_encoding`, or from a database
+/// whose encoding is `SQL_ASCII`.
 fn not_utf8(column: &str) -> DbError {
     DbError::new(format!(
         "Column \"{column}\" has text that is not UTF-8, so DBFinch cannot show it. \

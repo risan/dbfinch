@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
@@ -193,10 +194,30 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
     let tokens = Tokenizer::new(dialect(engine).as_ref(), batch)
         .tokenize()
         .map_err(|e| format!("DBFinch could not read this statement, so it was not sent ({e})."))?;
+
+    // PostgreSQL gets a prepared statement, whatever it reads.
+    if engine != Engine::Postgres
+        && let Some(text) = tokens.windows(2).find_map(|pair| glued(&pair[0], &pair[1]))
+    {
+        return Err(format!(
+            "Put a space after the number in {text}. It can be read in two ways."
+        ));
+    }
+
     let tokens: Vec<&Token> = tokens
         .iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect();
+
+    // No name starts with a digit there: `$1.5eSET` ends with a SET too.
+    let odd = |token: &&Token| bare_word(token).filter(|word| word.starts_with(|c: char| c.is_ascii_digit()));
+
+    if engine == Engine::SqlServer
+        && let Some(word) = tokens.iter().find_map(odd)
+    {
+        return Err(format!("DBFinch could not read {word}, so the statement was not sent."));
+    }
+
     let first = tokens
         .iter()
         .find(|token| !matches!(token, Token::LParen | Token::SemiColon));
@@ -238,6 +259,30 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
 
             if statements.len() == 1 { Ok(()) } else { Err(ONE.into()) }
         }
+    }
+}
+
+/// A number and a word without a space between them. SQL Server reads
+/// `1eSET` as `1e SET` and `$1SET` as `$1 SET`, and the tokenizer does not.
+fn glued(token: &Token, next: &Token) -> Option<String> {
+    const COLUMNS: &[&str] = &["$ACTION", "$IDENTITY", "$ROWGUID", "$PARTITION"];
+
+    match (token, next) {
+        (Token::Number(number, _), Token::Word(word)) if word.quote_style.is_none() => {
+            Some(format!("{number}{}", word.value))
+        }
+        // `$1.5` is money, and the parser takes `$1$ … $1$` for a text.
+        (Token::Placeholder(number), Token::Word(word)) if word.quote_style.is_none() => {
+            Some(format!("{number}{}", word.value))
+        }
+        (Token::DollarQuotedString(text), _) | (_, Token::DollarQuotedString(text)) => Some(text.to_string()),
+        (Token::Placeholder(text), _) | (_, Token::Placeholder(text)) => {
+            let odd = text.starts_with('$')
+                && text.contains(char::is_alphabetic)
+                && !COLUMNS.contains(&text.to_ascii_uppercase().as_str());
+            odd.then(|| text.clone())
+        }
+        _ => None,
     }
 }
 
@@ -311,8 +356,6 @@ fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
         return Err("A plan is not possible with executable comments (/*! … */).".into());
     }
 
-    let inserts = tokens.first().and_then(|token| bare_word(token)).as_deref() == Some("INSERT");
-
     for (index, token) in tokens.iter().enumerate() {
         // With ANSI_QUOTES, a name can be in double quotes too.
         let name = match token {
@@ -331,7 +374,7 @@ fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
         }
 
         if ACTS_WHILE_PLANNING.contains(&name.as_str())
-            || (name == "LAST_INSERT_ID" && !is_harmless_argument(&tokens[index + 2..], inserts))
+            || (name == "LAST_INSERT_ID" && !is_harmless_argument(tokens, index + 2))
         {
             return Err(format!(
                 "A plan is not possible with {name}, because MySQL can call it while it plans."
@@ -342,18 +385,82 @@ fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the call ends at once, or in an `INSERT` after a column name such as
-/// `t.id`: `ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)` is common and does
-/// nothing in a plan.
-fn is_harmless_argument(after: &[&Token], inserts: bool) -> bool {
-    if !inserts {
-        return after.first() == Some(&&Token::RParen);
+/// Whether the call whose argument starts at `at` has none, or a column name
+/// such as `t.id` after `ON DUPLICATE KEY UPDATE`: `id = LAST_INSERT_ID(id)` is
+/// common there and does nothing in a plan.
+fn is_harmless_argument(tokens: &[&Token], at: usize) -> bool {
+    let (before, after) = tokens.split_at(at);
+
+    if after.first() == Some(&&Token::RParen) {
+        return true;
     }
 
-    after
+    let updates = ["ON", "DUPLICATE", "KEY", "UPDATE"];
+    let updates = before.windows(4).any(|four| {
+        let words = four.iter().map(|token| bare_word(token).unwrap_or_default());
+        words.eq(updates)
+    });
+    // Words with a value of their own, and not that of a column.
+    const VALUES: &[Keyword] = &[
+        Keyword::TRUE,
+        Keyword::FALSE,
+        Keyword::NULL,
+        Keyword::DEFAULT,
+        Keyword::CURRENT_DATE,
+        Keyword::CURRENT_TIME,
+        Keyword::CURRENT_TIMESTAMP,
+        Keyword::CURRENT_USER,
+        Keyword::LOCALTIME,
+        Keyword::LOCALTIMESTAMP,
+    ];
+    const OTHER_VALUES: &[&str] = &["UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"];
+    let part_of_name = |token: &Token| match token {
+        Token::Word(word) => {
+            let value = VALUES.contains(&word.keyword)
+                || OTHER_VALUES.iter().any(|other| word.value.eq_ignore_ascii_case(other));
+            word.quote_style.is_some() || !value
+        }
+        _ => *token == Token::Period,
+    };
+    let end = after.iter().find(|token| !part_of_name(token));
+    updates && end == Some(&&Token::RParen)
+}
+
+/// What `sql` calls on MySQL, each with the database before its name. Words such
+/// as `VALUES (` are among them.
+pub fn called_names(sql: &str) -> Vec<(Option<String>, String)> {
+    let tokens = Tokenizer::new(dialect(Engine::MySql).as_ref(), sql)
+        .tokenize()
+        .unwrap_or_default();
+    let tokens: Vec<&Token> = tokens
         .iter()
-        .find(|token| !matches!(token, Token::Word(_) | Token::Period))
-        .is_some_and(|token| **token == Token::RParen)
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let name = |token: &Token| match token {
+        Token::Word(word) => Some(word.value.clone()),
+        // With ANSI_QUOTES.
+        Token::DoubleQuotedString(text) => Some(text.clone()),
+        _ => None,
+    };
+    let mut names = Vec::new();
+
+    for (index, token) in tokens.iter().enumerate() {
+        if index == 0 || **token != Token::LParen {
+            continue;
+        }
+
+        if let Some(called) = name(tokens[index - 1]) {
+            let database = match index.checked_sub(3) {
+                Some(at) if *tokens[at + 1] == Token::Period => name(tokens[at]),
+                _ => None,
+            };
+            names.push((database, called));
+        }
+    }
+
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Whether the one statement in `sql` is a query, and not `WITH … DELETE`.
@@ -1091,6 +1198,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_number_does_not_hide_the_word_behind_it() {
+        for sql in [
+            "SELECT 1eSET QUOTED_IDENTIFIER OFF",
+            "SELECT $1SET QUOTED_IDENTIFIER OFF",
+            "SELECT $SET QUOTED_IDENTIFIER OFF",
+            "SELECT $1.5eSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1.5eSET PARSEONLY ON",
+            "SELECT $1$SET QUOTED_IDENTIFIER OFF SELECT $1$",
+            "SELECT $$SET QUOTED_IDENTIFIER OFF SELECT $$",
+            "UPDATE t SET a = 1eSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1eEXEC p",
+            "SELECT 1.SET QUOTED_IDENTIFIER OFF",
+            "SELECT 0xSET QUOTED_IDENTIFIER OFF",
+            "SELECT 1e+SET QUOTED_IDENTIFIER OFF",
+            "SELECT 1LSET QUOTED_IDENTIFIER OFF",
+            "SELECT £1SET QUOTED_IDENTIFIER OFF",
+            "SELECT £SET QUOTED_IDENTIFIER OFF",
+            "SELECT 'a'SET QUOTED_IDENTIFIER OFF",
+        ] {
+            assert!(plan(Engine::SqlServer, sql).is_err(), "{sql}");
+        }
+
+        for sql in [
+            "SELECT $1, $1.5, 1e5, 1E-5, 0x1F, 2 AS a, a1, #t1.b FROM #t1",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE OUTPUT $action;",
+        ] {
+            assert_eq!(plan(Engine::SqlServer, sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_the_names_that_mysql_calls() {
+        let called = |sql| -> Vec<String> {
+            let name = |(database, name): (Option<String>, String)| match database {
+                Some(database) => format!("{database}.{name}"),
+                None => name,
+            };
+            called_names(sql).into_iter().map(name).collect()
+        };
+        assert_eq!(
+            called("SELECT h(), d.f (1), `x y` . `é`/* a */(2), \"q\"(3), a FROM t WHERE b IN (h(), 'z(')"),
+            ["IN", "h", "q", "d.f", "x y.é"]
+        );
+        assert!(called("SELECT a FROM t -- f()").is_empty());
+        assert_eq!(called("((SELECT 2h()))"), ["2h"]);
+    }
+
     /// QUOTED_IDENTIFIER and PARSEONLY take effect while the batch is read.
     #[test]
     fn a_plan_sets_only_variables_and_columns_sql_server() {
@@ -1144,6 +1299,11 @@ mod tests {
             "SELECT 1 /*! INTO @v */",
             "SELECT 1 /*M! INTO @v */",
             "SELECT * FROM t, (SELECT LAST_INSERT_ID(99)) d",
+            "INSERT INTO t (id) SELECT a FROM (SELECT LAST_INSERT_ID(TRUE) AS a) d",
+            "INSERT INTO t (id) SELECT id FROM u WHERE a = LAST_INSERT_ID(id)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(TRUE)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(CURRENT_DATE)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(utc_date)",
             "SELECT * FROM t, (SELECT LAST_INSERT_ID(a + 1) FROM u) d",
             "SELECT * FROM t, (SELECT LAST_INSERT_ID(-id) FROM u) d",
             "SELECT * FROM t, (SELECT LAST_INSERT_ID(id) FROM u) d",

@@ -14,7 +14,7 @@ use super::{
     APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
     ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, OPEN_TRANSACTION, ObjectKind,
     ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line,
-    connection_number, is_unreachable_tcp_error, left_out, own_savepoint, settle, statement_label,
+    connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -558,10 +558,8 @@ impl Conn {
 
         for sql in undo {
             if let Err(error) = settle(self.simple(sql), cancel).await {
-                return Err(DbError::lost(format!(
-                    "The connection was closed, because its settings could not be put back: {}",
-                    error.message
-                )));
+                let reason = "The connection was closed, because its settings could not be put back";
+                return Err(not_undone(reason, &error, &outcome));
             }
         }
 
@@ -580,20 +578,34 @@ impl Conn {
         }
 
         // The server refuses the plan of a write in a read-only transaction.
-        let (scope, undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));
+        let (scope, mut undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));
         self.open_scope(&scope, cancel).await?;
         let number = self.number;
-        let outcome = self.ask_plan(sql, cancel).await;
+        let outcome = self.ask_plan(sql, &mut undo, cancel).await;
         self.undo_scope(&undo, number, outcome, cancel).await
     }
 
-    async fn ask_plan(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+    /// A setting that it changes goes into `undo`.
+    async fn ask_plan(&mut self, sql: &str, undo: &mut Vec<String>, cancel: &CancellationToken) -> DbResult<Plan> {
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
+        // The server can run a function to plan with its result. Not all it
+        // does can be undone: rows in MyISAM tables, locks, variables.
+        if let Some(function) = settle(self.stored_function_in(sql), cancel).await? {
+            return Err(DbError::new(format!(
+                "A plan is not possible with {function}, because MySQL can run a stored function while it plans."
+            )));
+        }
+
         let tree = self.ask_explain("TREE", sql, cancel).await.map_err(|error| {
             if error.message.starts_with("ERROR 1791 ") {
                 return DbError::new("Query plans need MySQL 8.0.18 or newer.");
             }
 
-            if error.message.starts_with("ERROR 1792 ") {
+            // Without a function in the text, it is in a view.
+            if error.message.starts_with("ERROR 1792 ") && guard::is_query(Engine::MySql, sql) {
                 let reason = "Without a transaction, DBFinch asks for the plan of a query read-only, and this query \
                               calls a function that writes.";
                 return DbError::new(format!("{reason}\n{}", error.message));
@@ -604,11 +616,50 @@ impl Conn {
 
         // A plain UPDATE or DELETE has no tree.
         if plan::mysql_has_no_tree(&tree) {
+            // Version 2, the default since MySQL 9.5, has no steps for it either.
+            if settle(self.json_version(), cancel).await?.as_deref() == Some("2") {
+                undo.push("SET SESSION explain_json_format_version = 2".to_owned());
+                settle(self.simple("SET SESSION explain_json_format_version = 1"), cancel).await?;
+            }
+
             let json = self.ask_explain("JSON", sql, cancel).await?;
             return Ok(plan::mysql_json(&json));
         }
 
         Ok(plan::mysql_tree(&tree))
+    }
+
+    /// The format of plans as JSON. Servers before 8.3 have only one.
+    async fn json_version(&mut self) -> DbResult<Option<String>> {
+        let sql = "SHOW SESSION VARIABLES LIKE 'explain_json_format_version'";
+        let row: Option<Row> = self.conn()?.query_first(sql).await.map_err(to_error)?;
+        row.map_or(Ok(None), |row| read(&row, 1))
+    }
+
+    /// The first stored function that the text calls itself.
+    async fn stored_function_in(&mut self, sql: &str) -> DbResult<Option<String>> {
+        let names = guard::called_names(sql);
+
+        if names.is_empty() {
+            return Ok(None);
+        }
+
+        let mut either = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+
+        for (database, name) in names {
+            either.push("(routine_schema = COALESCE(?, DATABASE()) AND routine_name = ?)");
+            values.push(database.into());
+            values.push(name.into());
+        }
+
+        let query = format!(
+            "SELECT CONCAT(routine_schema, '.', routine_name) FROM information_schema.routines \
+             WHERE routine_type = 'FUNCTION' AND ({}) LIMIT 1",
+            either.join(" OR ")
+        );
+        let row: Option<Row> = self.conn()?.exec_first(query, values).await.map_err(to_error)?;
+        row.map_or(Ok(None), |row| read(&row, 0))
     }
 
     async fn ask_explain(&mut self, format: &str, sql: &str, cancel: &CancellationToken) -> DbResult<String> {

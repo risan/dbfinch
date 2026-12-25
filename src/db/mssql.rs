@@ -24,8 +24,8 @@ use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
     ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT,
     OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail,
-    check_one_row, connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, settle,
-    statement_label,
+    check_one_row, connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, not_undone,
+    settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -34,9 +34,20 @@ use crate::result::{ColKind, ColumnMeta, binary_preview, cut_long};
 use crate::sqltext::{self, strip_leading_comments};
 
 type TdsClient = Client<Compat<Counted>>;
-const NO_STATE: &str = "The server did not say whether a transaction is open. If this session has SHOWPLAN, NOEXEC or \
-                        PARSEONLY on, turn it off first, for example with SET SHOWPLAN_XML OFF.";
+const NO_STATE: &str = "The server did not say whether a transaction is open. If this session has SHOWPLAN, NOEXEC, \
+                        PARSEONLY or FMTONLY on, turn it off first, for example with SET SHOWPLAN_XML OFF.";
 const SHOWPLAN: &str = "<ShowPlanXML";
+
+/// What a plan needs to know, and must leave as it was.
+struct PlanState {
+    /// Whether a transaction is open.
+    open: bool,
+    text_size: i32,
+    /// Whether the user may see plans in this database.
+    allowed: bool,
+    /// `@@OPTIONS`, such as QUOTED_IDENTIFIER and XACT_ABORT.
+    options: i32,
+}
 const UNEXPECTED: &str = "The server gave an unexpected answer.";
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cancel waits for the rest of a row that has partly arrived.
@@ -542,16 +553,16 @@ impl Conn {
         let first_line = sqltext::line_of(sql, batch.start);
         let number = self.number;
 
-        let (open, text_size, allowed) = settle(self.plan_state(), cancel).await?;
-        self.in_transaction = open;
+        let before = settle(self.plan_state(), cancel).await?;
+        self.in_transaction = before.open;
 
         // Without the permission, or with XACT_ABORT on, a plan that fails
         // rolls the transaction back.
-        if open {
+        if before.open {
             return Err(DbError::new(OPEN_TRANSACTION));
         }
 
-        if !allowed {
+        if !before.allowed {
             return Err(DbError::new(
                 "You have no permission to see plans in this database. It is called SHOWPLAN.",
             ));
@@ -567,26 +578,30 @@ impl Conn {
             return outcome;
         }
 
-        settle(self.showplan_off(text_size), cancel).await.map_err(|error| {
-            DbError::lost(format!(
-                "The connection was closed, because it could not be switched back from plans: {}",
-                error.message
-            ))
+        settle(self.showplan_off(&before), cancel).await.map_err(|error| {
+            let reason = "The connection was closed, because it could not be switched back from plans";
+            not_undone(reason, &error, &outcome)
         })?;
         outcome.map_err(|error| error.with_line_offset(first_line))
     }
 
-    /// Whether a transaction is open, the TEXTSIZE, and whether the user may
-    /// see plans here.
-    async fn plan_state(&mut self) -> DbResult<(bool, i32, bool)> {
+    async fn plan_state(&mut self) -> DbResult<PlanState> {
         let row = self
-            .first_row("SELECT @@TRANCOUNT, @@TEXTSIZE, HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'SHOWPLAN')")
+            .first_row(
+                "SELECT @@TRANCOUNT, @@TEXTSIZE, HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'SHOWPLAN'), \
+                 @@OPTIONS",
+            )
             .await?;
         let state = |row: tiberius::Row| {
             let count: i32 = read(&row, 0).ok()??;
             let text_size: i32 = read(&row, 1).ok()??;
             let allowed: Option<i32> = read(&row, 2).ok()?;
-            Some((count > 0, text_size, allowed == Some(1)))
+            Some(PlanState {
+                open: count > 0,
+                text_size,
+                allowed: allowed == Some(1),
+                options: read(&row, 3).ok()??,
+            })
         };
         row.and_then(state).ok_or_else(|| DbError::new(NO_STATE))
     }
@@ -607,16 +622,17 @@ impl Conn {
         }
     }
 
-    async fn showplan_off(&mut self, text_size: i32) -> DbResult<()> {
+    async fn showplan_off(&mut self, before: &PlanState) -> DbResult<()> {
+        let text_size = before.text_size;
         self.simple("SET SHOWPLAN_XML OFF").await?;
         self.simple(&format!("SET TEXTSIZE {text_size}")).await?;
-        let (open, now, _) = self.plan_state().await?;
-        self.in_transaction = open;
+        let now = self.plan_state().await?;
+        self.in_transaction = now.open;
 
-        if now == text_size {
+        if (now.text_size, now.options) == (text_size, before.options) {
             Ok(())
         } else {
-            Err(DbError::new("SET TEXTSIZE had no effect."))
+            Err(DbError::new("The settings of the session are not what they were."))
         }
     }
 

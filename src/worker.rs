@@ -180,8 +180,8 @@ pub enum Event {
         result: Result<Plan, DbError>,
         elapsed: Duration,
         in_transaction: bool,
-        /// The connection was replaced, so temporary tables and settings are
-        /// gone.
+        /// The connection was replaced or closed, so temporary tables and
+        /// settings are gone.
         new_connection: bool,
         /// The server rolled back the transaction that was open.
         transaction_lost: bool,
@@ -743,7 +743,7 @@ async fn session_task(
                     result,
                     elapsed: started.elapsed(),
                     in_transaction: session.in_transaction,
-                    new_connection: number.is_some() && now.is_some() && now != number,
+                    new_connection: number.is_some() && now != number,
                     transaction_lost,
                 });
             }

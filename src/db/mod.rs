@@ -137,6 +137,19 @@ fn own_savepoint() -> String {
     format!("dbfinch_{}", crate::config::new_id())
 }
 
+/// Why a plan cost the connection, with what had gone wrong before.
+fn not_undone<T>(reason: &str, error: &DbError, outcome: &DbResult<T>) -> DbError {
+    let mut text = format!("{reason}: {}", error.message);
+
+    if let Err(first) = outcome
+        && !first.is_cancelled()
+    {
+        text.push_str(&format!("\nBefore that: {}", first.message));
+    }
+
+    DbError::lost(text)
+}
+
 /// Waits for a short command around an export or a plan. A cancel does not cut it off at
 /// once, because the session would be lost with it.
 async fn settle<T>(work: impl Future<Output = DbResult<T>>, cancel: &CancellationToken) -> DbResult<T> {

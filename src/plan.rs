@@ -73,11 +73,23 @@ impl Plan {
             let mut steps = statements.iter().flat_map(|statement| &statement.steps);
             steps.any(|step| step.depth >= MAX_DEPTH)
         };
-        let (statements, problem) = match statements {
+        let last = |label: &str| {
+            NUMBERS.iter().any(|(_, number)| *number == label)
+                || matches!(
+                    label,
+                    "Parallel Aware" | "Scan Direction" | "Startup Cost" | "Plan Width"
+                )
+        };
+        let (mut statements, problem) = match statements {
             Ok(statements) if too_deep(&statements) => (Vec::new(), Some(TOO_DEEP.to_owned())),
             Ok(statements) => (statements, None),
             Err(problem) => (Vec::new(), Some(problem)),
         };
+
+        for step in statements.iter_mut().flat_map(|statement| &mut statement.steps) {
+            // Conditions come before numbers.
+            step.details.sort_by_key(|(label, _)| last(label));
+        }
 
         Self {
             statements,
@@ -103,11 +115,6 @@ pub fn sql_server(xml: &str) -> Plan {
 
         for statement in &mut statements {
             share_costs(&mut statement.steps);
-
-            for step in &mut statement.steps {
-                step.details
-                    .sort_by_key(|(label, _)| NUMBERS.iter().any(|(_, number)| number == label));
-            }
         }
 
         Ok(statements)
@@ -237,10 +244,16 @@ fn rel_op(node: Xml, depth: usize) -> Step {
     let physical = node.attribute("PhysicalOp").unwrap_or("Step");
     let logical = node.attribute("LogicalOp").unwrap_or(physical);
     let lookup = node.children().any(|child| is_on(child, "Lookup"));
+    let columnstore = node
+        .children()
+        .any(|child| child.attribute("Storage") == Some("ColumnStore"));
     let mut details = Vec::new();
 
-    let name = if lookup {
+    // A lookup in a table without a clustered index says "RID Lookup" itself.
+    let name = if lookup && physical == "Clustered Index Seek" {
         "Key Lookup".to_owned()
+    } else if physical.ends_with("Index Scan") && columnstore {
+        "Columnstore Index Scan".to_owned()
     } else if logical == physical {
         physical.to_owned()
     } else {
@@ -1149,6 +1162,15 @@ mod tests {
             "<RelOp PhysicalOp='Clustered Index Seek' LogicalOp='Clustered Index Seek'><IndexScan Lookup='1'/></RelOp>";
         let xml = format!("<ShowPlanXML><StmtSimple StatementText='x'>{lookup}</StmtSimple></ShowPlanXML>");
         assert_eq!(sql_server(&xml).statements[0].steps[0].name, "Key Lookup");
+        let heap = xml.replace("Clustered Index Seek", "RID Lookup");
+        assert_eq!(sql_server(&heap).statements[0].steps[0].name, "RID Lookup");
+        let columns = xml
+            .replace("Index Seek", "Index Scan")
+            .replace("Lookup=", "Storage='ColumnStore' Lookup=");
+        assert_eq!(
+            sql_server(&columns).statements[0].steps[0].name,
+            "Columnstore Index Scan"
+        );
     }
 
     #[test]
@@ -1190,6 +1212,10 @@ mod tests {
             ]
         );
         assert_eq!(details(&delete.statements[0].steps[1], "Index Cond"), ["(id = 5)"]);
+        assert_eq!(
+            delete.statements[0].steps[1].details[0].0, "Index Cond",
+            "it comes first"
+        );
         // A step can cost more than the one above it, so there are no shares.
         let limit = postgres(saved!("postgres_limit.json"));
         let costs: Vec<f64> = limit.statements[0].steps.iter().filter_map(|step| step.cost).collect();
