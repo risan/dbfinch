@@ -4,6 +4,7 @@ pub mod mssql;
 mod mssql_messages;
 pub mod mysql;
 pub mod pg;
+mod script;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -298,18 +299,12 @@ impl ScriptOf {
             ScriptOf::Routine(routine) => &routine.name,
         }
     }
-
-    /// Whether DBFinch can write it for this engine.
-    pub fn is_available(&self, engine: Engine) -> bool {
-        engine == Engine::MySql || !matches!(self, ScriptOf::Table(_))
-    }
 }
 
 const OBJECT_GONE: &str = "It no longer exists. Refresh the tree.";
-const NO_TABLE_SCRIPT: &str = "DBFinch cannot write the CREATE script of a table of this engine.";
 const MAY_NOT_READ: &str = "Your user may not read this definition.";
 const TABLE_GONE: &str = "The table no longer exists. Refresh the tree.";
-const TABLE_LOCKED: &str = "Another session is changing this table. Try again when it is done.";
+const TABLE_LOCKED: &str = "Another session is changing this or another table. Try again when it is done.";
 
 /// Says in plain words that a lock kept the server from answering.
 fn explain_lock(engine: Engine, error: DbError) -> DbError {

@@ -19,9 +19,10 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
 use super::mssql_messages::MessageCapture;
+use super::script::{self, CatalogRow, SqlServerTable};
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_TABLE_SCRIPT, OBJECT_GONE, ONE_RESULT, ObjectKind,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, OBJECT_GONE, ONE_RESULT, ObjectKind,
     ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, connection_number,
     is_unreachable_tcp_error, left_out, mentions_transaction_control, settle, statement_label,
 };
@@ -922,8 +923,8 @@ impl Conn {
               UNION ALL SELECT DISTINCT 4, 'extended properties' FROM o JOIN sys.extended_properties e ON e.class = 1 AND e.major_id = o.object_id \
             ) x ORDER BY x.place, x.thing";
 
-        if let ScriptOf::Table(_) = object {
-            return Err(DbError::new(NO_TABLE_SCRIPT));
+        if let ScriptOf::Table(name) = object {
+            return self.table_script(schema, name).await;
         }
 
         let results = self.results(SQL, &[&schema, &object.name()]).await?;
@@ -957,6 +958,118 @@ impl Conn {
         }
 
         Ok(notes + &missing + definition)
+    }
+
+    async fn table_script(&mut self, schema: &str, table: &str) -> DbResult<String> {
+        // Whole rows, so that a setting of a newer server is noticed.
+        const SQL: &str = "\
+            DECLARE @id int = (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id \
+              WHERE s.name = @P1 AND t.name = @P2); \
+            SELECT @id, HAS_PERMS_BY_NAME(QUOTENAME(@P1) + N'.' + QUOTENAME(@P2), N'OBJECT', N'VIEW DEFINITION'), \
+              HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N'DATABASE', N'VIEW DEFINITION'), \
+              CASE WHEN OBJECT_ID('sys.sensitivity_classifications') IS NULL THEN 1 \
+                ELSE HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N'DATABASE', N'VIEW ANY SENSITIVITY CLASSIFICATION') END; \
+            SELECT t.*, CASE WHEN d.is_default = 0 THEN d.name END AS x_lob_space \
+              FROM sys.tables t LEFT JOIN sys.data_spaces d ON d.data_space_id = t.lob_data_space_id WHERE t.object_id = @id; \
+            SELECT c.*, ty.name AS x_type, SCHEMA_NAME(ty.schema_id) AS x_type_schema, ty.is_user_defined AS x_user_type, \
+                TYPE_NAME(c.system_type_id) AS x_base_type, \
+                CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) AS x_database_collation, \
+                cc.definition AS x_computed, cc.is_persisted AS x_persisted, \
+                CAST(ic.seed_value AS nvarchar(60)) AS x_seed, CAST(ic.increment_value AS nvarchar(60)) AS x_increment, \
+                ic.is_not_for_replication AS x_not_for_replication \
+              FROM sys.columns c LEFT JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
+              LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+              LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
+              WHERE c.object_id = @id ORDER BY c.column_id; \
+            SELECT * FROM sys.default_constraints WHERE parent_object_id = @id; \
+            SELECT * FROM sys.check_constraints WHERE parent_object_id = @id ORDER BY name; \
+            SELECT i.*, d.type AS x_space_type, CASE WHEN d.is_default = 0 AND d.type <> 'PS' THEN d.name END AS x_space, \
+                k.type AS x_key, k.is_system_named AS x_key_system_named, st.no_recompute AS x_no_recompute \
+              FROM sys.indexes i LEFT JOIN sys.data_spaces d ON d.data_space_id = i.data_space_id \
+              LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id AND k.unique_index_id = i.index_id \
+              LEFT JOIN sys.stats st ON st.object_id = i.object_id AND st.stats_id = i.index_id \
+              WHERE i.object_id = @id AND i.is_hypothetical = 0 ORDER BY i.index_id; \
+            SELECT ic.*, c.name AS x_name FROM sys.index_columns ic \
+              LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+              WHERE ic.object_id = @id ORDER BY ic.index_id, ic.key_ordinal, ic.index_column_id; \
+            SELECT * FROM sys.partitions WHERE object_id = @id AND partition_number = 1; \
+            SELECT * FROM sys.stats WHERE object_id = @id AND user_created = 0 AND auto_created = 0; \
+            SELECT f.*, SCHEMA_NAME(r.schema_id) AS x_ref_schema, r.name AS x_ref_table \
+              FROM sys.foreign_keys f LEFT JOIN sys.objects r ON r.object_id = f.referenced_object_id \
+              WHERE f.parent_object_id = @id ORDER BY f.name; \
+            SELECT fc.*, c.name AS x_column, rc.name AS x_ref_column FROM sys.foreign_key_columns fc \
+              LEFT JOIN sys.columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id \
+              LEFT JOIN sys.columns rc ON rc.object_id = fc.referenced_object_id AND rc.column_id = fc.referenced_column_id \
+              WHERE fc.parent_object_id = @id ORDER BY fc.constraint_object_id, fc.constraint_column_id; \
+            SELECT x.thing FROM ( \
+              SELECT 1 AS place, CAST('trigger ' + name AS nvarchar(200)) AS thing FROM sys.triggers WHERE parent_id = @id \
+              UNION ALL SELECT 2, 'statistics ' + name FROM sys.stats WHERE object_id = @id AND user_created = 1 \
+              UNION ALL SELECT 3, 'the full-text index' FROM sys.fulltext_indexes WHERE object_id = @id \
+              UNION ALL SELECT 4, 'change tracking' FROM sys.change_tracking_tables WHERE object_id = @id \
+              UNION ALL SELECT DISTINCT 5, 'permissions' FROM sys.database_permissions WHERE class = 1 AND major_id = @id \
+              UNION ALL SELECT DISTINCT 6, 'extended properties' FROM sys.extended_properties \
+                WHERE class IN (1, 7) AND (major_id = @id OR major_id IN (SELECT object_id FROM sys.objects WHERE parent_object_id = @id)) \
+            ) x ORDER BY x.place, x.thing; \
+            IF OBJECT_ID('sys.security_predicates') IS NOT NULL \
+              SELECT DISTINCT CAST('security policy ' + OBJECT_NAME(object_id) AS nvarchar(200)) \
+                FROM sys.security_predicates WHERE target_object_id = @id; \
+            IF OBJECT_ID('sys.sensitivity_classifications') IS NOT NULL \
+              SELECT DISTINCT CAST('sensitivity classifications' AS nvarchar(200)) \
+                FROM sys.sensitivity_classifications WHERE class = 1 AND major_id = @id";
+        // The server would go on after a lock timeout, and each statement would
+        // wait again.
+        let batch = format!("BEGIN TRY {SQL}; END TRY BEGIN CATCH THROW; END CATCH");
+        let mut results = self.results(&batch, &[&schema, &table]).await?.into_iter();
+        let mut next = || results.next().unwrap_or_default();
+        let found = next();
+        let Some(found) = found.first() else {
+            return Err(DbError::new(UNEXPECTED));
+        };
+
+        if read::<i32>(found, 0)?.is_none() {
+            return Err(DbError::new(OBJECT_GONE));
+        }
+
+        // Without it the server leaves out rows and texts.
+        if read::<i32>(found, 1)? != Some(1) {
+            return Err(DbError::new(MAY_NOT_READ));
+        }
+
+        let mut rows = || next().iter().map(catalog_row).collect::<Vec<_>>();
+        let whole = rows().pop().ok_or_else(|| DbError::new(OBJECT_GONE))?;
+        let mut source = SqlServerTable {
+            schema: schema.to_owned(),
+            name: table.to_owned(),
+            table: whole,
+            columns: rows(),
+            defaults: rows(),
+            checks: rows(),
+            indexes: rows(),
+            index_columns: rows(),
+            partitions: rows(),
+            statistics: rows(),
+            foreign_keys: rows(),
+            foreign_key_columns: rows(),
+            missing: Vec::new(),
+        };
+
+        for row in results.flatten() {
+            source.missing.push(text(&row, 0)?);
+        }
+
+        if read::<i32>(found, 2)? != Some(1) {
+            source
+                .missing
+                .push("security policies and permissions that your user may not see".into());
+        }
+
+        if read::<i32>(found, 3)? != Some(1) {
+            source
+                .missing
+                .push("sensitivity classifications that your user may not see".into());
+        }
+
+        script::sql_server(source)
     }
 
     /// Runs a batch and reads all its results.
@@ -1160,6 +1273,14 @@ fn read<'a, T: FromSql<'a>>(row: &'a tiberius::Row, column: usize) -> DbResult<O
     row.try_get(column).map_err(to_error)
 }
 
+fn catalog_row(row: &tiberius::Row) -> CatalogRow {
+    let name = |column: &tiberius::Column| column.name().to_owned();
+    CatalogRow::new(
+        row.cells()
+            .map(|(column, data)| (name(column), full_text(data).map(Cow::into_owned))),
+    )
+}
+
 /// Empty for NULL.
 fn text(row: &tiberius::Row, column: usize) -> DbResult<String> {
     Ok(read::<&str>(row, column)?.unwrap_or_default().to_owned())
@@ -1319,7 +1440,7 @@ fn chunk_kind(statement: &Statement) -> ChunkKind {
     }
 }
 
-fn full_type_name(type_name: &str, max_length: i16, precision: u8, scale: u8) -> String {
+pub(super) fn full_type_name(type_name: &str, max_length: i16, precision: u8, scale: u8) -> String {
     match type_name {
         "varchar" | "char" | "varbinary" | "binary" => {
             if max_length < 0 {
@@ -1336,6 +1457,7 @@ fn full_type_name(type_name: &str, max_length: i16, precision: u8, scale: u8) ->
             }
         }
         "decimal" | "numeric" => format!("{type_name}({precision},{scale})"),
+        "datetime2" | "datetimeoffset" | "time" => format!("{type_name}({scale})"),
         _ => type_name.to_owned(),
     }
 }
@@ -1675,5 +1797,7 @@ mod tests {
         assert_eq!(full_type_name("nvarchar", 100, 0, 0), "nvarchar(50)");
         assert_eq!(full_type_name("varchar", -1, 0, 0), "varchar(max)");
         assert_eq!(full_type_name("decimal", 9, 18, 2), "decimal(18,2)");
+        assert_eq!(full_type_name("datetime2", 7, 23, 3), "datetime2(3)");
+        assert_eq!(full_type_name("datetime", 8, 23, 3), "datetime");
     }
 }

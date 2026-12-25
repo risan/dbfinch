@@ -1,6 +1,8 @@
 //! What the tree shows of a table: indexes and foreign keys, against the live
 //! servers.
 
+mod scripts;
+
 use std::time::{Duration, Instant};
 
 use dbfinch::config::{AppDirs, Connection, Engine};
@@ -135,6 +137,7 @@ pub async fn sql_server(request: &ConnectRequest) {
 
     shared(&SQL_SERVER, request, &mut client).await;
     sql_server_definitions(&mut client).await;
+    scripts::sql_server(request).await;
 }
 
 pub async fn postgres(request: &ConnectRequest) {
@@ -257,6 +260,7 @@ pub async fn postgres(request: &ConnectRequest) {
 
     shared(&POSTGRES, request, &mut client).await;
     postgres_definitions(&mut client).await;
+    scripts::postgres(request).await;
     run(&mut client, "DROP SCHEMA jbdb_scratch_2 CASCADE").await;
 }
 
@@ -521,6 +525,8 @@ async fn read_only(dialect: &Dialect, client: &mut DbClient) {
 /// An open ALTER in a tab must not hold up the tree for long.
 async fn locked(dialect: &Dialect, request: &ConnectRequest, client: &mut DbClient) {
     let mut other = connect(request).await;
+    let table = ScriptOf::Table("detail".into());
+    let whole = client.create_script(dialect.schema, &table).await.expect("a script");
 
     for sql in dialect.lock {
         run(&mut other, sql).await;
@@ -538,9 +544,19 @@ async fn locked(dialect: &Dialect, request: &ConnectRequest, client: &mut DbClie
         answer.as_ref().map_or_else(|e| e.message.clone(), |_| "read".into())
     );
 
+    // A script is refused or whole.
+    let script = tokio::time::timeout(Duration::from_secs(8), client.create_script(dialect.schema, &table))
+        .await
+        .unwrap_or_else(|_| panic!("{:?}: the script waits for the lock", dialect.engine));
+
+    match script {
+        Ok(script) => assert_eq!(script, whole),
+        Err(e) => assert!(!e.lost && e.message.starts_with("Another session"), "{}", e.message),
+    }
+
     if let Err(DbError { message, lost, .. }) = answer {
         assert!(
-            message.starts_with("Another session is changing this table."),
+            message.starts_with("Another session is changing this or another table."),
             "{message}"
         );
         assert!(!lost);
@@ -802,13 +818,6 @@ async fn sql_server_definitions(client: &mut DbClient) {
         "is encrypted, or your user may not read it",
     )
     .await;
-    refused(
-        client,
-        "dbo",
-        &ScriptOf::Table("detail".into()),
-        "CREATE script of a table",
-    )
-    .await;
 
     let nulls = client.create_script("dbo", &view("old_nulls")).await.unwrap();
     assert!(nulls.starts_with("-- Made with SET ANSI_NULLS OFF."), "{nulls}");
@@ -857,13 +866,20 @@ async fn sql_server_definitions(client: &mut DbClient) {
 async fn postgres_definitions(client: &mut DbClient) {
     use RoutineKind::{Function, Procedure};
 
+    let version = run(client, "SELECT current_setting('server_version_num')::int >= 140000").await;
+    let atomic = if version.cell(0, 0, 0).as_deref() == Some("true") {
+        "CREATE FUNCTION jbdb_scratch_3.atomic() RETURNS bigint BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; SELECT count(*) FROM jbdb_scratch.detail; END"
+    } else {
+        "CREATE FUNCTION jbdb_scratch_3.atomic() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM jbdb_scratch.detail $$"
+    };
+
     for sql in [
         "DROP SCHEMA IF EXISTS jbdb_scratch_3 CASCADE",
         "CREATE SCHEMA jbdb_scratch_3",
         "CREATE FUNCTION jbdb_scratch_3.\"f é\"(x int) RETURNS int LANGUAGE sql AS $$ SELECT x; SELECT x + 1; $$",
         "CREATE FUNCTION jbdb_scratch_3.\"f é\"(x text, y int DEFAULT 3) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$",
         "CREATE PROCEDURE jbdb_scratch_3.p(INOUT x int) LANGUAGE plpgsql AS $$ BEGIN x := 1; END $$",
-        "CREATE FUNCTION jbdb_scratch_3.atomic() RETURNS bigint BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; SELECT count(*) FROM jbdb_scratch.detail; END",
+        atomic,
         "CREATE AGGREGATE jbdb_scratch_3.agg(int) (SFUNC = int4pl, STYPE = int)",
         "CREATE VIEW jbdb_scratch_3.\"v \"\"é\" WITH (security_barrier, check_option = local) AS SELECT id, b AS \"b c\" FROM jbdb_scratch.detail WHERE a > 1",
         "CREATE MATERIALIZED VIEW jbdb_scratch_3.m WITH (fillfactor = 70) AS SELECT id, a FROM jbdb_scratch.detail WITH NO DATA",
@@ -919,13 +935,6 @@ async fn postgres_definitions(client: &mut DbClient) {
     )
     .await;
     assert!(!script.contains("NO DATA"));
-    refused(
-        client,
-        "jbdb_scratch",
-        &ScriptOf::Table("detail".into()),
-        "CREATE script of a table",
-    )
-    .await;
 
     for sql in [
         "CREATE FUNCTION nothing() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",

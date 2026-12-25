@@ -38,7 +38,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 ## What it does
 
 - **Browse** databases, schemas, tables, views, columns, indexes, foreign keys, procedures and functions. Sort and filter a table from its header and cells, and go from a foreign key to the row it points to.
-- **See how it was made.** Copy or open the `CREATE` script of a view, procedure or function, and of a table in MySQL.
+- **See how it was made.** Copy or open the `CREATE` script of a table, view, procedure or function. A comment at the top names what it leaves out, such as triggers. For MySQL it does not mention permissions.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
 - **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
