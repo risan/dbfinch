@@ -20,6 +20,7 @@
 
 **Fixed**
 
+- Windows Credential Manager can lose a change without an error, for example a deleted password. DBFinch now checks each change, tries again, and tells you if that did not work.
 - Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
 - The window opens where it was, and as large, when DBFinch was closed while minimized. It used to come back small, in a corner of the screen.
 - SQL Server: with a login whose language writes the day first, such as British, a date in a `datetime` or `smalldatetime` column could swap its day and month: when you saved an edited cell, filtered by a cell, or ran rows copied as `INSERT`. Dates are now sent in a form that every login reads the same.

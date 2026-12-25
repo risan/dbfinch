@@ -841,7 +841,17 @@ pub fn port_dot(ui: &mut Ui, palette: &Palette, up: bool, connection: &Connectio
 
 pub fn delete_connection(app: &mut App, id: &str) {
     app.connections.retain(|c| c.id != id);
-    let _ = secrets::delete_password(id);
+
+    if let Err(error) = secrets::delete_password(id) {
+        app.dialogs.push(Dialog::Notice {
+            title: "The password is still saved".into(),
+            text: format!(
+                "{error}\n\nTo remove it yourself, open Credential Manager in Windows, choose Windows Credentials \
+                 and remove the entry that ends with {id}."
+            ),
+        });
+    }
+
     app.forget_sessions(id);
 
     if app.current.as_deref() == Some(id) {
