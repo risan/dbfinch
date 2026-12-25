@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 use egui::{Align2, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::config::Engine;
+use crate::db::ForeignKey;
 use crate::editsql::{EditTarget, RowEdit, TableView};
 use crate::export::{self, Selection};
 use crate::result::{ColumnMeta, ResultTable, is_cut};
@@ -251,10 +252,35 @@ pub enum GridAction {
     Sort(Option<(String, bool)>),
     /// Show only the rows that match a condition.
     Filter(String),
+    /// Show the rows of another table that match a condition.
+    Follow {
+        schema: String,
+        table: String,
+        condition: String,
+    },
     /// Save the loaded rows.
     SaveCsv,
     /// Read all rows again and save them.
     ExportCsv,
+}
+
+/// A foreign key whose columns are all in the result.
+pub struct Link<'a> {
+    /// The result column of each key column.
+    columns: Vec<usize>,
+    target: &'a ForeignKey,
+}
+
+/// The foreign keys that the rows of a table view can follow.
+pub fn links<'a>(columns: &[ColumnMeta], keys: &'a [ForeignKey]) -> Vec<Link<'a>> {
+    keys.iter()
+        .filter(|target| !target.period)
+        .filter_map(|target| {
+            let place = |name: &String| columns.iter().position(|c| c.name == *name);
+            let columns = target.columns.iter().map(place).collect::<Option<Vec<_>>>()?;
+            Some(Link { columns, target })
+        })
+        .collect()
 }
 
 pub struct GridInput<'a> {
@@ -265,6 +291,8 @@ pub struct GridInput<'a> {
     pub table_name: String,
     /// Set when the table can be sorted and filtered on the server.
     pub view: Option<&'a TableView>,
+    /// The foreign keys that a cell can follow to another table.
+    pub links: Vec<Link<'a>>,
     /// Why all rows of this result cannot be exported now.
     pub export_blocked: Option<String>,
 }
@@ -1016,6 +1044,54 @@ fn keyboard(
     }
 }
 
+/// One line for each foreign key of the column: opens the row it points to.
+fn follow_items(ui: &mut Ui, input: &GridInput<'_>, (row, col): (usize, usize), actions: &mut Vec<GridAction>) {
+    use egui_phosphor::regular as icon;
+
+    for link in input.links.iter().filter(|link| link.columns.contains(&col)) {
+        let target = link.target;
+        let values: Vec<_> = link
+            .columns
+            .iter()
+            .zip(&target.ref_columns)
+            .map(|(col, name)| (name.as_str(), input.table.columns[*col].kind, display(input, row, *col)))
+            .collect();
+        let shown: Vec<String> = values
+            .iter()
+            .map(|(name, _, value)| format!("{name} = {}", value.map_or("NULL".into(), |v| first_line(v, 24))))
+            .collect();
+        let condition = export::key_condition(input.engine, &values);
+        // The values that a new row does not name come from the server.
+        let reason = if row >= input.table.row_count() {
+            Some("Apply the new row first")
+        } else if values.iter().any(|(_, _, value)| value.is_none()) {
+            Some("This row points to nothing")
+        } else if condition.is_none() {
+            Some("The value is not fully loaded")
+        } else {
+            None
+        };
+        let label = format!(
+            "{}  Go to {} where {}",
+            icon::ARROW_RIGHT,
+            target.ref_table,
+            shown.join(" and ")
+        );
+        let item = ui
+            .add_enabled(reason.is_none(), egui::Button::new(label))
+            .on_disabled_hover_text(reason.unwrap_or_default());
+
+        if item.clicked() {
+            actions.extend(condition.map(|condition| GridAction::Follow {
+                schema: target.ref_schema.clone(),
+                table: target.ref_table.clone(),
+                condition,
+            }));
+            ui.close();
+        }
+    }
+}
+
 fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, actions: &mut Vec<GridAction>) {
     use egui_phosphor::regular as icon;
 
@@ -1095,6 +1171,13 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
         }
     }
 
+    if let Some(cell) = state.cursor
+        && input.links.iter().any(|link| link.columns.contains(&cell.1))
+    {
+        ui.separator();
+        follow_items(ui, input, cell, actions);
+    }
+
     if let Some((row, col)) = state.cursor
         && input.table.get(row, col).is_some_and(is_cut)
     {
@@ -1167,6 +1250,179 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
 mod tests {
     use super::*;
     use crate::result::{ColKind, ColumnMeta};
+
+    use crate::db::TableDetail;
+    use crate::ui::app::{Detail, TabKind};
+    use crate::ui::test_window::Window;
+
+    /// The tab of `users (id, name)` with one row, whose names are foreign keys.
+    fn users(keys: Vec<ForeignKey>) -> Window {
+        let mut window = Window::new("SELECT 1");
+        window.app.activate(0);
+        let detail = Detail::Ready(TableDetail {
+            foreign_keys: keys,
+            ..Default::default()
+        });
+        let cache = window.app.cache_mut().unwrap();
+        cache.details.insert(("public".into(), "users".into()), detail);
+        window.wait();
+        window
+    }
+
+    fn key(columns: &[&str], table: &str, ref_columns: &[&str]) -> ForeignKey {
+        let list = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        ForeignKey {
+            name: format!("to_{table}"),
+            columns: list(columns),
+            ref_schema: "other".into(),
+            ref_table: table.into(),
+            ref_columns: list(ref_columns),
+            ..Default::default()
+        }
+    }
+
+    /// The lines of the menu of a cell that lead to other tables.
+    fn follow_lines(window: &mut Window, cell: &str) -> Vec<String> {
+        window.menu_at(window.place(cell).center());
+        let lines = window.texts.iter().filter(|(text, _)| text.contains("Go to"));
+        lines
+            .map(|(text, _)| text[text.find("Go to").unwrap()..].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_cell_leads_to_the_row_of_its_foreign_key() {
+        let keys = vec![
+            key(&["name"], "people", &["full name"]),
+            key(&["id", "name"], "pairs", &["a", "b"]),
+            key(&["gone"], "missing", &["id"]),
+        ];
+        let mut window = users(keys);
+        let lines = follow_lines(&mut window, "Zoë");
+        assert_eq!(
+            lines,
+            [
+                "Go to people where full name = Zoë",
+                "Go to pairs where a = 1 and b = Zoë"
+            ]
+        );
+        let tabs = window.app.tabs.len();
+        window.click_at(window.place("a = 1 and b = Zoë").center());
+        assert_eq!(window.app.tabs.len(), tabs + 1);
+        let tab = window.app.active_tab().unwrap();
+        assert_eq!(
+            tab.kind,
+            TabKind::Table {
+                schema: "other".into(),
+                table: "pairs".into()
+            }
+        );
+        let limit = window.app.settings.table_rows;
+        assert_eq!(
+            tab.editor.text,
+            format!("SELECT * FROM \"other\".\"pairs\" WHERE \"a\" = '1' AND \"b\" = 'Zoë' LIMIT {limit}")
+        );
+
+        // The row that the user came from is where it was.
+        window.app.activate(0);
+        window.wait();
+        window.menu_at(window.place("id").center() + vec2(0.0, HEADER_HEIGHT));
+        assert!(!window.texts.iter().any(|(text, _)| text.contains("Go to people")));
+        assert!(window.texts.iter().any(|(text, _)| text.contains("Go to pairs")));
+    }
+
+    #[test]
+    fn an_edited_value_is_followed_as_shown() {
+        let mut window = users(vec![key(&["name"], "people", &["id"])]);
+        let tab = &mut window.app.tabs[0];
+        let table = &tab.results[0].table;
+        tab.edit.as_mut().unwrap().set(table, 0, 1, Some("Bob".into()));
+        window.wait();
+        assert_eq!(follow_lines(&mut window, "Bob"), ["Go to people where id = Bob"]);
+        window.click_at(window.place("where id = Bob").center());
+        assert!(window.app.active_tab().unwrap().editor.text.contains("\"id\" = 'Bob'"));
+        assert_eq!(window.app.tabs[0].pending_edits(), 1, "the edit stays");
+    }
+
+    #[test]
+    fn a_row_without_a_whole_value_leads_nowhere() {
+        let keys = || vec![key(&["name"], "people", &["id"])];
+        let cut = crate::result::cut_long(&"x".repeat(5000)).into_owned();
+
+        for value in [None, Some(cut)] {
+            let mut window = users(keys());
+            let tab = &mut window.app.tabs[0];
+            let table = &tab.results[0].table;
+            tab.edit.as_mut().unwrap().set(table, 0, 1, value);
+            window.wait();
+            let cell = window.place("name").center() + vec2(0.0, HEADER_HEIGHT);
+            window.menu_at(cell);
+            let tabs = window.app.tabs.len();
+            let line = window.texts.iter().find(|(text, _)| text.contains("Go to people"));
+            let line = line.expect("the line shows why").1;
+            window.click_at(line.center());
+            assert_eq!(window.app.tabs.len(), tabs);
+        }
+
+        // The server fills in what a new row does not name.
+        let mut window = users(keys());
+        let edit = window.app.tabs[0].edit.as_mut().unwrap();
+        edit.added.push(BTreeMap::from([(1, Some("new one".into()))]));
+        window.wait();
+        assert_eq!(
+            follow_lines(&mut window, "new one"),
+            ["Go to people where id = new one"]
+        );
+        let tabs = window.app.tabs.len();
+        window.click_at(window.place("where id = new one").center());
+        assert_eq!(window.app.tabs.len(), tabs);
+    }
+
+    #[test]
+    fn only_the_unchanged_rows_of_a_table_lead_on() {
+        let mut window = users(vec![key(&["name"], "people", &["id"])]);
+        window.app.tabs[0]
+            .editor
+            .set_text("SELECT id, id AS name FROM users".into());
+        window.wait();
+        assert!(follow_lines(&mut window, "Zoë").is_empty());
+    }
+
+    #[test]
+    fn rows_of_an_older_server_lead_nowhere() {
+        let mut window = users(vec![key(&["name"], "people", &["id"])]);
+        assert_eq!(follow_lines(&mut window, "Zoë").len(), 1);
+        window.press(crate::ui::test_window::NONE, egui::Key::Escape);
+        let connection = window.app.connections[0].id.clone();
+        let cache = std::mem::take(&mut window.app.caches);
+        window.app.forget_sessions(&connection);
+        window.app.caches = cache;
+        window.wait();
+        assert!(follow_lines(&mut window, "Zoë").is_empty());
+    }
+
+    #[test]
+    fn a_key_with_a_period_leads_nowhere() {
+        let period = ForeignKey {
+            period: true,
+            ..key(&["name"], "people", &["id"])
+        };
+        let mut window = users(vec![period]);
+        assert!(follow_lines(&mut window, "Zoë").is_empty());
+    }
+
+    #[test]
+    fn a_read_only_connection_can_follow_keys() {
+        let mut window = users(vec![key(&["name"], "people", &["id"])]);
+        window.app.connections[0].read_only = true;
+        window.app.prepare_table_edit(0);
+        window.wait();
+        assert!(window.app.tabs[0].edit.is_none());
+        assert_eq!(follow_lines(&mut window, "Zoë"), ["Go to people where id = Zoë"]);
+        window.click_at(window.place("where id = Zoë").center());
+        let tab = window.app.active_tab().unwrap();
+        assert!(tab.is_running() && tab.error.is_none());
+    }
 
     fn table() -> ResultTable {
         let mut table = ResultTable::new(vec![

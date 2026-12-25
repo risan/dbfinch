@@ -672,6 +672,9 @@ mod tests {
                     && app.looking.result.is_none()
                     && !app.tabs.iter().any(reloading)
                 {
+                    // It can end in the last frame, and a new dialog shows its
+                    // buttons only in the frame after that.
+                    self.wait();
                     return;
                 }
 

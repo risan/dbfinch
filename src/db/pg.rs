@@ -16,9 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink, TxVerb, check_one_row,
-    connection_number, export_savepoint, is_unreachable_tcp_error, mentions_transaction_control, settle,
-    statement_label, transaction_verb,
+    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ONE_RESULT, ObjectKind, ParamStatement, Sink,
+    TABLE_GONE, TableDetail, TxVerb, check_one_row, connection_number, export_savepoint, is_unreachable_tcp_error,
+    mentions_transaction_control, settle, statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -45,6 +45,8 @@ pub struct Conn {
     notices: Arc<Mutex<Notices>>,
     in_transaction: bool,
     number: u64,
+    /// The major version, or 0 when the server does not say.
+    version: u32,
 }
 
 const MAX_NOTICES: usize = 1_000;
@@ -167,8 +169,10 @@ impl Conn {
             notices,
             in_transaction: false,
             number: connection_number(),
+            version: 0,
         };
         let version = conn.scalar("SHOW server_version").await?.unwrap_or_default();
+        conn.version = major_version(&version);
         let short = version.split_whitespace().next().unwrap_or("").to_owned();
         Ok((conn, format!("PostgreSQL {short}")))
     }
@@ -851,6 +855,106 @@ impl Conn {
             .collect()
     }
 
+    /// Reads the catalog in a transaction of its own. In it the server writes
+    /// the schema of every name, and gives up on a lock after 5 seconds. What
+    /// the session had set is back afterwards.
+    async fn reading_catalog<T>(&mut self, work: impl AsyncFnOnce(&Client) -> DbResult<T>) -> DbResult<T> {
+        // `BEGIN` would join an open transaction, and `ROLLBACK` would end it.
+        if self.in_transaction {
+            return Err(DbError::new("Commit or roll back the open transaction first."));
+        }
+
+        let begun = self
+            .simple("BEGIN READ ONLY; SET LOCAL lock_timeout = '5s'; SET LOCAL search_path TO ''")
+            .await;
+        let outcome = match begun {
+            Ok(()) => work(&self.client).await,
+            Err(error) => Err(error),
+        };
+
+        if self.client.is_closed() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome.map_err(|error| DbError { lost: true, ..error });
+        }
+
+        self.simple("ROLLBACK")
+            .await
+            .map_err(|error| DbError::lost(error.message))?;
+        outcome
+    }
+
+    pub async fn table_detail(&mut self, schema: &str, table: &str) -> DbResult<TableDetail> {
+        // The server adds rows of its own for each partition of the table that
+        // a key refers to. Version 11 names their parent.
+        let own_keys = if self.version >= 11 {
+            "AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = k.conparentid AND p.conrelid = k.conrelid)"
+        } else {
+            ""
+        };
+
+        let period = if self.version >= 18 { "k.conperiod" } else { "false" };
+
+        self.reading_catalog(async |client| {
+            let failed = |e| to_error(e, None);
+            let found = client
+                .query_opt(
+                    "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+                    &[&schema, &table],
+                )
+                .await
+                .map_err(failed)?;
+            let Some(found) = found else {
+                return Err(DbError::new(TABLE_GONE));
+            };
+            let id: u32 = read(&found, 0)?;
+
+            // `indoption` has the key columns only, `indkey` also the included
+            // ones. Both count from 0.
+            let indexes = client
+                .query(
+                    "SELECT i.relname::text, x.indisunique, x.indisprimary, am.amname::text, x.indisvalid, \
+                       pg_get_expr(x.indpred, x.indrelid), \
+                       COALESCE(array_length(x.indoption::int2[], 1), 0), \
+                       ARRAY(SELECT COALESCE(a.attname::text, pg_get_indexdef(x.indexrelid, k, true), '') \
+                               || CASE WHEN am.amname = 'btree' AND x.indoption[k - 1] & 1 = 1 THEN ' DESC' ELSE '' END \
+                             FROM generate_series(1, x.indnatts::int) k \
+                             LEFT JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[k - 1] AND a.attnum <> 0 \
+                             ORDER BY k) \
+                     FROM pg_index x \
+                     JOIN pg_class i ON i.oid = x.indexrelid \
+                     JOIN pg_am am ON am.oid = i.relam \
+                     WHERE x.indrelid = $1",
+                    &[&id],
+                )
+                .await
+                .map_err(failed)?;
+            let foreign_keys = client
+                .query(
+                    &format!(
+                        "SELECT k.conname::text, n.nspname::text, r.relname::text, k.confdeltype::text, k.confupdtype::text, \
+                           ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY u(attnum, place) \
+                                 JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum ORDER BY u.place), \
+                           ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY u(attnum, place) \
+                                 JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.attnum ORDER BY u.place), \
+                           {period} \
+                         FROM pg_constraint k \
+                         JOIN pg_class r ON r.oid = k.confrelid \
+                         JOIN pg_namespace n ON n.oid = r.relnamespace \
+                         WHERE k.conrelid = $1 AND k.contype = 'f' {own_keys}"
+                    ),
+                    &[&id],
+                )
+                .await
+                .map_err(failed)?;
+
+            Ok(TableDetail {
+                indexes: indexes.iter().map(index_info).collect::<DbResult<_>>()?,
+                foreign_keys: foreign_keys.iter().map(foreign_key).collect::<DbResult<_>>()?,
+            })
+        })
+        .await
+    }
+
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
@@ -901,6 +1005,56 @@ impl Conn {
         let rows = self.client.query(sql, params).await.map_err(|e| to_error(e, None))?;
         rows.iter().map(|row| read(row, 0)).collect()
     }
+}
+
+/// 17 for "17.2 (Debian 17.2-1)", 9 for "9.6.24".
+fn major_version(version: &str) -> u32 {
+    let end = version.find(|c: char| !c.is_ascii_digit()).unwrap_or(version.len());
+    version[..end].parse().unwrap_or(0)
+}
+
+fn index_info(row: &Row) -> DbResult<IndexInfo> {
+    let method: String = read(row, 3)?;
+    let keys: i32 = read(row, 6)?;
+    let mut columns: Vec<String> = read(row, 7)?;
+    let included = columns.split_off(columns.len().min(keys.max(0) as usize));
+    let valid: bool = read(row, 4)?;
+
+    Ok(IndexInfo {
+        name: read(row, 0)?,
+        columns,
+        included,
+        unique: read(row, 1)?,
+        primary_key: read(row, 2)?,
+        method: (method != "btree").then_some(method),
+        filter: read(row, 5)?,
+        unused: (!valid).then_some("invalid"),
+    })
+}
+
+fn foreign_key(row: &Row) -> DbResult<ForeignKey> {
+    let rule = |column| {
+        let rule: String = read(row, column)?;
+        let words = match rule.as_str() {
+            "r" => "restrict",
+            "c" => "cascade",
+            "n" => "set null",
+            "d" => "set default",
+            _ => return Ok(None),
+        };
+        Ok(Some(words.to_owned()))
+    };
+
+    Ok(ForeignKey {
+        name: read(row, 0)?,
+        columns: read(row, 5)?,
+        ref_schema: read(row, 1)?,
+        ref_table: read(row, 2)?,
+        ref_columns: read(row, 6)?,
+        on_delete: rule(3)?,
+        on_update: rule(4)?,
+        period: read(row, 7)?,
+    })
 }
 
 /// `Row::get` panics on text that is not UTF-8, and a panic ends the app.
@@ -1097,6 +1251,15 @@ pub(crate) fn to_error(error: tokio_postgres::Error, text: Option<&str>) -> DbEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_major_version() {
+        assert_eq!(major_version("17.2 (Debian 17.2-1.pgdg120+1)"), 17);
+        assert_eq!(major_version("9.6.24"), 9);
+        assert_eq!(major_version("18beta1"), 18);
+        assert_eq!(major_version(""), 0);
+        assert_eq!(major_version("unknown"), 0);
+    }
 
     #[test]
     fn formats_text_values() {

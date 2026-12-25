@@ -531,10 +531,15 @@ fn top_bar(ui: &mut Ui, app: &mut App) {
 fn database_picker(ui: &mut Ui, app: &mut App) {
     let current = app.current_database().unwrap_or_default();
     let databases = app.cache().map(|c| c.databases.as_slice()).unwrap_or(&[]);
-    let label = if current.is_empty() {
-        "default"
-    } else {
-        current.as_str()
+    // Without a database, the tree of MySQL shows them all. Opening a table goes
+    // to its database, so there must be a way back.
+    let all = app
+        .current_connection()
+        .is_some_and(|c| c.engine == crate::config::Engine::MySql && c.database.is_empty());
+    let label = match current.as_str() {
+        "" if all => "All databases",
+        "" => "default",
+        name => name,
     };
     let mut chosen = None;
 
@@ -548,6 +553,10 @@ fn database_picker(ui: &mut Ui, app: &mut App) {
                     Some(error) => ui.label(RichText::new(error).color(app.palette.error)),
                     None => widgets::muted(ui, &app.palette, "Loading…"),
                 };
+            }
+
+            if all && ui.selectable_label(current.is_empty(), "All databases").clicked() {
+                chosen = Some(String::new());
             }
 
             for database in databases {
@@ -1535,14 +1544,27 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
             .unwrap_or_else(|| "table_name".to_owned()),
     };
     let export_blocked = app.export_blocked(index);
+    let tab = &app.tabs[index];
+    let foreign_keys = match &tab.kind {
+        TabKind::Table { schema, table } => {
+            let cache = app.caches.get(&(tab.connection.clone(), tab.database.clone()));
+            cache.map_or(&[][..], |cache| cache.foreign_keys_of(schema, table))
+        }
+        TabKind::Query => &[],
+    };
     let tab = &mut app.tabs[index];
     let result_index = tab.active_result;
     let editable = result_index == 0;
     let id = egui::Id::unique(("grid", tab.id, result_index));
     let result = &tab.results[result_index];
     let view = (editable && !tab.is_running() && tab.view_unchanged()).then_some(&tab.view);
+    let links = match view {
+        Some(_) if !tab.connection_changed() => grid::links(&result.table.columns, foreign_keys),
+        _ => Vec::new(),
+    };
     let mut input = grid::GridInput {
         view,
+        links,
         table: &result.table,
         edit: if editable { tab.edit.as_mut() } else { None },
         engine,
@@ -1563,6 +1585,11 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
                     view.filters.push(filter);
                 }
             }),
+            grid::GridAction::Follow {
+                schema,
+                table,
+                condition,
+            } => app.open_table_where(tab_id, &schema, &table, condition),
             grid::GridAction::SaveCsv => {
                 let missing = app.tabs[index].missing_from_result(result_index);
 

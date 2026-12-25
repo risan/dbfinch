@@ -3,17 +3,20 @@
 use egui::{RichText, Ui, Vec2};
 use egui_phosphor::regular as icon;
 
-use crate::db::{ColumnInfo, ObjectKind};
+use crate::config::Engine;
+use crate::db::{ColumnInfo, ForeignKey, IndexInfo, ObjectKind, TableDetail};
 use crate::sqltext::contains_ignore_case;
 use crate::theme;
 
-use super::app::{App, SessionState};
+use super::app::{App, Detail, Group, SchemaNode, SessionState};
 use super::widgets;
 
 enum TreeAction {
     ToggleSchema(String),
     LoadSchema(String),
     ToggleTable(String, String),
+    LoadDetail(String, String),
+    ToggleGroup(String, String, Group),
     Open(String, String),
     SelectTop(String, String),
     Copy(String),
@@ -109,9 +112,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 
     let mut actions = Vec::new();
 
-    let Some(cache) = app.cache() else {
+    let (Some(cache), Some(meta)) = (app.cache(), &app.meta) else {
         return;
     };
+    // Views have neither indexes nor foreign keys in MySQL.
+    let views_have_detail = app.current_connection().is_some_and(|c| c.engine != Engine::MySql);
     let filter = app.tree_filter.to_lowercase();
     let matching = !filter.is_empty();
     let matches_name = name_matcher(
@@ -272,8 +277,53 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                         });
                     }
 
+                    let detail = if object.kind == ObjectKind::Table || views_have_detail {
+                        let key = (schema.name.clone(), object.name.clone());
+
+                        match cache.details.get(&key) {
+                            None => {
+                                actions.push(TreeAction::LoadDetail(key.0, key.1));
+                                None
+                            }
+                            // The session that was asked is closed.
+                            Some(Detail::Loading(session)) if *session != meta.session => {
+                                actions.push(TreeAction::LoadDetail(key.0, key.1));
+                                None
+                            }
+                            detail => detail,
+                        }
+                    } else {
+                        None
+                    };
+                    let foreign_keys = cache.foreign_keys_of(&schema.name, &object.name);
+
                     for column in columns {
-                        column_row(ui, &palette, column);
+                        let refers = foreign_keys.iter().any(|key| key.columns.contains(&column.name));
+                        column_row(ui, &palette, column, refers);
+                    }
+
+                    match detail {
+                        Some(Detail::Ready(detail)) => {
+                            detail_rows(ui, &palette, schema, &object.name, detail, &mut actions);
+                        }
+                        Some(Detail::Loading(_)) => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(LEAF_INDENT);
+                                widgets::muted(ui, &palette, "Loading indexes and keys…");
+                            });
+                        }
+                        Some(Detail::Failed(error)) => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(LEAF_INDENT);
+
+                                if ui.link("Retry").on_hover_text(error).clicked() {
+                                    actions.push(TreeAction::LoadDetail(schema.name.clone(), object.name.clone()));
+                                }
+
+                                ui.add(egui::Label::new(RichText::new(error).color(palette.error)).wrap());
+                            });
+                        }
+                        None => {}
                     }
                 }
             }
@@ -301,7 +351,27 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 if let Some(node) = app.cache_mut().and_then(|c| c.schema_mut(&schema))
                     && !node.expanded_tables.remove(&table)
                 {
-                    node.expanded_tables.insert(table);
+                    node.expanded_tables.insert(table.clone());
+
+                    // Drawing the table asks the first time. This asks again
+                    // after an error.
+                    if matches!(
+                        app.cache()
+                            .and_then(|c| c.details.get(&(schema.clone(), table.clone()))),
+                        Some(Detail::Failed(_))
+                    ) {
+                        app.load_detail(&schema, &table);
+                    }
+                }
+            }
+            TreeAction::LoadDetail(schema, table) => app.load_detail(&schema, &table),
+            TreeAction::ToggleGroup(schema, table, group) => {
+                if let Some(node) = app.cache_mut().and_then(|c| c.schema_mut(&schema)) {
+                    let key = (table, group);
+
+                    if !node.open_groups.remove(&key) {
+                        node.open_groups.insert(key);
+                    }
                 }
             }
             TreeAction::Open(schema, table) => app.open_table(&schema, &table),
@@ -316,6 +386,149 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             }
         }
     }
+}
+
+/// The indexes and foreign keys under a table, each in a group that opens.
+fn detail_rows(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    schema: &SchemaNode,
+    table: &str,
+    detail: &TableDetail,
+    actions: &mut Vec<TreeAction>,
+) {
+    let mut group = |ui: &mut Ui, group: Group, glyph: &str, name: &str, count: usize| {
+        if count == 0 {
+            return false;
+        }
+
+        let open = schema.open_groups.contains(&(table.to_owned(), group));
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        let row = tree_row(ui, palette, 2, caret, glyph, name, &count.to_string(), true);
+
+        if row.response.clicked() {
+            actions.push(TreeAction::ToggleGroup(schema.name.clone(), table.to_owned(), group));
+        }
+
+        open
+    };
+    let indexes = group(ui, Group::Indexes, icon::LIGHTNING, "Indexes", detail.indexes.len());
+    let mut copied = None;
+
+    for index in detail.indexes.iter().filter(|_| indexes) {
+        let row = leaf_row(
+            ui,
+            palette,
+            3,
+            (icon::DOT_OUTLINE, palette.text_faint),
+            &index.name,
+            &index_text(index),
+            true,
+        )
+        .on_hover_text(index_hint(index));
+        copied = copy_name(&row, &index.name).or(copied);
+    }
+
+    let keys = group(
+        ui,
+        Group::ForeignKeys,
+        icon::LINK_SIMPLE,
+        "Foreign keys",
+        detail.foreign_keys.len(),
+    );
+
+    for key in detail.foreign_keys.iter().filter(|_| keys) {
+        let text = foreign_key_text(key, &schema.name);
+        let row = leaf_row(
+            ui,
+            palette,
+            3,
+            (icon::ARROW_RIGHT, palette.text_faint),
+            &key.name,
+            &text,
+            true,
+        )
+        .on_hover_text(foreign_key_hint(key, &text));
+
+        if row.clicked() {
+            actions.push(TreeAction::Open(key.ref_schema.clone(), key.ref_table.clone()));
+        }
+
+        copied = copy_name(&row, &key.name).or(copied);
+    }
+
+    actions.extend(copied.map(TreeAction::Copy));
+}
+
+/// The menu of a row that has only a name to copy.
+fn copy_name(row: &egui::Response, name: &str) -> Option<String> {
+    let mut copied = None;
+    row.context_menu(|ui| {
+        if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
+            copied = Some(name.to_owned());
+            ui.close();
+        }
+    });
+    copied
+}
+
+/// `(a, b DESC) unique`
+fn index_text(index: &IndexInfo) -> String {
+    let mut text = format!("({})", index.columns.join(", "));
+
+    if index.primary_key {
+        text.push_str(" primary key");
+    } else if index.unique {
+        text.push_str(" unique");
+    }
+
+    for word in index.method.as_deref().into_iter().chain(index.unused) {
+        text.push(' ');
+        text.push_str(word);
+    }
+
+    text
+}
+
+fn index_hint(index: &IndexInfo) -> String {
+    let mut hint = format!("{}\n{}", index.name, index_text(index));
+
+    if !index.included.is_empty() {
+        hint.push_str(&format!("\nincludes {}", index.included.join(", ")));
+    }
+
+    if let Some(filter) = &index.filter {
+        hint.push_str(&format!("\nonly rows where {filter}"));
+    }
+
+    hint
+}
+
+/// `customer_id → customers.id`, with the schema when it is another one.
+fn foreign_key_text(key: &ForeignKey, schema: &str) -> String {
+    let list = |columns: &[String]| match columns {
+        [one] => one.clone(),
+        many => format!("({})", many.join(", ")),
+    };
+    let target = if key.ref_schema == schema {
+        key.ref_table.clone()
+    } else {
+        format!("{}.{}", key.ref_schema, key.ref_table)
+    };
+    let dot = if key.ref_columns.len() == 1 { "." } else { " " };
+    format!("{} → {target}{dot}{}", list(&key.columns), list(&key.ref_columns))
+}
+
+fn foreign_key_hint(key: &ForeignKey, text: &str) -> String {
+    let mut hint = format!("{}\n{text}", key.name);
+
+    for (change, rule) in [("delete", &key.on_delete), ("update", &key.on_update)] {
+        if let Some(rule) = rule {
+            hint.push_str(&format!("\non {change} {rule}"));
+        }
+    }
+
+    hint
 }
 
 struct Row {
@@ -508,25 +721,51 @@ fn connection_list(ui: &mut Ui, app: &mut App, max_height: f32) {
     }
 }
 
-fn column_row(ui: &mut Ui, palette: &theme::Palette, column: &ColumnInfo) {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), theme::ROW_HEIGHT - 2.0),
-        egui::Sense::hover(),
-    );
+fn column_row(ui: &mut Ui, palette: &theme::Palette, column: &ColumnInfo, refers: bool) {
+    let glyph = if column.primary_key {
+        (icon::KEY, palette.env_color(crate::config::EnvTag::Staging))
+    } else if refers {
+        (icon::LINK_SIMPLE, palette.text_faint)
+    } else {
+        (icon::DOT_OUTLINE, palette.text_faint)
+    };
+    let null = if column.nullable { "" } else { " not null" };
+    let kind = format!("{}{null}", column.type_name);
+    leaf_row(ui, palette, 2, glyph, &column.name, &kind, false);
+}
+
+/// Where the glyph of a row under a table starts.
+const LEAF_INDENT: f32 = 8.0 + 2.0 * 16.0 + 18.0;
+
+/// A row without a caret: a name, and what is known about it in a faint color.
+fn leaf_row(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    depth: usize,
+    (glyph, color): (&str, egui::Color32),
+    name: &str,
+    about: &str,
+    clickable: bool,
+) -> egui::Response {
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_HEIGHT - 2.0), sense);
 
     if !ui.is_rect_visible(rect) {
-        return;
+        return response;
+    }
+
+    if clickable && response.hovered() {
+        ui.painter()
+            .rect_filled(rect.shrink2(Vec2::new(4.0, 0.0)), theme::RADIUS as f32, palette.hover);
     }
 
     let painter = ui.painter_at(rect);
     let y = rect.center().y;
-    let x = rect.left() + 8.0 + 2.0 * 16.0 + 18.0;
-
-    let (glyph, color) = if column.primary_key {
-        (icon::KEY, palette.env_color(crate::config::EnvTag::Staging))
-    } else {
-        (icon::DOT_OUTLINE, palette.text_faint)
-    };
+    let x = rect.left() + LEAF_INDENT + (depth as f32 - 2.0) * 16.0;
     painter.text(
         egui::pos2(x, y),
         egui::Align2::LEFT_CENTER,
@@ -535,18 +774,18 @@ fn column_row(ui: &mut Ui, palette: &theme::Palette, column: &ColumnInfo) {
         color,
     );
 
-    let name = painter.layout_no_wrap(column.name.clone(), egui::FontId::proportional(12.5), palette.text);
+    let name = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(12.5), palette.text);
     let name_width = name.size().x;
     painter.galley(egui::pos2(x + 18.0, y - name.size().y / 2.0), name, palette.text);
 
-    let null = if column.nullable { "" } else { " not null" };
     painter.text(
         egui::pos2(x + 18.0 + name_width + 8.0, y),
         egui::Align2::LEFT_CENTER,
-        format!("{}{null}", column.type_name),
+        about,
         egui::FontId::proportional(11.5),
         palette.text_faint,
     );
+    response
 }
 
 pub fn format_count(count: i64) -> String {
@@ -563,7 +802,323 @@ pub fn format_count(count: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_count, name_matcher};
+    use super::*;
+    use crate::db::{DbError, DbObject};
+    use crate::ui::app::TabKind;
+    use crate::ui::test_window::Window;
+    use crate::worker::{Command, Event, SessionId};
+
+    /// A window with a tree of `orders`, `users` and the view `totals`.
+    fn window() -> Window {
+        let mut window = Window::new("SELECT 1");
+        let object = |name: &str, kind| DbObject {
+            name: name.into(),
+            kind,
+            row_estimate: Some(12_345),
+        };
+        let column = |name: &str, primary_key| ColumnInfo {
+            table: "orders".into(),
+            name: name.into(),
+            type_name: "int".into(),
+            nullable: false,
+            primary_key,
+        };
+        let node = window.app.cache_mut().unwrap().schema_mut("public").unwrap();
+        node.expanded = true;
+        node.objects = Some(vec![
+            object("orders", ObjectKind::Table),
+            object("users", ObjectKind::Table),
+            object("totals", ObjectKind::View),
+        ]);
+        let columns = vec![column("id", true), column("user_id", false), column("note", false)];
+        node.columns.as_mut().unwrap().insert("orders".into(), columns);
+        window.tree = Some(300.0);
+        window.wait();
+        asked(&mut window);
+        window
+    }
+
+    /// The tables whose details were asked for since the last call.
+    fn asked(window: &mut Window) -> Vec<(SessionId, String)> {
+        let mut tables = Vec::new();
+
+        while let Ok(command) = window.commands.try_recv() {
+            if let Command::LoadDetail { session, schema, table } = command {
+                assert_eq!(schema, "public");
+                tables.push((session, table));
+            }
+        }
+
+        tables
+    }
+
+    fn toggle(window: &mut Window, table: &str) {
+        let place = window.place(table);
+        // The caret is before the icon.
+        window.click_at(egui::pos2(place.left() - 32.0, place.center().y));
+    }
+
+    fn answer(window: &mut Window, session: SessionId, table: &str, result: Result<TableDetail, &str>) {
+        window.app.handle_event(Event::Detail {
+            session,
+            schema: "public".into(),
+            table: table.into(),
+            result: result.map_err(DbError::new),
+        });
+        window.wait();
+    }
+
+    fn detail() -> TableDetail {
+        TableDetail {
+            indexes: vec![
+                IndexInfo {
+                    name: "orders_pk".into(),
+                    columns: vec!["id".into()],
+                    unique: true,
+                    primary_key: true,
+                    ..Default::default()
+                },
+                IndexInfo {
+                    name: "orders_words".into(),
+                    columns: vec!["note".into(), "id DESC".into()],
+                    included: vec!["user_id".into()],
+                    method: Some("gin".into()),
+                    filter: Some("(id > 3)".into()),
+                    unused: Some("invalid"),
+                    ..Default::default()
+                },
+            ],
+            foreign_keys: vec![ForeignKey {
+                name: "orders_user".into(),
+                columns: vec!["user_id".into()],
+                ref_schema: "public".into(),
+                ref_table: "users".into(),
+                ref_columns: vec!["id".into()],
+                on_delete: Some("cascade".into()),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn session(window: &Window) -> SessionId {
+        window.app.meta.as_ref().unwrap().session
+    }
+
+    #[test]
+    fn an_open_table_shows_its_indexes_and_foreign_keys() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        assert_eq!(asked(&mut window), [(session, "orders".into())], "asked once");
+        assert!(window.shows("Loading indexes and keys…"));
+        assert!(window.shows("user_id"), "the columns do not wait");
+        assert!(!window.shows(icon::LINK_SIMPLE));
+
+        answer(&mut window, session, "orders", Ok(detail()));
+        assert!(!window.shows("Loading indexes and keys…"));
+        assert!(window.shows("Indexes") && window.shows("Foreign keys"));
+        assert!(!window.shows("orders_pk"), "closed at first");
+        let links = |window: &Window| window.texts.iter().filter(|(t, _)| t == icon::LINK_SIMPLE).count();
+        assert_eq!(links(&window), 2, "the group and the column user_id");
+
+        window.click_at(window.place("Indexes").center());
+        assert!(window.shows("orders_pk") && window.shows("(id) primary key"));
+        assert!(window.shows("orders_words") && window.shows("(note, id DESC) gin invalid"));
+        assert!(!window.shows("orders_user"));
+        window.click_at(window.place("Indexes").center());
+        assert!(!window.shows("orders_pk"));
+
+        window.click_at(window.place("Foreign keys").center());
+        assert!(window.shows("user_id → users.id"));
+        toggle(&mut window, "orders");
+        assert!(!window.shows("Indexes"));
+        toggle(&mut window, "orders");
+        assert!(window.shows("orders_user"), "the group is still open");
+        assert_eq!(asked(&mut window), [], "it is known now");
+    }
+
+    #[test]
+    fn a_click_on_a_foreign_key_opens_its_table() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        answer(&mut window, session, "orders", Ok(detail()));
+        window.click_at(window.place("Foreign keys").center());
+        window.click_at(window.place("orders_user").center());
+        let tab = window.app.active_tab().unwrap();
+        assert!(matches!(&tab.kind, TabKind::Table { schema, table } if schema == "public" && table == "users"));
+        assert!(tab.view.filters.is_empty());
+    }
+
+    #[test]
+    fn only_the_name_of_an_index_can_be_copied() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        answer(&mut window, session, "orders", Ok(detail()));
+        window.click_at(window.place("Indexes").center());
+        window.menu_at(window.place("orders_words").center());
+        window.click_at(window.place("Copy name").center());
+        assert_eq!(window.copied.as_deref(), Some("orders_words"));
+    }
+
+    #[test]
+    fn a_table_without_indexes_or_keys_shows_no_groups() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        answer(&mut window, session, "orders", Ok(TableDetail::default()));
+        assert!(window.shows("user_id"));
+        assert!(!window.shows("Indexes") && !window.shows("Foreign keys"));
+        assert!(!window.shows("Loading indexes and keys…"));
+        assert_eq!(asked(&mut window), [(session, "orders".into())]);
+    }
+
+    #[test]
+    fn an_error_is_shown_and_asked_again() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        answer(
+            &mut window,
+            session,
+            "orders",
+            Err("Another session is changing this table."),
+        );
+        assert!(window.shows("Another session is changing this table."));
+        assert!(window.shows("user_id"), "the columns stay");
+        asked(&mut window);
+        window.wait();
+        assert_eq!(asked(&mut window), [], "not by itself");
+
+        window.click_at(window.place("Retry").center());
+        assert_eq!(asked(&mut window), [(session, "orders".into())]);
+        answer(&mut window, session, "orders", Err("Still locked."));
+        toggle(&mut window, "orders");
+        toggle(&mut window, "orders");
+        assert_eq!(asked(&mut window), [(session, "orders".into())]);
+        answer(&mut window, session, "orders", Ok(detail()));
+        assert!(window.shows("Indexes") && !window.shows("Still locked."));
+    }
+
+    #[test]
+    fn a_closed_session_does_not_leave_a_table_waiting() {
+        let mut window = window();
+        let old = session(&window);
+        toggle(&mut window, "orders");
+        assert_eq!(asked(&mut window), [(old, "orders".into())]);
+
+        // Another session for the same database, as after many switches.
+        let new = window.app.next_id();
+        window.app.meta.as_mut().unwrap().session = new;
+        window.wait();
+        assert_eq!(asked(&mut window), [(new, "orders".into())]);
+
+        answer(&mut window, old, "orders", Ok(detail()));
+        assert!(!window.shows("Indexes"), "nobody waits for the old one");
+        answer(&mut window, new, "orders", Ok(detail()));
+        assert!(window.shows("Indexes"));
+    }
+
+    #[test]
+    fn a_refresh_keeps_what_is_open_and_asks_only_for_that() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        toggle(&mut window, "users");
+        answer(&mut window, session, "orders", Ok(detail()));
+        answer(&mut window, session, "users", Ok(TableDetail::default()));
+        window.click_at(window.place("Indexes").center());
+        toggle(&mut window, "users");
+        asked(&mut window);
+
+        let objects = window
+            .app
+            .cache_mut()
+            .unwrap()
+            .schema_mut("public")
+            .unwrap()
+            .objects
+            .take();
+        window.app.refresh_tree();
+        window.wait();
+        assert_eq!(asked(&mut window), [], "its tables are not known yet");
+        window.app.handle_event(Event::Objects {
+            session,
+            schema: "public".into(),
+            result: Ok(objects.unwrap()),
+        });
+        window.wait();
+        assert_eq!(asked(&mut window), [(session, "orders".into())]);
+        answer(&mut window, session, "orders", Ok(detail()));
+        assert!(window.shows("orders_pk"), "the group is still open");
+    }
+
+    #[test]
+    fn an_answer_from_before_a_refresh_does_not_stay() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        window.app.refresh_tree();
+        window.app.load_detail("public", "orders");
+        answer(&mut window, session, "orders", Ok(TableDetail::default()));
+        answer(&mut window, session, "orders", Ok(detail()));
+        assert_eq!(window.app.cache().unwrap().foreign_keys_of("public", "orders").len(), 1);
+    }
+
+    #[test]
+    fn views_are_asked_only_where_they_can_have_indexes() {
+        let mut window = window();
+        let session = session(&window);
+        toggle(&mut window, "totals");
+        assert_eq!(asked(&mut window), [(session, "totals".into())]);
+
+        window.app.connections[0].engine = Engine::MySql;
+        window.app.cache_mut().unwrap().details.clear();
+        window.wait();
+        assert_eq!(asked(&mut window), []);
+        assert!(!window.shows("Loading indexes and keys…"));
+    }
+
+    #[test]
+    fn long_names_leave_room_for_the_counts() {
+        let mut window = window();
+        window.tree = Some(180.0);
+        window.wait();
+        let session = session(&window);
+        toggle(&mut window, "orders");
+        let mut long = detail();
+        long.indexes[0].name = "a_very_long_name_".repeat(8);
+        long.foreign_keys[0].name = "another_long_name_".repeat(8);
+        answer(&mut window, session, "orders", Ok(long));
+        window.click_at(window.place("Indexes").center());
+        window.click_at(window.place("Foreign keys").center());
+
+        for count in ["12.3k", "2", "1"] {
+            let place = window.place(count);
+            assert!(place.right() <= 180.0 && place.left() > 100.0, "{count}: {place:?}");
+        }
+    }
+
+    #[test]
+    fn hints_say_everything() {
+        let detail = detail();
+        assert_eq!(
+            index_hint(&detail.indexes[1]),
+            "orders_words\n(note, id DESC) gin invalid\nincludes user_id\nonly rows where (id > 3)"
+        );
+        let mut key = detail.foreign_keys[0].clone();
+        assert_eq!(foreign_key_text(&key, "public"), "user_id → users.id");
+        key.columns.push("b".into());
+        key.ref_columns.push("c".into());
+        key.on_update = Some("set null".into());
+        let text = foreign_key_text(&key, "other");
+        assert_eq!(text, "(user_id, b) → public.users (id, c)");
+        assert_eq!(
+            foreign_key_hint(&key, &text),
+            "orders_user\n(user_id, b) → public.users (id, c)\non delete cascade\non update set null"
+        );
+    }
 
     #[test]
     fn prefers_substrings_and_matches_in_order_as_a_fallback() {

@@ -201,6 +201,62 @@ pub struct ColumnInfo {
     pub primary_key: bool,
 }
 
+/// What the tree shows of a table besides its columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableDetail {
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Names or expressions as they are shown, with the length of a prefix and
+    /// ` DESC`.
+    pub columns: Vec<String>,
+    /// Columns that the index only carries along.
+    pub included: Vec<String>,
+    pub unique: bool,
+    pub primary_key: bool,
+    /// Set when it is not the usual kind: `gin`, `columnstore`, `FULLTEXT`.
+    pub method: Option<String>,
+    /// The condition of an index on some of the rows.
+    pub filter: Option<String>,
+    /// Why the server does not use it: `disabled`, `invalid`, `invisible`.
+    pub unused: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// In MySQL this is a database.
+    pub ref_schema: String,
+    pub ref_table: String,
+    /// In the order of `columns`.
+    pub ref_columns: Vec<String>,
+    /// `None` when the server refuses the change.
+    pub on_delete: Option<String>,
+    pub on_update: Option<String>,
+    /// The last column is a period that rows of the other table must cover, so
+    /// they are not found by an equal value.
+    pub period: bool,
+}
+
+const TABLE_GONE: &str = "The table no longer exists. Refresh the tree.";
+const TABLE_LOCKED: &str = "Another session is changing this table. Try again when it is done.";
+
+/// Says in plain words that a lock kept the server from answering.
+fn explain_lock(engine: Engine, error: DbError) -> DbError {
+    let locked = match engine {
+        Engine::SqlServer => error.message.starts_with("Msg 1222,"),
+        Engine::Postgres => error.message.ends_with("SQLSTATE: 55P03"),
+        Engine::MySql => error.message.starts_with("ERROR 1205 "),
+    };
+
+    if locked { DbError::new(TABLE_LOCKED) } else { error }
+}
+
 /// A statement with text parameters (cell edits, full-value fetch).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamStatement {
@@ -435,6 +491,22 @@ impl DbClient {
             DbClient::Postgres(c) => c.list_columns(schema).await,
             DbClient::MySql(c) => c.list_columns(schema).await,
         }
+    }
+
+    /// The indexes and foreign keys of one table. For the session of the tree:
+    /// it must not have a transaction open.
+    pub async fn table_detail(&mut self, schema: &str, table: &str) -> DbResult<TableDetail> {
+        let detail = match self {
+            DbClient::SqlServer(c) => c.table_detail(schema, table).await,
+            DbClient::Postgres(c) => c.table_detail(schema, table).await,
+            DbClient::MySql(c) => c.table_detail(schema, table).await,
+        };
+        let mut detail = detail.map_err(|error| explain_lock(self.engine(), error))?;
+        detail
+            .indexes
+            .sort_by_cached_key(|index| (!index.primary_key, index.name.to_lowercase()));
+        detail.foreign_keys.sort_by_cached_key(|key| key.name.to_lowercase());
+        Ok(detail)
     }
 
     /// Runs statements in one transaction; returns rows affected per statement.
@@ -758,6 +830,33 @@ pub(crate) fn format_time(time: time::Time) -> String {
     text
 }
 
+/// A date and time in the form that SQL Server reads the same in every session.
+/// It reads `2026-01-02 03:04:05` with the order of the login's language when
+/// the column is `datetime` or `smalldatetime`. `None` for any other text.
+pub(crate) fn fixed_date_order(value: &str) -> Option<String> {
+    let shaped = |text: &str, shape: &str| {
+        text.len() == shape.len()
+            && text
+                .bytes()
+                .zip(shape.bytes())
+                .all(|(b, s)| if s == b'0' { b.is_ascii_digit() } else { b == s })
+    };
+    let (date, time) = value.split_once(' ').unwrap_or((value, "00:00:00"));
+    let (seconds, fraction) = time.split_once('.').map_or((time, None), |(s, f)| (s, Some(f)));
+    let seconds = match seconds {
+        _ if shaped(seconds, "00:00:00") => seconds.to_owned(),
+        _ if shaped(seconds, "00:00") && fraction.is_none() => format!("{seconds}:00"),
+        _ => return None,
+    };
+
+    if !shaped(date, "0000-00-00") || fraction.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+
+    let fraction = fraction.map(|f| format!(".{f}")).unwrap_or_default();
+    Some(format!("{date}T{seconds}{fraction}"))
+}
+
 pub(crate) fn format_datetime(date: time::Date, time: time::Time) -> String {
     format!("{} {}", format_date(date), format_time(time))
 }
@@ -777,6 +876,35 @@ pub(crate) fn format_offset_datetime(value: time::OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixes_the_order_of_a_date() {
+        for (value, fixed) in [
+            ("2026-01-02 03:04:05.123", "2026-01-02T03:04:05.123"),
+            ("2026-01-02 03:04:05", "2026-01-02T03:04:05"),
+            ("2026-01-02 03:04", "2026-01-02T03:04:00"),
+            ("2026-01-02", "2026-01-02T00:00:00"),
+        ] {
+            assert_eq!(fixed_date_order(value).as_deref(), Some(fixed));
+        }
+
+        // The user's own way to write a date stays as it is.
+        for value in [
+            "",
+            "01/02/2026",
+            "2026-1-2",
+            "20260102",
+            "2026-01-02 3:04",
+            "2026-01-02 03:04:05 +02:00",
+            "2026-01-02 03:04:05.",
+            "2026-01-02 03:04.5",
+            "2026-01-02 03:04:05.1 PM",
+            "2026-01-02 ",
+            "2026-01-0é",
+        ] {
+            assert_eq!(fixed_date_order(value), None, "{value}");
+        }
+    }
 
     #[tokio::test]
     async fn refused_connection_is_unreachable_for_each_engine() {

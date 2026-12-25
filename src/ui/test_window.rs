@@ -26,7 +26,11 @@ pub struct Window {
     pub ctx: egui::Context,
     /// What the last frame asked of the window.
     pub asked: Vec<egui::ViewportCommand>,
+    /// The text that was copied last.
+    pub copied: Option<String>,
     pub size: Vec2,
+    /// Shows the tree on the left, with this width.
+    pub tree: Option<f32>,
     time: f64,
     /// Every text of the last frame, and where it is.
     pub texts: Vec<(String, Rect)>,
@@ -48,8 +52,10 @@ impl Window {
             commands,
             ctx,
             size: Vec2::new(900.0, 700.0),
+            tree: None,
             time: 0.0,
             asked: Vec::new(),
+            copied: None,
             texts: Vec::new(),
             marks: Vec::new(),
             temp,
@@ -83,12 +89,27 @@ impl Window {
             ..input
         };
         let app = &mut self.app;
+        let tree = self.tree;
         let mut output = self.ctx.run_ui(input, |ui| {
             app.before_drawing(ui.ctx());
+
+            if let Some(width) = tree {
+                egui::Panel::left("tree")
+                    .exact_size(width)
+                    .show(ui, |ui| crate::ui::tree::show(ui, app));
+            }
+
             egui::CentralPanel::default().show(ui, |ui| crate::ui::center(ui, app));
             crate::ui::dialogs::show(ui.ctx(), app);
         });
         output.textures_delta.clear();
+
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
+
         self.asked = output.viewport_output[&egui::ViewportId::ROOT].commands.clone();
         self.texts.clear();
         self.marks.clear();
@@ -129,13 +150,22 @@ impl Window {
     }
 
     pub fn click_at(&mut self, pos: Pos2) {
+        self.click_with(egui::PointerButton::Primary, pos);
+    }
+
+    /// Opens the menu of what is there.
+    pub fn menu_at(&mut self, pos: Pos2) {
+        self.click_with(egui::PointerButton::Secondary, pos);
+    }
+
+    fn click_with(&mut self, button: egui::PointerButton, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(
                 vec![
                     Event::PointerMoved(pos),
                     Event::PointerButton {
                         pos,
-                        button: egui::PointerButton::Primary,
+                        button,
                         pressed,
                         modifiers: NONE,
                     },
@@ -160,6 +190,12 @@ impl Window {
 
     pub fn click(&mut self, label: &str) {
         self.click_at(self.button(label).center());
+    }
+
+    /// Where a text is that ends like this. An icon can stand before it.
+    pub fn place(&self, end: &str) -> Rect {
+        let place = self.texts.iter().find(|(text, _)| text.ends_with(end));
+        place.unwrap_or_else(|| panic!("no {end:?} in {:?}", self.texts)).1
     }
 
     /// Runs a query that does not end.

@@ -4,17 +4,17 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
-use mysql_async::prelude::Queryable;
+use mysql_async::prelude::{FromValue, Queryable};
 use mysql_async::{Conn as MyConn, Opts, OptsBuilder, Params, Row, SslOpts, Value};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
-    ExecOptions, NO_COLUMNS, ObjectKind, ParamStatement, Sink, check_one_row, connection_number, export_savepoint,
-    is_unreachable_tcp_error, settle, statement_label,
+    ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, ObjectKind, ParamStatement, Sink, TABLE_GONE, TableDetail,
+    check_one_row, connection_number, export_savepoint, is_unreachable_tcp_error, settle, statement_label,
 };
-use crate::config::{RDS_BUNDLE_PEM, TlsMode};
+use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
 use crate::result::{Capped, ColKind, ColumnMeta, binary_preview, cut_long};
 
@@ -666,6 +666,102 @@ impl Conn {
             .collect())
     }
 
+    pub async fn table_detail(&mut self, schema: &str, table: &str) -> DbResult<TableDetail> {
+        // Without this the server waits up to a year for an open ALTER.
+        self.simple("SET SESSION lock_wait_timeout = 5").await?;
+        let quote = |name| Engine::MySql.quote_ident(name);
+        let conn = self.conn()?;
+
+        // The columns differ between versions, so they are read by name.
+        let rows: Vec<Row> = conn
+            .query(format!("SHOW INDEX FROM {} FROM {}", quote(table), quote(schema)))
+            .await
+            .map_err(|error| match to_error(error) {
+                error
+                    if ["ERROR 1146 ", "ERROR 1049 "]
+                        .iter()
+                        .any(|code| error.message.starts_with(code)) =>
+                {
+                    DbError::new(TABLE_GONE)
+                }
+                error => error,
+            })?;
+        let mut detail = TableDetail::default();
+
+        for row in &rows {
+            let name = text(row, "Key_name")?;
+
+            if detail.indexes.last().is_none_or(|index| index.name != name) {
+                let method = text(row, "Index_type")?;
+                let invisible = text(row, "Visible")? == "NO" || text(row, "Ignored")? == "YES";
+                detail.indexes.push(IndexInfo {
+                    unique: read::<i64>(row, "Non_unique")? == Some(0),
+                    primary_key: name == "PRIMARY",
+                    method: (method != "BTREE").then_some(method),
+                    unused: invisible.then_some("invisible"),
+                    name,
+                    ..Default::default()
+                });
+            }
+
+            let mut column = match read::<String>(row, "Column_name")? {
+                Some(column) => column,
+                None => text(row, "Expression")?,
+            };
+
+            if let Some(length) = read::<i64>(row, "Sub_part")? {
+                column.push_str(&format!("({length})"));
+            }
+
+            if text(row, "Collation")? == "D" {
+                column.push_str(" DESC");
+            }
+
+            if let Some(index) = detail.indexes.last_mut() {
+                index.columns.push(column);
+            }
+        }
+
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT k.constraint_name, k.referenced_table_schema, k.referenced_table_name, k.column_name, \
+                   k.referenced_column_name, r.delete_rule, r.update_rule \
+                 FROM information_schema.key_column_usage k \
+                 JOIN information_schema.referential_constraints r \
+                   ON r.constraint_schema = k.constraint_schema AND r.table_name = k.table_name \
+                   AND r.constraint_name = k.constraint_name \
+                 WHERE k.table_schema = ? AND k.table_name = ? AND r.constraint_schema = ? \
+                   AND k.referenced_table_name IS NOT NULL \
+                 ORDER BY k.constraint_name, k.ordinal_position",
+                (schema, table, schema),
+            )
+            .await
+            .map_err(to_error)?;
+
+        for row in &rows {
+            let name = text(row, 0)?;
+
+            if detail.foreign_keys.last().is_none_or(|key| key.name != name) {
+                let rule = |column| Ok(Some(text(row, column)?.to_lowercase()).filter(|rule| rule != "no action"));
+                detail.foreign_keys.push(ForeignKey {
+                    name,
+                    ref_schema: text(row, 1)?,
+                    ref_table: text(row, 2)?,
+                    on_delete: rule(5)?,
+                    on_update: rule(6)?,
+                    ..Default::default()
+                });
+            }
+
+            if let Some(key) = detail.foreign_keys.last_mut() {
+                key.columns.push(text(row, 3)?);
+                key.ref_columns.push(text(row, 4)?);
+            }
+        }
+
+        Ok(detail)
+    }
+
     pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
@@ -720,6 +816,19 @@ impl Conn {
             value_text(row.as_ref(0), kind, false).map(Cow::into_owned)
         }))
     }
+}
+
+/// `None` for NULL, and for a column that this server does not have. The other
+/// ways to read a value panic on one of another type, and a panic ends the app.
+fn read<T: FromValue>(row: &Row, column: impl mysql_async::prelude::ColumnIndex) -> DbResult<Option<T>> {
+    row.get_opt::<Option<T>, _>(column).map_or(Ok(None), |value| {
+        value.map_err(|error| DbError::new(format!("The server gave an unexpected value: {error}")))
+    })
+}
+
+/// Empty for NULL.
+fn text(row: &Row, column: impl mysql_async::prelude::ColumnIndex) -> DbResult<String> {
+    Ok(read(row, column)?.unwrap_or_default())
 }
 
 async fn read_export(
