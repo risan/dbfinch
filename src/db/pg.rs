@@ -891,6 +891,8 @@ impl Conn {
             ""
         };
 
+        let period = if self.version >= 18 { "k.conperiod" } else { "false" };
+
         self.reading_catalog(async |client| {
             let failed = |e| to_error(e, None);
             let found = client
@@ -933,7 +935,8 @@ impl Conn {
                            ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY u(attnum, place) \
                                  JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum ORDER BY u.place), \
                            ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY u(attnum, place) \
-                                 JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.attnum ORDER BY u.place) \
+                                 JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.attnum ORDER BY u.place), \
+                           {period} \
                          FROM pg_constraint k \
                          JOIN pg_class r ON r.oid = k.confrelid \
                          JOIN pg_namespace n ON n.oid = r.relnamespace \
@@ -1050,6 +1053,7 @@ fn foreign_key(row: &Row) -> DbResult<ForeignKey> {
         ref_columns: read(row, 6)?,
         on_delete: rule(3)?,
         on_update: rule(4)?,
+        period: read(row, 7)?,
     })
 }
 

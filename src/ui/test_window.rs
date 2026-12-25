@@ -26,6 +26,8 @@ pub struct Window {
     pub ctx: egui::Context,
     /// What the last frame asked of the window.
     pub asked: Vec<egui::ViewportCommand>,
+    /// The text that was copied last.
+    pub copied: Option<String>,
     pub size: Vec2,
     /// Shows the tree on the left, with this width.
     pub tree: Option<f32>,
@@ -53,6 +55,7 @@ impl Window {
             tree: None,
             time: 0.0,
             asked: Vec::new(),
+            copied: None,
             texts: Vec::new(),
             marks: Vec::new(),
             temp,
@@ -100,6 +103,13 @@ impl Window {
             crate::ui::dialogs::show(ui.ctx(), app);
         });
         output.textures_delta.clear();
+
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
+
         self.asked = output.viewport_output[&egui::ViewportId::ROOT].commands.clone();
         self.texts.clear();
         self.marks.clear();

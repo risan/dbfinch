@@ -274,6 +274,7 @@ pub struct Link<'a> {
 /// The foreign keys that the rows of a table view can follow.
 pub fn links<'a>(columns: &[ColumnMeta], keys: &'a [ForeignKey]) -> Vec<Link<'a>> {
     keys.iter()
+        .filter(|target| !target.period)
         .filter_map(|target| {
             let place = |name: &String| columns.iter().position(|c| c.name == *name);
             let columns = target.columns.iter().map(place).collect::<Option<Vec<_>>>()?;
@@ -1384,6 +1385,29 @@ mod tests {
             .editor
             .set_text("SELECT id, id AS name FROM users".into());
         window.wait();
+        assert!(follow_lines(&mut window, "Zoë").is_empty());
+    }
+
+    #[test]
+    fn rows_of_an_older_server_lead_nowhere() {
+        let mut window = users(vec![key(&["name"], "people", &["id"])]);
+        assert_eq!(follow_lines(&mut window, "Zoë").len(), 1);
+        window.press(crate::ui::test_window::NONE, egui::Key::Escape);
+        let connection = window.app.connections[0].id.clone();
+        let cache = std::mem::take(&mut window.app.caches);
+        window.app.forget_sessions(&connection);
+        window.app.caches = cache;
+        window.wait();
+        assert!(follow_lines(&mut window, "Zoë").is_empty());
+    }
+
+    #[test]
+    fn a_key_with_a_period_leads_nowhere() {
+        let period = ForeignKey {
+            period: true,
+            ..key(&["name"], "people", &["id"])
+        };
+        let mut window = users(vec![period]);
         assert!(follow_lines(&mut window, "Zoë").is_empty());
     }
 

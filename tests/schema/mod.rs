@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use dbfinch::config::{AppDirs, Connection, Engine};
 use dbfinch::db::{ConnectRequest, DbClient, DbError, ExecOptions, ForeignKey, IndexInfo, TableDetail};
+use dbfinch::editsql::{EditTarget, RowEdit, apply_statements};
 use dbfinch::export::key_condition;
 use dbfinch::ui::App;
 use tokio_util::sync::CancellationToken;
@@ -193,6 +194,26 @@ pub async fn postgres(request: &ConnectRequest) {
         assert_eq!(detail.foreign_keys, [once], "{table}");
     }
 
+    let version = run(
+        &mut client,
+        "SELECT current_setting('server_version_num')::int >= 180000",
+    )
+    .await;
+
+    if version.cell(0, 0, 0).as_deref() == Some("true") {
+        for sql in [
+            "CREATE TABLE jbdb_scratch.rooms (id int4range, valid daterange, PRIMARY KEY (id, valid WITHOUT OVERLAPS))",
+            "CREATE TABLE jbdb_scratch.stays (room int4range, during daterange, \
+             FOREIGN KEY (room, PERIOD during) REFERENCES jbdb_scratch.rooms (id, PERIOD valid))",
+        ] {
+            run(&mut client, sql).await;
+        }
+
+        let stays = client.table_detail("jbdb_scratch", "stays").await.expect("stays");
+        assert!(stays.foreign_keys[0].period);
+        eprintln!("Postgres: a key with a period was read");
+    }
+
     // Building this index fails at the end, and the server keeps what is left.
     run(
         &mut client,
@@ -275,6 +296,9 @@ pub async fn mysql(request: &ConnectRequest) {
         ]
     );
 
+    // A tab of a view asks too.
+    let view = client.table_detail("jbdb_scratch", "detail_view").await;
+    assert_eq!(view.expect("view"), TableDetail::default());
     shared(&MYSQL, request, &mut client).await;
     a_jump_to_another_database_stays_there(request, &mut client).await;
     // Tables of the other scratch database refer to it.
@@ -323,6 +347,7 @@ async fn keys(dialect: &Dialect, client: &mut DbClient) {
                 ref_columns: vec!["a".into(), "b `\"]c".into()],
                 on_delete: Some("cascade".into()),
                 on_update: Some("cascade".into()),
+                period: false,
             },
             ForeignKey {
                 name: "self".into(),
@@ -403,6 +428,11 @@ async fn found_by_its_key(dialect: &Dialect, client: &mut DbClient) {
         .collect();
     let mut failed = Vec::new();
 
+    if dialect.engine == Engine::SqlServer {
+        // This login reads 2026-01-02 as the first of February.
+        run(client, "SET LANGUAGE British").await;
+    }
+
     // Each type alone, and all pairs of neighbours as keys of two columns.
     for key in cells.chunks(1).chain(cells.windows(2)) {
         let condition = key_condition(dialect.engine, key).unwrap_or_else(|| panic!("no condition for {key:?}"));
@@ -416,6 +446,52 @@ async fn found_by_its_key(dialect: &Dialect, client: &mut DbClient) {
     }
 
     assert!(failed.is_empty(), "{:?}\n{}", dialect.engine, failed.join("\n"));
+
+    if dialect.engine == Engine::SqlServer {
+        dates_of_a_british_login(client).await;
+        run(client, "SET LANGUAGE us_english").await;
+    }
+}
+
+async fn dates_of_a_british_login(client: &mut DbClient) {
+    run(
+        client,
+        "CREATE TABLE dbo.dated (d datetime PRIMARY KEY, s smalldatetime, t datetime2)",
+    )
+    .await;
+    let target = EditTarget {
+        engine: Engine::SqlServer,
+        schema: "dbo".into(),
+        table: "dated".into(),
+        key_columns: vec!["d".into()],
+        column_types: [("d", "datetime"), ("s", "smalldatetime"), ("t", "datetime2")]
+            .map(|(name, ty)| (name.into(), ty.into()))
+            .to_vec(),
+    };
+    let value = |column: &str, value: &str| (column.to_owned(), Some(value.to_owned()));
+    let edits = [
+        RowEdit::Insert {
+            values: vec![value("d", "2026-01-02 03:04:05.12"), value("s", "2026-01-02 03:04")],
+        },
+        RowEdit::Update {
+            key: vec![Some("2026-01-02 03:04:05.12".into())],
+            changes: vec![value("s", "2026-03-04"), value("t", "2026-05-06 07:08")],
+        },
+    ];
+
+    for edit in &edits {
+        let counts = client
+            .apply(&apply_statements(&target, std::slice::from_ref(edit)))
+            .await;
+        assert_eq!(counts.expect("edit"), [1]);
+    }
+
+    let row = run(client, "SELECT * FROM dbo.dated").await;
+    let row: Vec<_> = (0..3).map(|column| row.cell(0, 0, column).unwrap()).collect();
+    assert_eq!(
+        row,
+        ["2026-01-02 03:04:05.12", "2026-03-04 00:00:00", "2026-05-06 07:08:00"]
+    );
 }
 
 /// The queries work where the server itself refuses writes.

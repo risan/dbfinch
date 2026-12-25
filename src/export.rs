@@ -225,6 +225,15 @@ fn sql_literal(engine: Engine, kind: ColKind, value: Option<&str>) -> String {
             "false" | "f" => return "FALSE".to_owned(),
             _ => {}
         },
+        // A `date` has no time and needs no change.
+        ColKind::DateTime if engine == Engine::SqlServer && value.contains(' ') => {
+            let value = crate::db::fixed_date_order(value);
+            let value = value.as_deref();
+
+            if let Some(value) = value {
+                return format!("'{value}'");
+            }
+        }
         ColKind::Binary => {
             let hex = value
                 .strip_prefix("0x")
@@ -476,6 +485,21 @@ mod tests {
             sql(Engine::Postgres, &[("id", Number, Some("1 OR 1=1"))]).as_deref(),
             Some("\"id\" = '1 OR 1=1'")
         );
+    }
+
+    #[test]
+    fn a_date_is_written_in_the_same_order_for_every_login() {
+        let date = |engine, value| key_condition(engine, &[("d", ColKind::DateTime, Some(value))]).unwrap();
+        let shown = "2026-01-02 03:04:05.12";
+        assert_eq!(date(Engine::SqlServer, shown), "[d] = '2026-01-02T03:04:05.12'");
+        assert_eq!(date(Engine::SqlServer, "2026-01-02"), "[d] = '2026-01-02'");
+        assert_eq!(date(Engine::SqlServer, "03:04:05"), "[d] = '03:04:05'");
+        assert_eq!(
+            date(Engine::SqlServer, "2026-01-02 03:04:05 +02:00"),
+            "[d] = '2026-01-02 03:04:05 +02:00'"
+        );
+        assert_eq!(date(Engine::Postgres, shown), "\"d\" = '2026-01-02 03:04:05.12'");
+        assert_eq!(date(Engine::MySql, shown), "`d` = '2026-01-02 03:04:05.12'");
     }
 
     #[test]

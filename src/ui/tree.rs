@@ -895,7 +895,7 @@ mod tests {
                 ref_table: "users".into(),
                 ref_columns: vec!["id".into()],
                 on_delete: Some("cascade".into()),
-                on_update: None,
+                ..Default::default()
             }],
         }
     }
@@ -959,7 +959,7 @@ mod tests {
         window.click_at(window.place("Indexes").center());
         window.menu_at(window.place("orders_words").center());
         window.click_at(window.place("Copy name").center());
-        assert_eq!(window.app.toasts.last(), Some("Copied"));
+        assert_eq!(window.copied.as_deref(), Some("orders_words"));
     }
 
     #[test]

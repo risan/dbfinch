@@ -531,10 +531,15 @@ fn top_bar(ui: &mut Ui, app: &mut App) {
 fn database_picker(ui: &mut Ui, app: &mut App) {
     let current = app.current_database().unwrap_or_default();
     let databases = app.cache().map(|c| c.databases.as_slice()).unwrap_or(&[]);
-    let label = if current.is_empty() {
-        "default"
-    } else {
-        current.as_str()
+    // Without a database, the tree of MySQL shows them all. Opening a table goes
+    // to its database, so there must be a way back.
+    let all = app
+        .current_connection()
+        .is_some_and(|c| c.engine == crate::config::Engine::MySql && c.database.is_empty());
+    let label = match current.as_str() {
+        "" if all => "All databases",
+        "" => "default",
+        name => name,
     };
     let mut chosen = None;
 
@@ -548,6 +553,10 @@ fn database_picker(ui: &mut Ui, app: &mut App) {
                     Some(error) => ui.label(RichText::new(error).color(app.palette.error)),
                     None => widgets::muted(ui, &app.palette, "Loading…"),
                 };
+            }
+
+            if all && ui.selectable_label(current.is_empty(), "All databases").clicked() {
+                chosen = Some(String::new());
             }
 
             for database in databases {
@@ -1550,8 +1559,8 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
     let result = &tab.results[result_index];
     let view = (editable && !tab.is_running() && tab.view_unchanged()).then_some(&tab.view);
     let links = match view {
-        Some(_) => grid::links(&result.table.columns, foreign_keys),
-        None => Vec::new(),
+        Some(_) if !tab.connection_changed() => grid::links(&result.table.columns, foreign_keys),
+        _ => Vec::new(),
     };
     let mut input = grid::GridInput {
         view,

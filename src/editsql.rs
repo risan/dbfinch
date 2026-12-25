@@ -114,7 +114,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds a value and returns its placeholder for `column`.
-    fn bind(&mut self, column: &str, value: Option<String>) -> String {
+    fn bind(&mut self, column: &str, mut value: Option<String>) -> String {
+        if self.target.engine == Engine::SqlServer
+            && matches!(self.target.type_of(column), Some("datetime" | "smalldatetime"))
+            && let Some(fixed) = value.as_deref().and_then(crate::db::fixed_date_order)
+        {
+            value = Some(fixed);
+        }
+
         self.params.push(value);
         let n = self.params.len();
 
@@ -326,6 +333,32 @@ mod tests {
             "INSERT INTO [dbo].[order lines] ([order_id], [note]) VALUES (@P1, @P2)"
         );
         assert_eq!(statement.params[1], None);
+    }
+
+    #[test]
+    fn a_date_is_sent_in_the_same_order_for_every_login() {
+        let edit = RowEdit::Update {
+            key: vec![Some("2026-01-02 03:04:05".into())],
+            changes: vec![("note".into(), Some("2026-01-02".into()))],
+        };
+        let params = |engine, ty: &str| {
+            let mut target = target(engine, &["order_id"]);
+            target.column_types[0].1 = ty.into();
+            statement_for(&target, &edit).params
+        };
+        let text = |value: &str| Some(value.to_owned());
+
+        for ty in ["datetime", "smalldatetime"] {
+            assert_eq!(
+                params(Engine::SqlServer, ty),
+                [text("2026-01-02"), text("2026-01-02T03:04:05")],
+                "only the column of that type"
+            );
+        }
+
+        for (engine, ty) in [(Engine::SqlServer, "nvarchar(40)"), (Engine::MySql, "datetime")] {
+            assert_eq!(params(engine, ty), [text("2026-01-02"), text("2026-01-02 03:04:05")]);
+        }
     }
 
     #[test]

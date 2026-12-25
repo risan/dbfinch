@@ -164,6 +164,8 @@ pub struct Tab {
     pub edit: Option<TableEdit>,
     pub edit_note: Option<String>,
     pub view: TableView,
+    /// The filter this tab was opened with, when it follows a foreign key.
+    pub jump: Option<String>,
     /// The query made from `view`; filters are offered while it is unchanged.
     pub view_sql: String,
     /// The row limit of the last run, when that run was the query made from `view`.
@@ -204,13 +206,30 @@ impl Tab {
         !self.view_sql.is_empty() && self.editor.text == self.view_sql && self.last_sql == self.view_sql
     }
 
-    /// A table tab with these filters, without an order or a changed query. It
-    /// may still wait for its connection.
-    fn shows_only(&self, filters: &[String]) -> bool {
-        self.view.filters == filters
-            && self.view.sort.is_none()
-            && self.editor.text == self.view_sql
-            && (self.is_connecting() || self.last_sql == self.view_sql)
+    /// A table tab whose view has this one filter, without an order or a changed
+    /// query.
+    fn views_only(&self, filter: &str) -> bool {
+        self.view.filters == [filter] && self.view.sort.is_none() && self.editor.text == self.view_sql
+    }
+
+    /// The rows of the present view are here or on their way.
+    fn has_rows_of_view(&self) -> bool {
+        let failed = self.error.is_some() || self.summary.as_ref().is_some_and(|s| s.interrupted);
+        self.is_connecting()
+            || (self.last_sql == self.view_sql && !failed && !self.evicted && !self.connection_changed())
+    }
+
+    /// The connection was edited after the last run, so the rows may be from
+    /// another server than the one it names now.
+    pub fn connection_changed(&self) -> bool {
+        self.source.as_ref().and_then(|s| s.refused.as_deref()) == Some(CHANGED)
+    }
+
+    /// Opened to show the row of a foreign key, and still does.
+    fn is_jump(&self) -> bool {
+        self.jump
+            .as_ref()
+            .is_some_and(|filter| self.view.filters.contains(filter))
     }
 
     /// Cell edits not sent to the server yet.
@@ -765,6 +784,7 @@ impl App {
     /// opens one with its new settings. Called after an edit or a delete.
     pub fn forget_sessions(&mut self, id: &str) {
         let mut closed = Vec::new();
+        let mut waiting = Vec::new();
 
         if self.meta.as_ref().is_some_and(|m| m.connection == id) {
             closed.extend(self.meta.take().map(|m| m.session));
@@ -795,6 +815,12 @@ impl App {
                 }
             }
 
+            // Its session opens with the old settings. Nothing ran there yet.
+            if tab.is_connecting() {
+                tab.running = None;
+                waiting.extend(tab.pending.take().map(|work| (tab.id, work)));
+            }
+
             if tab.is_running() || tab.in_transaction {
                 continue;
             }
@@ -812,6 +838,11 @@ impl App {
 
         self.caches.retain(|(connection, _), _| connection != id);
         self.probes.remove(id);
+
+        // Does nothing when the connection was deleted.
+        for (tab, work) in waiting {
+            self.start(tab, work);
+        }
     }
 
     /// The tree cache a tree session (current or parked) fills.
@@ -917,19 +948,22 @@ impl App {
             return;
         };
 
-        if let Some(session) = self.tree_session_of(tab) {
+        // A session that is not open would log in again for each question, also
+        // after a failure.
+        let tree = self.tree_of(tab).filter(|m| matches!(m.state, SessionState::Ready));
+
+        if let Some(session) = tree.map(|m| m.session) {
             let (schema, table) = (schema.clone(), table.clone());
             self.load_detail_in(session, &schema, &table);
         }
     }
 
     /// The tree session for the connection and database of a tab.
-    fn tree_session_of(&self, tab: &Tab) -> Option<SessionId> {
+    fn tree_of(&self, tab: &Tab) -> Option<&Meta> {
         self.meta
             .iter()
             .chain(&self.parked)
             .find(|m| m.connection == tab.connection && m.database == tab.database)
-            .map(|m| m.session)
     }
 
     pub fn load_visible_schemas(&mut self) {
@@ -990,7 +1024,7 @@ impl App {
             return;
         }
 
-        if let Some(session) = self.tree_session_of(tab) {
+        if let Some(session) = self.tree_of(tab).map(|m| m.session) {
             let schema = schema.clone();
             self.load_schema_in(session, &schema);
         }
@@ -1194,36 +1228,50 @@ impl App {
         // Queries and edits name the table without its database there, so the
         // tab must be connected to the database that has the table.
         let database = match engine {
-            Engine::MySql => schema.to_owned(),
+            Engine::MySql if !self.is_only_schema(&connection, &database, schema) => schema.to_owned(),
             _ => database,
         };
         let kind = TabKind::Table {
             schema: schema.to_owned(),
             table: table.to_owned(),
         };
-        let open = self.tabs.iter().position(|t| {
-            t.kind == kind
-                && t.connection == connection
-                && t.database == database
-                && condition
-                    .as_ref()
-                    .is_none_or(|condition| t.shows_only(std::slice::from_ref(condition)))
-        });
+        let find = |wanted: &dyn Fn(&Tab) -> bool| {
+            self.tabs
+                .iter()
+                .position(|t| t.kind == kind && t.connection == connection && t.database == database && wanted(t))
+        };
+        let open = match &condition {
+            Some(condition) => find(&|t| t.views_only(condition) && t.has_rows_of_view()),
+            // A tab with one row of a jump is not the table.
+            None => find(&|t| t.view.filters.is_empty()).or_else(|| find(&|t| !t.is_jump())),
+        };
 
         if let Some(index) = open {
             self.activate(index);
             return;
         }
 
-        let id = self.next_id();
         let view = TableView {
             limit: self.settings.table_rows,
-            filters: condition.into_iter().collect(),
+            filters: condition.iter().cloned().collect(),
             sort: None,
         };
         let sql = view.select(engine, &qualified_name(engine, schema, table));
+        // It failed, was stopped, or shows the rows of another server.
+        let again = condition.as_ref().and_then(|condition| {
+            find(&|t| t.views_only(condition) && !t.is_running() && !t.in_transaction && t.pending_edits() == 0)
+        });
+
+        if let Some(index) = again {
+            self.change_table_view(index, |own| *own = view);
+            self.activate(index);
+            return;
+        }
+
+        let id = self.next_id();
         let mut tab = new_tab(id, table.to_owned(), kind, connection, database, sql.clone());
         tab.view = view;
+        tab.jump = condition;
         tab.view_sql.clone_from(&sql);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -1232,6 +1280,15 @@ impl App {
         // The tree follows a tab on another database.
         self.activate(self.active);
         self.save_state();
+    }
+
+    /// Whether the tree of a MySQL database shows this one, under a name that
+    /// differs only in case. The server can change the case of the name in the
+    /// settings, and it is the same database then.
+    fn is_only_schema(&self, connection: &str, database: &str, schema: &str) -> bool {
+        let cache = self.caches.get(&(connection.to_owned(), database.to_owned()));
+        let shown = cache.map_or(&[][..], |cache| &cache.schemas);
+        database.eq_ignore_ascii_case(schema) && matches!(shown, [only] if only.name == schema)
     }
 
     /// The first rows of a table, for a query tab on the connection of the tree.
@@ -2229,6 +2286,7 @@ impl App {
                 Err(error) => meta.state = SessionState::Failed(error),
             }
 
+            self.load_details_for(self.active);
             return;
         }
 
@@ -2590,6 +2648,7 @@ pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String,
         edit: None,
         edit_note: None,
         view: TableView::default(),
+        jump: None,
         view_sql: String::new(),
         run_limit: None,
         full_value: None,
@@ -2856,12 +2915,138 @@ pub(super) mod tests {
             finish_run(&mut app);
             last = next;
         }
+    }
 
-        // The tab of the whole table is another one, and opening the table
-        // finds a tab of it.
-        let tabs = app.tabs.len();
+    /// The tabs of a table, in the order of the tab bar.
+    fn tabs_of(app: &App, name: &str) -> Vec<u64> {
+        let is = |t: &&Tab| matches!(&t.kind, TabKind::Table { table, .. } if table == name);
+        app.tabs.iter().filter(is).map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn the_tree_opens_the_whole_table_after_a_jump() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let start = app.active_tab().unwrap().id;
+        let row = jump(&mut app, start, "public", "customers");
+        finish_run(&mut app);
         app.open_table("public", "customers");
-        assert_eq!(app.tabs.len(), tabs);
+        let whole = app.active_tab().unwrap().id;
+        assert_ne!(whole, row);
+        assert!(!app.active_tab().unwrap().editor.text.contains("WHERE"));
+        finish_run(&mut app);
+
+        // It is found again behind the tab of the jump.
+        app.activate(0);
+        app.open_table("public", "customers");
+        assert_eq!(app.active_tab().unwrap().id, whole);
+
+        // A filter of the user is not a jump: that tab is used as before.
+        app.change_table_view(app.active, |view| view.filters.push("\"id\" > 3".into()));
+        finish_run(&mut app);
+        app.activate(0);
+        app.open_table("public", "customers");
+        assert_eq!(app.active_tab().unwrap().id, whole);
+        assert_eq!(tabs_of(&app, "customers"), [row, whole]);
+    }
+
+    #[test]
+    fn a_jump_reads_again_what_failed_or_is_old() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let start = app.active_tab().unwrap().id;
+        let connection = app.active_tab().unwrap().connection.clone();
+        let row = jump(&mut app, start, "public", "customers");
+        finish_run(&mut app);
+
+        type Change = fn(&mut App, &str);
+        let changes: [Change; 4] = [
+            |app, _| app.active_tab_mut().unwrap().error = Some(DbError::new("Lock request time out")),
+            |app, _| app.active_tab_mut().unwrap().summary.as_mut().unwrap().interrupted = true,
+            |app, _| app.active_tab_mut().unwrap().evicted = true,
+            |app, connection| app.forget_sessions(connection),
+        ];
+
+        for change in changes {
+            change(&mut app, &connection);
+            app.activate(0);
+            assert_eq!(jump(&mut app, start, "public", "customers"), row);
+            assert!(app.active_tab().unwrap().is_running());
+            finish_run(&mut app);
+        }
+
+        assert_eq!(jump(&mut app, start, "public", "customers"), row);
+        assert!(!app.active_tab().unwrap().is_running(), "these rows are good");
+
+        // Its transaction is still open on the old server.
+        app.active_tab_mut().unwrap().in_transaction = true;
+        app.forget_sessions(&connection);
+        assert_ne!(jump(&mut app, start, "public", "customers"), row);
+        assert_eq!(tabs_of(&app, "customers").len(), 2);
+    }
+
+    #[test]
+    fn a_connection_edited_while_a_tab_connects_uses_the_new_settings() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app.open_table("public", "customers");
+        let connection = app.active_tab().unwrap().connection.clone();
+        let old = app.active_tab().unwrap().session.unwrap();
+        while commands.try_recv().is_ok() {}
+        app.connections[0].host = "new.example".into();
+        app.forget_sessions(&connection);
+        let new = app.active_tab().unwrap().session.unwrap();
+        assert_ne!(new, old);
+        let (mut opened, mut closed) = (Vec::new(), Vec::new());
+
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                Command::Open { session, request } => opened.push((session, request.connection.host)),
+                Command::Close { session } => closed.push(session),
+                _ => {}
+            }
+        }
+
+        assert!(opened.contains(&(new, "new.example".to_owned())) && closed.contains(&old));
+        finish_run(&mut app);
+        assert!(!app.active_tab().unwrap().connection_changed());
+
+        // Nothing opens for a connection that is gone.
+        app.open_table("public", "orders");
+        app.connections.clear();
+        app.forget_sessions(&connection);
+        let tab = app.active_tab().unwrap();
+        assert!(!tab.is_running() && tab.session.is_none() && tab.pending.is_none());
+    }
+
+    #[test]
+    fn details_wait_until_the_tree_is_connected() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        let session = app.meta.as_ref().unwrap().session;
+        let info = || ServerInfo {
+            product: String::new(),
+            elapsed: Duration::ZERO,
+            database: "db".into(),
+        };
+        let mut asked = |app: &mut App| {
+            app.activate(0);
+            let mut count = 0;
+
+            while let Ok(command) = commands.try_recv() {
+                count += usize::from(matches!(command, Command::LoadDetail { .. }));
+            }
+
+            count
+        };
+        asked(&mut app);
+        app.cache_mut().unwrap().details.clear();
+        app.meta.as_mut().unwrap().state = SessionState::Opening { since: Instant::now() };
+        assert_eq!(asked(&mut app), 0);
+        app.on_opened(session, Err(DbError::new("Login failed")), None);
+        assert_eq!(asked(&mut app), 0, "it does not log in again");
+        app.on_opened(session, Ok(info()), Some(false));
+        assert_eq!(asked(&mut app), 1);
     }
 
     #[test]
@@ -2889,6 +3074,30 @@ pub(super) mod tests {
                 .starts_with("SELECT * FROM \"public\".\"customers\" WHERE \"id\" = 5")
         );
         assert_eq!(app.meta.as_ref().unwrap().connection, own, "the tree follows");
+    }
+
+    #[test]
+    fn a_mysql_database_keeps_the_name_of_the_settings() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        app.connections[0].engine = Engine::MySql;
+        let (tree, start) = (app.meta.as_ref().unwrap().session, app.active_tab().unwrap().id);
+        let shown = |app: &mut App, names: &[&str]| {
+            let node = |name: &&str| SchemaNode {
+                name: (*name).to_owned(),
+                ..Default::default()
+            };
+            app.cache_mut().unwrap().schemas = names.iter().map(node).collect();
+        };
+        shown(&mut app, &["DB"]);
+        app.open_table("DB", "customers");
+        assert_eq!(app.active_tab().unwrap().database, "db");
+        assert_eq!(app.meta.as_ref().unwrap().session, tree, "the tree stays");
+
+        // Two databases that differ in case, on a server that tells them apart.
+        shown(&mut app, &["db"]);
+        jump(&mut app, start, "DB", "customers");
+        assert_eq!(app.active_tab().unwrap().database, "DB");
     }
 
     /// MySQL names a table without its database, so the wrong connection would
