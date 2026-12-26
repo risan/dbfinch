@@ -1,4 +1,4 @@
-// Four short scenes played on a faithful drawing of DBFinch 0.4.0.
+// Four short scenes played on a faithful drawing of DBFinch 0.4.1.
 // Everything runs on one clock, so pausing freezes typing, pointer movement,
 // and the active card's progress bar at the exact millisecond.
 (() => {

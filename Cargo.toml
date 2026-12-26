@@ -1,6 +1,6 @@
 [package]
 name = "dbfinch"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "A Windows desktop database browser for SQL Server, PostgreSQL and MySQL"
 license = "MIT"

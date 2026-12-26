@@ -114,6 +114,13 @@ pub fn check_read_only(engine: Engine, sql: &str) -> Result<(), String> {
 /// Checks that `sql` is one query that only reads: saving its rows to a file
 /// runs it again. `Err` holds the reason to show the user.
 pub fn check_export(engine: Engine, sql: &str) -> Result<(), String> {
+    const ONE: &str = "Only one query at a time can be saved to a file.";
+
+    // Every run asks this, and the window waits for the answer.
+    if sqltext::is_long_script(engine, sql) {
+        return Err(ONE.into());
+    }
+
     check_read_only(engine, sql).map_err(|reason| {
         reason
             .strip_prefix("Read-only connection: ")
@@ -124,11 +131,7 @@ pub fn check_export(engine: Engine, sql: &str) -> Result<(), String> {
     let batches = batches(engine, sql);
     let one = batches.len() == 1 && parse(engine, batches[0]).is_ok_and(|statements| statements.len() == 1);
 
-    if one {
-        Ok(())
-    } else {
-        Err("Only one query at a time can be saved to a file.".into())
-    }
+    if one { Ok(()) } else { Err(ONE.into()) }
 }
 
 /// What a statement that has a plan starts with.
@@ -1168,6 +1171,23 @@ mod tests {
 
     fn allowed(engine: Engine, sql: &str) -> bool {
         check_read_only(engine, sql).is_ok()
+    }
+
+    #[test]
+    fn a_long_text_is_exported_only_if_it_is_one_query() {
+        for engine in [Engine::MySql, Engine::Postgres, Engine::SqlServer] {
+            let one = format!("SELECT id FROM a WHERE name = '{};é'", "x;".repeat(60_000));
+            assert!(!sqltext::is_long_script(engine, &one));
+            assert_eq!(check_export(engine, &one), Ok(()));
+            assert_eq!(check_export(engine, &format!("{one};\n-- done")), Ok(()));
+            assert_eq!(crate::export::source_table(engine, &one).as_deref(), Some("a"));
+
+            for script in [format!("{one};{one};{one}"), "SELECT 1; ".repeat(20_000)] {
+                assert!(sqltext::is_long_script(engine, &script));
+                assert!(check_export(engine, &script).is_err());
+                assert_eq!(crate::export::source_table(engine, &script), None);
+            }
+        }
     }
 
     #[test]

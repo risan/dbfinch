@@ -271,6 +271,10 @@ fn sql_literal(engine: Engine, kind: ColKind, value: Option<&str>) -> String {
 
 /// The table a result came from, when the SQL is one plain single-table SELECT.
 pub fn source_table(engine: Engine, sql: &str) -> Option<String> {
+    if crate::sqltext::is_long_script(engine, sql) {
+        return None;
+    }
+
     single_table(engine, sql, |_| true).map(|name| name.to_string())
 }
 
