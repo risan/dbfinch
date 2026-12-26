@@ -130,6 +130,8 @@ pub struct ResultSource {
     connection: Option<u64>,
     /// A table tab names its table, so any connection of its session will do.
     table: bool,
+    /// After `USE`, a name can mean a table of another database.
+    moved: bool,
     note: Option<&'static str>,
     /// Why this query cannot be saved to a file.
     pub(super) refused: Option<String>,
@@ -195,6 +197,8 @@ pub struct Tab {
     /// A session that was busy when its connection was edited. It still has
     /// the old settings, so it is not used again once it is free.
     old_session: Option<SessionId>,
+    /// A session in which this tab may have run `USE`.
+    moved_session: Option<SessionId>,
     /// The `.sql` file of a query tab.
     pub file: Option<TabFile>,
     pub saving: Option<Saving>,
@@ -262,6 +266,12 @@ impl Tab {
     /// another server than the one it names now.
     pub fn connection_changed(&self) -> bool {
         self.source.as_ref().and_then(|s| s.refused.as_deref()) == Some(CHANGED)
+    }
+
+    /// `USE` may have led it, or the rows it shows, to another database.
+    fn has_moved(&self) -> bool {
+        (self.moved_session.is_some() && self.moved_session == self.session)
+            || self.source.as_ref().is_some_and(|source| source.moved)
     }
 
     /// Opened to show the row of a foreign key, and still does.
@@ -1452,9 +1462,9 @@ impl App {
             table: table.to_owned(),
         };
         let find = |wanted: &dyn Fn(&Tab) -> bool| {
-            self.tabs
-                .iter()
-                .position(|t| t.kind == kind && t.connection == connection && t.database == database && wanted(t))
+            self.tabs.iter().position(|t| {
+                t.kind == kind && t.connection == connection && t.database == database && !t.has_moved() && wanted(t)
+            })
         };
         let open = match &condition {
             Some(condition) => find(&|t| t.views_only(condition) && t.has_rows_of_view()),
@@ -2092,6 +2102,13 @@ impl App {
         tab.run_first_line = first_line;
         tab.last_sql.clone_from(&sql);
         tab.run_limit = (!sql.is_empty() && sql == tab.view_sql).then_some(tab.view.limit);
+
+        // One statement that only reads can use the word, not the command.
+        if sqltext::has_word(&sql, "use") && engine.is_none_or(|engine| guard::check_export(engine, &sql).is_err()) {
+            tab.moved_session = Some(session);
+        }
+
+        let moved = tab.moved_session == Some(session);
         tab.source = engine.map(|engine| {
             let (sql, note) = match &tab.kind {
                 TabKind::Table { schema, table } if tab.run_limit.is_some() => (
@@ -2107,7 +2124,8 @@ impl App {
                 refused: guard::check_export(engine, &sql).err(),
                 sql,
                 connection: None,
-                table: tab.run_limit.is_some(),
+                table: tab.run_limit.is_some() && !moved,
+                moved,
                 note,
             }
         });
@@ -2262,8 +2280,15 @@ impl App {
             return;
         }
 
-        if !reads_table {
-            tab.edit_note = Some("Read-only: the query was changed".into());
+        // Edits name the table without its database, and a new connection
+        // starts in the first one again.
+        if tab.source.as_ref().is_some_and(|source| source.moved) {
+            tab.edit_note = Some("Read-only: this tab ran USE. Open the table again to edit".into());
+            return;
+        }
+
+        if let Err(note) = reads_table {
+            tab.edit_note = Some(note.into());
             return;
         }
 
@@ -3109,6 +3134,7 @@ pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String,
         close_after_transaction: false,
         close_after_export: false,
         old_session: None,
+        moved_session: None,
         file: None,
         saving: None,
     }
@@ -3653,6 +3679,40 @@ pub(super) mod tests {
         let tab = app.active_tab().unwrap();
         assert!(tab.edit.is_none());
         assert!(tab.edit_note.as_deref().unwrap().contains("query was changed"));
+    }
+
+    #[test]
+    fn a_table_tab_that_ran_use_is_not_editable() {
+        let temp = TestDir::new();
+        let (mut app, _commands) = app_with_table(&temp);
+        let own = app.active_tab().unwrap().view_sql.clone();
+        let run = |app: &mut App, sql: &str| {
+            app.run_sql(sql.into(), 1, false);
+            finish_run(app);
+        };
+        let editable = |app: &App| app.active_tab().unwrap().edit.is_some();
+
+        // The word alone does nothing.
+        run(&mut app, "SELECT * FROM public.users WHERE name = 'use'");
+        assert!(editable(&app));
+
+        run(&mut app, "USE other");
+        run(&mut app, &own);
+        assert!(!editable(&app));
+        let tab = app.active_tab().unwrap();
+        assert!(tab.edit_note.as_deref().unwrap().contains("ran USE"));
+        // The columns of the table can arrive later.
+        app.prepare_table_edit(app.active);
+        assert!(!editable(&app));
+
+        // The table opens in a tab of its own then.
+        let count = app.tabs.len();
+        app.open_table("public", "users");
+        finish_run(&mut app);
+        assert_eq!(app.tabs.len(), count + 1);
+        assert!(editable(&app));
+        app.open_table("public", "users");
+        assert_eq!(app.tabs.len(), count + 1);
     }
 
     #[test]

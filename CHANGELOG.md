@@ -23,6 +23,7 @@
 
 - Text in a cell that you are still editing is no longer lost when you click **Run**, a filter or **Show more rows**, switch tabs, or close the tab or the window. **Apply** sends exactly what its preview shows: text of an open cell, or keys pressed behind the preview, could be sent without being shown.
 - After you point a connection at another server, **Apply** no longer sends the changes of the rows you still see to the new one. It could, if you had asked for a plan or an export in between.
+- Edits in a table tab can no longer go to a table of the same name somewhere else. When you change the text to read `users` without its schema, or after `USE`, the rows are read-only, and a note says why. Generated queries name the schema, so they are not affected.
 - A connection that you edit while one of its tabs runs a query or has an open transaction is used by the next run after that. The tab used to stay on the old server.
 - While changes are being applied, or a table waits for its connection, its rows cannot be edited. What you typed then used to be lost.
 - A cell of a new row that you open and leave alone keeps the default of its column. It used to become `NULL`.

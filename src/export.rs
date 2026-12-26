@@ -274,10 +274,11 @@ pub fn source_table(engine: Engine, sql: &str) -> Option<String> {
     single_table(engine, sql, |_| true).map(|name| name.to_string())
 }
 
-/// True when each result row is one row of `table` under its own column names,
-/// so a cell edit can go back to it. The text of a table tab can be changed to
-/// read another table, group rows, or rename a column to look like the key.
-pub fn shows_rows_of(engine: Engine, sql: &str, schema: &str, table: &str) -> bool {
+/// Passes when each result row is one row of `table` under its own column
+/// names, so a cell edit can go back to it. The text of a table tab can be
+/// changed to read another table, group rows, or rename a column to look like
+/// the key. The error is the note for the user.
+pub fn shows_rows_of(engine: Engine, sql: &str, schema: &str, table: &str) -> Result<(), &'static str> {
     use sqlparser::ast::{Expr, GroupByExpr, SelectItem};
 
     let plain = |select: &sqlparser::ast::Select| {
@@ -292,18 +293,31 @@ pub fn shows_rows_of(engine: Engine, sql: &str, schema: &str, table: &str) -> bo
                 )
             })
     };
-    let Some(name) = single_table(engine, sql, plain) else {
-        return false;
+    // PostgreSQL reads a name without quotes in lower case.
+    let is = |part: &sqlparser::ast::ObjectNamePart, name: &str| {
+        part.as_ident().is_some_and(|ident| {
+            if engine == Engine::Postgres && ident.quote_style.is_none() {
+                ident.value.to_lowercase() == name
+            } else {
+                ident.value == name
+            }
+        })
     };
-    let mut parts = name
-        .0
-        .iter()
-        .rev()
-        .map(|part| part.as_ident().map(|i| i.value.as_str()));
 
-    parts.next().flatten() == Some(table) && parts.next().is_none_or(|part| part == Some(schema))
+    match single_table(engine, sql, plain).as_ref().map(|name| name.0.as_slice()) {
+        // The server looks for the table in the schemas of the login, and may
+        // find one of the same name there. MySQL has no schemas.
+        Some([name]) if is(name, table) => {
+            if engine == Engine::MySql {
+                Ok(())
+            } else {
+                Err("Read-only: write the schema in front of the table to edit")
+            }
+        }
         // A third part names another database.
-        && parts.next().is_none()
+        Some([before, name]) if is(name, table) && is(before, schema) => Ok(()),
+        _ => Err("Read-only: the query was changed"),
+    }
 }
 
 fn single_table(
@@ -665,21 +679,30 @@ mod tests {
 
     #[test]
     fn edits_only_go_back_to_the_table_that_was_read() {
-        let shows = |sql: &str| shows_rows_of(Engine::Postgres, sql, "public", "users");
+        let shows = |sql: &str| shows_rows_of(Engine::Postgres, sql, "public", "users").is_ok();
         assert!(shows("SELECT * FROM \"public\".\"users\" LIMIT 100"));
-        assert!(shows("SELECT id, u.name FROM users u WHERE id > 5 ORDER BY id"));
+        assert!(shows("SELECT id, u.name FROM Public.Users u WHERE id > 5 ORDER BY id"));
+        assert!(!shows("SELECT * FROM public.\"Users\""));
+
+        // Without a schema it can be a table of the same name in another one.
+        let unnamed = |engine| shows_rows_of(engine, "SELECT * FROM users", "sales", "users");
+        assert!(unnamed(Engine::Postgres).unwrap_err().contains("schema"));
+        assert!(unnamed(Engine::SqlServer).unwrap_err().contains("schema"));
+        assert_eq!(unnamed(Engine::MySql), Ok(()));
+        // `Users` is `users` for PostgreSQL, not this table.
+        assert!(shows_rows_of(Engine::Postgres, "SELECT * FROM public.Users", "public", "Users").is_err());
 
         for sql in [
             "SELECT * FROM public.orders",
             "SELECT * FROM archive.users",
             "SELECT * FROM other_db.public.users",
-            "SELECT manager_id AS id, name FROM users",
-            "SELECT DISTINCT id FROM users",
-            "SELECT id FROM users GROUP BY id",
-            "SELECT * FROM users JOIN orders ON true",
-            "SELECT * FROM users UNION ALL SELECT * FROM users",
-            "WITH users AS (SELECT * FROM orders) SELECT * FROM users",
-            "SELECT * FROM users; SELECT * FROM orders",
+            "SELECT manager_id AS id, name FROM public.users",
+            "SELECT DISTINCT id FROM public.users",
+            "SELECT id FROM public.users GROUP BY id",
+            "SELECT * FROM public.users JOIN orders ON true",
+            "SELECT * FROM public.users UNION ALL SELECT * FROM public.users",
+            "WITH users AS (SELECT * FROM orders) SELECT * FROM public.users",
+            "SELECT * FROM public.users; SELECT * FROM orders",
         ] {
             assert!(!shows(sql), "{sql}");
         }

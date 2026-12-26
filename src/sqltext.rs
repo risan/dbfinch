@@ -6,6 +6,16 @@ use std::ops::Range;
 
 use crate::config::Engine;
 
+/// Finds a command word anywhere in the text, also in comments and strings.
+/// `SELECT 1USE other` is two statements for SQL Server.
+pub fn has_word(sql: &str, word: &str) -> bool {
+    sql.split(|c: char| !c.is_alphanumeric() && c != '_').any(|found| {
+        let start = found.len().saturating_sub(word.len());
+        found.get(start..).is_some_and(|end| end.eq_ignore_ascii_case(word))
+            && (start == 0 || found.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 /// Byte ranges of the statements in `sql`, split on `;` outside strings,
 /// quoted names and comments. Ranges exclude the `;` and surrounding space;
 /// empty statements are left out.
@@ -578,5 +588,22 @@ mod tests {
         assert_eq!(texts(Engine::MySql, "# note; é\nselect 1").len(), 1);
         // The server runs these, so they are statements.
         assert_eq!(texts(Engine::MySql, "/*!40101 SET NAMES utf8 */; /* note */;").len(), 1);
+    }
+
+    #[test]
+    fn a_word_is_found_in_any_place() {
+        for sql in [
+            "use other",
+            "SELECT 1;Use [other]",
+            "SELECT 1USE other",
+            "/*!USE other*/",
+            "é USE\u{a0}x",
+        ] {
+            assert!(has_word(sql, "use"), "{sql}");
+        }
+
+        for sql in ["SELECT * FROM users", "cause", "_use", "use_it", "", "é"] {
+            assert!(!has_word(sql, "use"), "{sql}");
+        }
     }
 }
