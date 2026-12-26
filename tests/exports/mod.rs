@@ -892,10 +892,29 @@ pub async fn mysql(request: &ConnectRequest) {
     // The server reads this as two statements, whatever we think of it.
     run(&mut client, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'").await;
     let hidden = r"SELECT '\'; DELETE FROM export_rows; -- '";
-    save_with(&mut client, hidden, &CancellationToken::new())
+    let hidden_file = r"SELECT 'a\' INTO OUTFILE '/tmp/jbdb_hidden' #'";
+
+    for sql in [hidden, hidden_file] {
+        let error = save_with(&mut client, sql, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("NO_BACKSLASH_ESCAPES"),
+            "{sql}: {}",
+            error.message
+        );
+    }
+
+    assert_eq!(scalar(&mut client, count).await.as_deref(), Some("2"));
+
+    // This mode changes a backslash only between double quotes.
+    run(&mut client, "SET SESSION sql_mode = 'ANSI_QUOTES'").await;
+    assert_eq!(save(&mut client, r"SELECT 'it\'s'").await.len(), 1);
+    let quoted = r#"SELECT 1 "a\"; DELETE FROM export_rows #""#;
+    let error = save_with(&mut client, quoted, &CancellationToken::new())
         .await
         .unwrap_err();
-    assert_eq!(scalar(&mut client, count).await.as_deref(), Some("2"));
+    assert!(error.message.contains("ANSI_QUOTES"), "{}", error.message);
     run(&mut client, "SET SESSION sql_mode = DEFAULT").await;
 
     // Text that is not UTF-8 stops the export instead of changing.

@@ -493,6 +493,7 @@ impl Conn {
     pub async fn export(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
         const NO_LIMIT: u64 = u64::MAX;
 
+        self.check_modes("An export", sql, cancel).await?;
         let autocommit = self.server_state(cancel).await?;
 
         let limit = async {
@@ -580,10 +581,10 @@ impl Conn {
         if sql.contains('\\') {
             let mode = settle(self.setting("sql_mode"), cancel).await?.unwrap_or_default();
 
-            if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"]
-                .into_iter()
-                .find(|m| mode.contains(m))
-            {
+            // The second one changes only what is between double quotes.
+            let changes = |m: &&str| mode.contains(m) && (*m != "ANSI_QUOTES" || sql.contains('"'));
+
+            if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"].into_iter().find(changes) {
                 return Err(DbError::new(format!(
                     "{what} is not possible with a backslash in the statement while sql_mode has {mode}."
                 )));

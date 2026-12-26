@@ -390,7 +390,7 @@ fn check_code(engine: Engine, sql: &str) -> Result<(), String> {
             }
             // PostgreSQL has only numbers there. `$é$` starts a text for it.
             Token::Placeholder(name) if engine == Engine::Postgres => {
-                if !name[1..].chars().all(|c| c.is_ascii_digit()) {
+                if name.len() == 1 || !name[1..].chars().all(|c| c.is_ascii_digit()) {
                     return Err(format!("DBFinch could not read {name}, so the statement was not sent."));
                 }
 
@@ -1239,6 +1239,8 @@ mod tests {
             "SELECT a &>;DELETE FROM t",
             "SELECT $😀$,'$😀$; COMMIT; DELETE FROM t --'",
             "SELECT $e\u{301}$,'$e\u{301}$ INTO copy --'",
+            "SELECT $😀$,'$😀$ INTO copy --'",
+            "SELECT $\u{301}$,'$\u{301}$, pg_terminate_backend(1) --'",
             // The second string still has the backslash rules of the first.
             "SELECT E'a'\n'\\' , '; COMMIT; DELETE FROM t --'",
         ] {
