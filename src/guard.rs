@@ -99,6 +99,9 @@ pub fn check_read_only(engine: Engine, sql: &str) -> Result<(), String> {
     }
 
     for batch in batches {
+        // First, because its message says what to change.
+        check_code(engine, batch).map_err(|reason| format!("Read-only connection: {reason}"))?;
+
         let statements = parse(engine, batch).map_err(|e| {
             format!("Read-only connection: the statement could not be checked, so it was not run ({e}).")
         })?;
@@ -385,6 +388,14 @@ fn check_code(engine: Engine, sql: &str) -> Result<(), String> {
             Token::AmpersandRightAngleBracket if !code[start..].trim_end().ends_with("&>") => {
                 return Err("Put a space after &>, so that DBFinch can read this statement.".into());
             }
+            // PostgreSQL has only numbers there. `$é$` starts a text for it.
+            Token::Placeholder(name) if engine == Engine::Postgres => {
+                if !name[1..].chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("DBFinch could not read {name}, so the statement was not sent."));
+                }
+
+                false
+            }
             _ => false,
         };
 
@@ -437,7 +448,10 @@ fn check_ends(engine: Engine, sql: &str, tokens: &[Token]) -> Result<(), String>
         // After these characters, only one of them takes `--` for a comment.
         let unclear = |c: char| !matches!(c, ' ' | '\t' | '\r' | '\n') && (c.is_whitespace() || c.is_control());
 
-        if sql.split("--").skip(1).any(|rest| rest.starts_with(unclear)) {
+        // Also the second of three signs can start one.
+        let mut rests = (0..sql.len()).filter_map(|at| sql.get(at..)?.strip_prefix("--"));
+
+        if rests.any(|rest| rest.starts_with(unclear)) {
             return Err("Put a normal space after --. What is there now can be read in two ways.".into());
         }
 
@@ -1223,12 +1237,20 @@ mod tests {
             "SELECT int4range(1,2) &>'empty'; COMMIT; DELETE FROM t --'",
             "SELECT a &>E'\\''; DELETE FROM t --'",
             "SELECT a &>;DELETE FROM t",
+            "SELECT $😀$,'$😀$; COMMIT; DELETE FROM t --'",
+            "SELECT $e\u{301}$,'$e\u{301}$ INTO copy --'",
+            // The second string still has the backslash rules of the first.
+            "SELECT E'a'\n'\\' , '; COMMIT; DELETE FROM t --'",
         ] {
             assert!(!allowed(Engine::Postgres, sql), "{sql}");
             assert!(analyze_writes(Engine::Postgres, sql).writes, "{sql}");
         }
 
         assert!(!allowed(Engine::MySql, "SELECT @#'\n; COMMIT; DELETE FROM t #'"));
+        assert!(!allowed(
+            Engine::MySql,
+            "SELECT 1 ---\u{a0} FROM (SELECT 1 `\u{a0}`) x INTO OUTFILE '/tmp/x'\n 2"
+        ));
         assert!(may_move_names(Engine::MySql, "SELECT @#'\n; USE other #'"));
 
         for engine in [Engine::Postgres, Engine::MySql] {

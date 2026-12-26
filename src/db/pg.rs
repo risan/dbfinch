@@ -299,10 +299,8 @@ impl Conn {
         mut sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
-        // The guard refuses these before. One that hides from it would end the
-        // read-only transaction, and what follows could write.
-        if options.read_only && mentions_transaction_control(Engine::Postgres, sql) {
-            return Err(DbError::new(super::READ_ONLY_TRANSACTION));
+        if options.read_only {
+            super::check_starts(Engine::Postgres, sql)?;
         }
 
         // Read-only connections: every batch runs in its own read-only

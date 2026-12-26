@@ -227,10 +227,10 @@ impl Conn {
         mut sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
-        // The guard refuses these before. One that hides from it would end the
-        // read-only transaction, and what follows could write.
-        if options.read_only && super::mentions_transaction_control(crate::config::Engine::MySql, sql) {
-            return Err(DbError::new(super::READ_ONLY_TRANSACTION));
+        if options.read_only {
+            super::check_starts(crate::config::Engine::MySql, sql)?;
+            self.check_modes("Running this on a read-only connection", sql, cancel)
+                .await?;
         }
 
         // Read-only connections: the server refuses writes inside this
@@ -572,19 +572,11 @@ impl Conn {
         outcome
     }
 
-    pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
-        if self.is_mariadb {
-            return Err(DbError::new("Query plans are not available for MariaDB yet."));
-        }
-
-        let autocommit = self.server_state(cancel).await?;
-
-        if self.in_transaction {
-            return Err(DbError::new(OPEN_TRANSACTION));
-        }
-
+    /// Refuses `sql` if settings of the session make the server read it in another
+    /// way than the guard did.
+    async fn check_modes(&mut self, what: &str, sql: &str, cancel: &CancellationToken) -> DbResult<()> {
         // In these modes a text can end before the place where the guard saw its
-        // end, and what follows can be a call.
+        // end, and what follows can be a call or a write.
         if sql.contains('\\') {
             let mode = settle(self.setting("sql_mode"), cancel).await?.unwrap_or_default();
 
@@ -593,7 +585,7 @@ impl Conn {
                 .find(|m| mode.contains(m))
             {
                 return Err(DbError::new(format!(
-                    "A plan is not possible with a backslash in the statement while sql_mode has {mode}."
+                    "{what} is not possible with a backslash in the statement while sql_mode has {mode}."
                 )));
             }
         }
@@ -606,11 +598,27 @@ impl Conn {
 
             if !charset.starts_with("utf8") {
                 return Err(DbError::new(format!(
-                    "A plan is not possible with letters outside ASCII while character_set_client is {charset}. \
+                    "{what} is not possible with letters outside ASCII while character_set_client is {charset}. \
                      DBFinch sends UTF-8."
                 )));
             }
         }
+
+        Ok(())
+    }
+
+    pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
+        if self.is_mariadb {
+            return Err(DbError::new("Query plans are not available for MariaDB yet."));
+        }
+
+        let autocommit = self.server_state(cancel).await?;
+
+        if self.in_transaction {
+            return Err(DbError::new(OPEN_TRANSACTION));
+        }
+
+        self.check_modes("A plan", sql, cancel).await?;
 
         // The server refuses the plan of a write in a read-only transaction.
         let (scope, mut undo) = own_transaction(autocommit, guard::is_query(Engine::MySql, sql));

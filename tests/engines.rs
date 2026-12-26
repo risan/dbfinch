@@ -1173,9 +1173,9 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
 
     // With the guard skipped, the server still refuses writes.
     for sql in [
-        "INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x')",
+        "WITH new AS (INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x') RETURNING id) SELECT id FROM new",
         "SELECT jbdb_scratch.sneaky()",
-        "CREATE TABLE jbdb_scratch.nope (a int)",
+        "SELECT 1 AS a INTO jbdb_scratch.nope",
     ] {
         let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
         let error = outcome.expect_err("server refuses");
@@ -1189,6 +1189,8 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
     // Nor can a COMMIT end the transaction that refuses them.
     for sql in [
         "COMMIT; DELETE FROM jbdb_scratch.people",
+        "SET TRANSACTION READ WRITE; DELETE FROM jbdb_scratch.people",
+        "INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x')",
         "SELECT 1; ROLLBACK; DELETE FROM jbdb_scratch.people",
         "SELECT 1 >--'\n0; COMMIT; DELETE FROM jbdb_scratch.people --'",
     ] {
@@ -1255,11 +1257,7 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
         ..Default::default()
     };
 
-    for sql in [
-        "INSERT INTO people (id, name) VALUES (98, 'x')",
-        "SELECT sneaky()",
-        "UPDATE people SET name = 'x'",
-    ] {
+    for sql in ["SELECT sneaky()", "SELECT 1; SELECT sneaky()"] {
         let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
         let error = outcome.expect_err("server refuses");
         assert!(
@@ -1269,9 +1267,16 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
         );
     }
 
+    // A backslash is a letter then, so the text ends before the COMMIT.
+    run(&mut client, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'").await;
+
     for sql in [
         "COMMIT; DELETE FROM people",
+        "SET autocommit = 1; DELETE FROM people",
+        "/*!COMMIT*/; DELETE FROM people",
+        "UPDATE people SET name = 'x'",
         "SELECT @#'\n; COMMIT; DELETE FROM people #'",
+        "SELECT 'a\\'; COMMIT; DELETE FROM people #'",
     ] {
         let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
         let error = outcome.expect_err("refused");
@@ -1281,6 +1286,16 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
             error.message
         );
     }
+
+    run(&mut client, "SET SESSION sql_mode = DEFAULT").await;
+    let (_, outcome) = run_with(
+        &mut client,
+        "(SELECT 'it\\'s', 'é'); /* one */ SHOW TABLES; -- two\nTABLE people",
+        read_only,
+        &CancellationToken::new(),
+    )
+    .await;
+    outcome.expect("reads run");
 
     let (rows, outcome) = run_with(
         &mut client,

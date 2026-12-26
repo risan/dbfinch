@@ -394,7 +394,7 @@ fn skip_quoted(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) -
 fn dollar_quote(bytes: &[u8], start: usize) -> Option<Option<usize>> {
     let mut tag_end = start + 1;
 
-    while tag_end < bytes.len() && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_') {
+    while tag_end < bytes.len() && (is_ident_byte(bytes[tag_end]) && bytes[tag_end] != b'$') {
         tag_end += 1;
     }
 
@@ -419,6 +419,12 @@ mod tests {
             .into_iter()
             .map(|r| sql[r].to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_dollar_tag_can_have_any_letter() {
+        assert_eq!(texts(Engine::Postgres, "SELECT $😀$a;b$😀$; SELECT 2").len(), 2);
+        assert_eq!(texts(Engine::Postgres, "SELECT $😀$,'$😀$; COMMIT --'").len(), 2);
     }
 
     #[test]
