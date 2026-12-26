@@ -1,4 +1,4 @@
-// Four short scenes played on a faithful drawing of DBFinch 0.3.0.
+// Four short scenes played on a faithful drawing of DBFinch 0.4.0.
 // Everything runs on one clock, so pausing freezes typing, pointer movement,
 // and the active card's progress bar at the exact millisecond.
 (() => {
@@ -58,6 +58,16 @@
     "GROUP BY c.id\n" +
     "ORDER BY spent DESC\n" +
     "LIMIT 10;";
+  // Depth, step, what it reads, rows and cost, as PostgreSQL estimates them.
+  const STEPS = [
+    [0, "Limit", "", "10", "384"],
+    [1, "Sort", "", "2,480", "390"],
+    [2, "HashAggregate", "", "2,480", "331"],
+    [3, "Hash Join", "", "10,400", "253"],
+    [4, "Seq Scan", "orders o", "10,400", "171"],
+    [4, "Hash", "", "2,480", "54.8"],
+    [5, "Seq Scan", "customers c", "2,480", "54.8"],
+  ];
   const UPDATE =
     'UPDATE "shop"."customers" SET "plan" = CAST($1::text AS text) WHERE "id" = CAST($2::text AS integer);\n' +
     "-- values:\n" +
@@ -77,6 +87,7 @@
     gear: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
     play: '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5Z"/></svg>',
     fast: '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3v10l6-5Zm6 0v10l6-5Z"/></svg>',
+    plan: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="6" width="4" height="4" rx="0.8"/><rect x="10.5" y="2" width="4" height="4" rx="0.8"/><rect x="10.5" y="10" width="4" height="4" rx="0.8"/><path d="M5.5 8H8M10.5 4H8v8h2.5"/></svg>',
     plus: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>',
     lock: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
     shield: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Z"/><path d="M12 8v4m0 4h.01"/></svg>',
@@ -191,11 +202,14 @@
         .join("") + `<div class="tab-add">${IC.plus}</div>`;
   }
 
-  function tools(rightHtml = "") {
+  // The tab of a table has no transaction mode.
+  function tools(rightHtml = "", table = false) {
     $(".bar-row").innerHTML =
       `<span class="run">${IC.play}Run</span>` +
-      `<span class="run-all">${IC.fast}Run all</span>` +
-      `<span class="tx-seg"><span class="tx-on">Auto-commit</span><span>Manual</span></span>` +
+      `<span class="tool run-all">${IC.fast}Run all</span>` +
+      `<span class="tool plan-btn">${IC.plan}Plan</span>` +
+      `<span class="tool to-csv">${IC.dl}Run to CSV…</span>` +
+      (table ? "" : `<span class="tx-seg"><span class="tx-on">Auto-commit</span><span>Manual</span></span>`) +
       `<span class="tool-right">${rightHtml}</span>`;
   }
 
@@ -223,6 +237,19 @@
       `</tbody></table></div>`;
   }
 
+  function showPlan() {
+    $(".out").innerHTML =
+      `<div class="res-bar"><span class="res-tabs"><span class="res-pill off">Result 1 · 10</span><span class="res-pill">Plan</span></span>` +
+      `<span class="res-tools"><span>${IC.copy}Copy plan</span></span></div>` +
+      `<div class="plan-note">Estimated plan. The statement was not run.</div>` +
+      `<div class="table-wrap plan"><table><thead><tr><th>Step</th><th class="num">Rows</th><th class="num">Cost</th></tr></thead><tbody>` +
+      STEPS.map(
+        ([depth, step, on, rows, cost]) =>
+          `<tr><td style="--depth:${depth}">${step}<small>${on}</small></td><td class="num">${rows}</td><td class="num">${cost}</td></tr>`,
+      ).join("") +
+      `</tbody></table></div>`;
+  }
+
   function showEmptyHint(text = "Press <kbd>Ctrl+Enter</kbd> to run") {
     $(".out").innerHTML = `<div class="empty-hint">${IC.spark}<span>${text}</span></div>`;
   }
@@ -230,8 +257,7 @@
   function editor(lines) {
     const mobile = app.clientWidth < 640;
     const lh = mobile ? 17 : 20;
-    const count = mobile ? Math.min(lines, 5) : lines;
-    $(".sql").style.setProperty("--sql", `${Math.max(1, count) * lh + 20}px`);
+    $(".sql").style.setProperty("--sql", `${Math.max(1, lines) * lh + 20}px`);
   }
 
   function narrate(text) {
@@ -264,7 +290,7 @@
   function showCustomers(rows = customers, sql = OPEN) {
     tabs("query 1", "customers");
     $('[data-table="customers"]')?.classList.add("active");
-    tools('<span class="hint wide">Double-click a cell to edit</span>');
+    tools('<span class="hint wide">Double-click a cell to edit</span>', true);
     editor(1);
     write(sql, false);
     grid(CUSTOMERS, rows.slice(0, 16), "Result 1 · 100");
@@ -356,7 +382,7 @@
   }
 
   // --- The four scenes
-  const SCENE_EST = [5400, 6800, 7200, 5200];
+  const SCENE_EST = [5400, 9700, 7200, 5200];
 
   async function openTable() {
     blank();
@@ -418,7 +444,13 @@
     grid(SPENT, top, "Result 1 · 10");
     $(".said").textContent = "10 rows · 8 ms · Auto-commit";
     narrate("10 rows returned in 8 ms");
-    await tween(2400);
+    await tween(1500);
+
+    narrate("Click Plan to see how the server would run it");
+    await click($(".plan-btn"));
+    showPlan();
+    narrate("The estimated plan, step by step, without running the query again");
+    await tween(2600);
   }
 
   async function changeRow() {
@@ -439,7 +471,7 @@
     await tween(220);
     plan.textContent = "pro";
     plan.className = "changed";
-    tools('<span class="apply">Apply (1)</span><span class="revert">Revert</span>');
+    tools('<span class="apply">Apply (1)</span><span class="revert">Revert</span>', true);
     narrate("Pending edit highlighted — click Apply (1) to review SQL");
     await tween(650);
     await click($(".apply"));
@@ -460,7 +492,7 @@
     await click(veil.querySelector(".apply"));
     veil.remove();
     plan.className = "";
-    tools('<span class="hint wide">Double-click a cell to edit</span>');
+    tools('<span class="hint wide">Double-click a cell to edit</span>', true);
 
     const toast = document.createElement("div");
     toast.className = "toast";

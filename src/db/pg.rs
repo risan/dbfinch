@@ -299,6 +299,10 @@ impl Conn {
         mut sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
+        if options.read_only {
+            super::check_starts(Engine::Postgres, sql)?;
+        }
+
         // Read-only connections: every batch runs in its own read-only
         // transaction, so the server refuses writes hidden in functions. This
         // works per transaction, so it also holds behind PgBouncer.

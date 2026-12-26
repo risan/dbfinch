@@ -709,6 +709,83 @@ mod tests {
     }
 
     #[test]
+    fn reads_what_version_0_3_0_wrote() {
+        let temp = TestDir::new();
+        let dirs = temp.dirs();
+        fs::create_dir_all(&dirs.root).unwrap();
+        let connections = r#"[[connections]]
+id = "a1"
+name = "Shop"
+engine = "SqlServer"
+host = "db.example"
+port = 1433
+database = "shop"
+user = "reader"
+env = "Prod"
+read_only = true
+probe_port = false
+probe_hint = "Start the tunnel"
+enabled = true
+
+[connections.tls]
+mode = "Verify"
+trust_server_cert = false
+ca_file = "rds"
+cert_hostname = ""
+"#;
+        let settings = r#"theme = "Dark"
+row_cap = 5000
+table_rows = 250
+text_scale = 125
+check_updates = false
+last_connection = "a1"
+last_database = "shop"
+"#;
+        let state = r#"active_tab = 1
+
+[[tabs]]
+title = "query 1"
+sql = """
+SELECT 'Zoë'
+FROM birds"""
+connection = "a1"
+database = "shop"
+
+[[tabs]]
+title = "query 2"
+sql = ""
+"#;
+        fs::write(dirs.connections_file(), connections).unwrap();
+        fs::write(dirs.settings_file(), settings).unwrap();
+        fs::write(dirs.state_file(), state).unwrap();
+
+        // Also after this version wrote them again.
+        for _ in 0..2 {
+            let found = load_connections(&dirs).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].id.as_str(), found[0].engine), ("a1", Engine::SqlServer));
+            assert!(found[0].read_only && found[0].env == EnvTag::Prod);
+            assert_eq!(found[0].tls.ca_file, "rds");
+            assert_eq!(found[0].probe_hint, "Start the tunnel");
+
+            let own = load_settings(&dirs);
+            assert_eq!((own.theme, own.row_cap, own.table_rows), (ThemeChoice::Dark, 5000, 250));
+            assert_eq!((own.text_scale, own.check_updates), (125, false));
+            assert_eq!(own.last_database.as_deref(), Some("shop"));
+
+            let tabs = load_state(&dirs);
+            assert_eq!((tabs.active_tab, tabs.tabs.len()), (1, 2));
+            assert_eq!(tabs.tabs[0].sql, "SELECT 'Zoë'\nFROM birds");
+            assert_eq!(tabs.tabs[0].connection.as_deref(), Some("a1"));
+            assert!(tabs.tabs.iter().all(|tab| tab.file.is_none()));
+
+            save_connections(&dirs, &found).unwrap();
+            save_settings(&dirs, &own).unwrap();
+            save_state(&dirs, &tabs).unwrap();
+        }
+    }
+
+    #[test]
     fn migrates_files_without_replacing_new_settings() {
         let temp = TestDir::new();
         let root = temp.dirs().root;

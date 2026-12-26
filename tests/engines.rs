@@ -70,13 +70,14 @@ const MYSQL_DIALECT: Dialect = Dialect {
     create_view: "CREATE VIEW people_view AS SELECT id, name FROM people",
     types_query: "SELECT CAST(NULL AS SIGNED), '', CAST(12.50 AS DECIMAL(10,2)), CAST('2026-01-02 03:04:05.12' AS DATETIME(2)), \
                   '2026-01-02 03:04:05', 0xDEADBEEF, '日本語 🚀', REPEAT('x', 5000), true, 'NULL'",
-    many_rows: "SELECT a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 AS n, MD5(a.n + b.n) AS h \
+    many_rows: "SELECT a.n + b.n * 10 + c.n * 100 + d.n * 1000 + e.n * 10000 + f.n * 100000 + g.n * 1000000 AS n, MD5(a.n + b.n) AS h \
                 FROM (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a \
                 CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b \
                 CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c \
                 CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d \
                 CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) e \
-                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) f",
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) f \
+                CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) g",
     sleep: "SELECT SLEEP(30)",
     open_transactions: None,
     typed_begin: "START TRANSACTION",
@@ -1172,9 +1173,9 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
 
     // With the guard skipped, the server still refuses writes.
     for sql in [
-        "INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x')",
+        "WITH new AS (INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x') RETURNING id) SELECT id FROM new",
         "SELECT jbdb_scratch.sneaky()",
-        "CREATE TABLE jbdb_scratch.nope (a int)",
+        "SELECT 1 AS a INTO jbdb_scratch.nope",
     ] {
         let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
         let error = outcome.expect_err("server refuses");
@@ -1183,6 +1184,24 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
             "{sql}: {}",
             error.message
         );
+    }
+
+    // Nor can a COMMIT end the transaction that refuses them.
+    for sql in [
+        "COMMIT; DELETE FROM jbdb_scratch.people",
+        "SET TRANSACTION READ WRITE; DELETE FROM jbdb_scratch.people",
+        "INSERT INTO jbdb_scratch.people (id, name) VALUES (98, 'x')",
+        "SELECT 1; ROLLBACK; DELETE FROM jbdb_scratch.people",
+        "SELECT 1 >--'\n0; COMMIT; DELETE FROM jbdb_scratch.people --'",
+    ] {
+        let (rows, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("refused");
+        assert!(
+            error.message.contains("read-only connection"),
+            "{sql}: {}",
+            error.message
+        );
+        assert!(rows.results.is_empty());
     }
 
     // A capped read does not break the statements after it.
@@ -1238,11 +1257,7 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
         ..Default::default()
     };
 
-    for sql in [
-        "INSERT INTO people (id, name) VALUES (98, 'x')",
-        "SELECT sneaky()",
-        "UPDATE people SET name = 'x'",
-    ] {
+    for sql in ["SELECT sneaky()", "SELECT 1; SELECT sneaky()"] {
         let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
         let error = outcome.expect_err("server refuses");
         assert!(
@@ -1251,6 +1266,36 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
             error.message
         );
     }
+
+    // A backslash is a letter then, so the text ends before the COMMIT.
+    run(&mut client, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'").await;
+
+    for sql in [
+        "COMMIT; DELETE FROM people",
+        "SET autocommit = 1; DELETE FROM people",
+        "/*!COMMIT*/; DELETE FROM people",
+        "UPDATE people SET name = 'x'",
+        "SELECT @#'\n; COMMIT; DELETE FROM people #'",
+        "SELECT 'a\\'; COMMIT; DELETE FROM people #'",
+    ] {
+        let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("refused");
+        assert!(
+            error.message.contains("read-only connection"),
+            "{sql}: {}",
+            error.message
+        );
+    }
+
+    run(&mut client, "SET SESSION sql_mode = DEFAULT").await;
+    let (_, outcome) = run_with(
+        &mut client,
+        "(SELECT 'it\\'s', 'é'); /* one */ SHOW TABLES; -- two\nTABLE people",
+        read_only,
+        &CancellationToken::new(),
+    )
+    .await;
+    outcome.expect("reads run");
 
     let (rows, outcome) = run_with(
         &mut client,

@@ -647,6 +647,33 @@ impl DbClient {
     }
 }
 
+/// Refuses what does not start like a read, for a read-only connection. The
+/// guard did that before; this is for what hides from it. The server refuses
+/// writes only in the read-only transaction, and many commands can end that.
+pub(crate) fn check_starts(engine: Engine, sql: &str) -> DbResult<()> {
+    const READS: &[&str] = &[
+        "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "DESCRIBE", "DESC",
+    ];
+
+    for range in crate::sqltext::split_statements(engine, sql) {
+        let mut rest = strip_leading_comments(engine, &sql[range]);
+
+        while let Some(inner) = rest.strip_prefix('(') {
+            rest = strip_leading_comments(engine, inner);
+        }
+
+        let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+
+        if !READS.iter().any(|word| rest[..end].eq_ignore_ascii_case(word)) {
+            return Err(DbError::new(
+                "Only statements that read can run on a read-only connection, so nothing was run.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Words after which the server's transaction state may differ from ours:
 /// the engine then asks the server. Over-matching only costs a round trip.
 pub(crate) fn mentions_transaction_control(engine: Engine, sql: &str) -> bool {
@@ -1062,6 +1089,31 @@ mod tests {
         assert_eq!(format_time(time::macros::time!(23:59:00)), "23:59:00");
         let offset = time::macros::datetime!(2026-01-02 03:04:05 -05:30);
         assert_eq!(format_offset_datetime(offset), "2026-01-02 03:04:05 -05:30");
+    }
+
+    #[test]
+    fn read_only_connections_take_only_reads() {
+        for sql in [
+            "select 1; -- note\nWITH a AS (SELECT 1) SELECT * FROM a;",
+            "( /* note */ (SELECT 1)) UNION SELECT 2",
+            "SHOW search_path; EXPLAIN SELECT 1; TABLE t; VALUES (1)",
+        ] {
+            assert!(check_starts(Engine::Postgres, sql).is_ok(), "{sql}");
+            assert!(check_starts(Engine::MySql, sql).is_ok(), "{sql}");
+        }
+
+        for sql in [
+            "SELECT 1; COMMIT",
+            "SET autocommit = 1",
+            "SELECT 1; /* note */ SET TRANSACTION READ WRITE",
+            "XA START 'a'",
+            "LOCK TABLES t WRITE",
+            "CALL p()",
+            "SELECTED",
+            "/*!COMMIT*/",
+        ] {
+            assert!(check_starts(Engine::MySql, sql).is_err(), "{sql}");
+        }
     }
 
     #[test]
