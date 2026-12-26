@@ -614,7 +614,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             code_block(ui, app, sql, 220.0);
 
             match answer(ui, &palette, "Run", *prod || !dangers.is_empty()) {
-                Some(true) => app.start_run(*tab, sql.clone(), *first_line),
+                Some(true) => app.start_asked_run(*tab, sql.clone(), *first_line),
                 Some(false) => {}
                 None => return Outcome::Keep,
             }

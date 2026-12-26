@@ -8,13 +8,14 @@ use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::{FromValue, Queryable};
 use mysql_async::{Conn as MyConn, Opts, OptsBuilder, Params, Row, SslOpts, Value};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{
-    APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
-    ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, OPEN_TRANSACTION, ObjectKind,
-    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line,
-    connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint, settle, statement_label,
+    APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
+    EDITS_NOT_UNDONE, ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE,
+    OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail,
+    check_one_row, comment_line, connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint,
+    save_edits, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -27,6 +28,10 @@ const BINARY_CHARSET: u16 = 63;
 /// How long a stopped query may take to end before the connection is
 /// replaced.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cancelled scripts get this long to end by a KILL QUERY.
+const SCRIPT_PATIENCE: Duration = Duration::from_millis(300);
+const STOP_AGAIN: Duration = Duration::from_millis(5);
+const NO_SUCH_THREAD: u16 = 1094;
 
 const ROW_CAP_STOPPED: &str = "Stopped collecting results at the row cap. Later statements may have executed.";
 const MEMORY_CAP_STOPPED: &str =
@@ -46,7 +51,9 @@ pub struct Conn {
 struct Stopper {
     opts: Opts,
     connection_id: u32,
-    kill: Option<tokio::task::JoinHandle<bool>>,
+    kill: Option<Killer>,
+    /// How long a script may go on before its connection is ended.
+    patience: Option<Duration>,
     give_up: Option<Instant>,
 }
 
@@ -93,7 +100,7 @@ impl Stopper {
 
     fn stop(&mut self) {
         if self.kill.is_none() {
-            self.kill = Some(spawn_kill(self.opts.clone(), self.connection_id));
+            self.kill = Some(spawn_kill(self.opts.clone(), self.connection_id, self.patience));
             self.give_up = Some(Instant::now() + STOP_TIMEOUT);
         }
     }
@@ -231,6 +238,10 @@ impl Conn {
             super::check_starts(crate::config::Engine::MySql, sql)?;
             self.check_modes("Running this on a read-only connection", sql, cancel)
                 .await?;
+        } else if options.check_modes
+            && let Some(reason) = self.odd_modes(sql, cancel).await?
+        {
+            return Err(DbError::unsure(&reason));
         }
 
         // Read-only connections: the server refuses writes inside this
@@ -264,18 +275,20 @@ impl Conn {
         sink: &mut Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
-        let connection_id = self.conn()?.id();
         let mut stop_server_query = false;
-        let mut interrupted = false;
         let mut out_of_step = false;
         let mut failure = None;
         let mut statement_index = 0;
         let ranges = crate::sqltext::split_statements(crate::config::Engine::MySql, sql);
         let mut budget = Budget::new(options);
 
-        let opts = self.opts.clone();
-        let mut kill: Option<tokio::task::JoinHandle<bool>> = None;
-        let mut give_up: Option<Instant> = None;
+        let mut stopper = self.stopper()?;
+
+        // In a transaction, the connection is worth more: nothing commits there, so
+        // a KILL QUERY works.
+        if ranges.len() > 1 && !self.in_transaction {
+            stopper.patience = Some(SCRIPT_PATIENCE);
+        }
 
         {
             let conn = self.conn.as_mut().ok_or_else(|| DbError::lost("Connection closed."))?;
@@ -284,48 +297,19 @@ impl Conn {
             // the answer: dropping a half-read future would put this
             // connection out of step. If no answer comes in time, the
             // connection is replaced.
-            let started = {
-                let pending = conn.query_iter(sql);
-                tokio::pin!(pending);
-
-                loop {
-                    tokio::select! {
-                        biased;
-                        result = &mut pending => break Some(result),
-                        _ = cancel.cancelled(), if kill.is_none() => {
-                            kill = Some(spawn_kill(opts.clone(), connection_id));
-                            interrupted = true;
-                            give_up = Some(Instant::now() + STOP_TIMEOUT);
-                        }
-                        _ = super::sleep_until(give_up) => break None,
-                    }
-                }
+            let Some(started) = stopper.wait_for(conn.query_iter(sql), cancel).await else {
+                return Err(stopped(self.end_connection().await));
             };
 
-            let Some(started) = started else {
-                if let Some(kill) = kill.take() {
-                    let _ = kill.await;
+            let mut result = match started {
+                Ok(result) => result,
+                Err(_) if stopper.kill.is_some() => {
+                    return Err(stopped(self.finish_stop(&mut stopper).await));
                 }
-
-                let _ = self.reconnect().await;
-                return Err(DbError::cancelled());
+                Err(error) => return Err(to_error(error)),
             };
 
-            if interrupted {
-                if let Ok(result) = started {
-                    drop(result);
-                }
-
-                if let Some(kill) = kill.take() {
-                    self.finish_kill(kill).await;
-                }
-
-                return Err(DbError::cancelled());
-            }
-
-            let mut result = started.map_err(to_error)?;
-
-            'sets: for _ in 0..10_000 {
+            'sets: loop {
                 let columns = result.columns().map(|c| c.to_vec()).unwrap_or_default();
 
                 if columns.is_empty() {
@@ -335,15 +319,28 @@ impl Conn {
                         .unwrap_or_else(|| "Statement".into());
                     let rows = result.affected_rows();
 
-                    // Moving on reads the next statement's result: an error
+                    // Moving on waits for the next statement's result: an error
                     // here belongs to that statement.
-                    if let Err(error) = result.next().await {
-                        failure = Some(to_error(error));
-                        statement_index += 1;
-                        break 'sets;
+                    let next = stopper.wait_for(result.next(), cancel).await;
+
+                    // After a stop, the others that still finish are shown too.
+                    if matches!(next, Some(Ok(_))) || stopper.kill.is_some() {
+                        sink(ExecEvent::Affected { statement: label, rows });
                     }
 
-                    sink(ExecEvent::Affected { statement: label, rows });
+                    match next {
+                        None => {
+                            out_of_step = true;
+                            break 'sets;
+                        }
+                        Some(Err(_)) if stopper.kill.is_some() => break 'sets,
+                        Some(Err(error)) => {
+                            failure = Some(to_error(error));
+                            statement_index += 1;
+                            break 'sets;
+                        }
+                        Some(Ok(_)) => {}
+                    }
                 } else {
                     let metas: Vec<ColumnMeta> = columns.iter().map(column_meta).collect();
                     let kinds: Vec<ValueKind> = columns.iter().map(value_kind).collect();
@@ -360,12 +357,8 @@ impl Conn {
                                 tokio::select! {
                                     biased;
                                     row = &mut pending => break Some(row),
-                                    _ = cancel.cancelled(), if kill.is_none() => {
-                                        kill = Some(spawn_kill(opts.clone(), connection_id));
-                                        interrupted = true;
-                                        give_up = Some(Instant::now() + STOP_TIMEOUT);
-                                    }
-                                    _ = super::sleep_until(give_up) => break None,
+                                    _ = cancel.cancelled(), if stopper.kill.is_none() => stopper.stop(),
+                                    _ = super::sleep_until(stopper.give_up) => break None,
                                     _ = super::sleep_until(due) => collector.flush(sink),
                                 }
                             }
@@ -376,7 +369,7 @@ impl Conn {
                             break;
                         };
 
-                        if interrupted {
+                        if stopper.kill.is_some() {
                             break;
                         }
 
@@ -427,8 +420,7 @@ impl Conn {
                         break 'sets;
                     }
 
-                    if interrupted {
-                        stop_server_query = true;
+                    if stopper.kill.is_some() {
                         break 'sets;
                     }
 
@@ -454,19 +446,22 @@ impl Conn {
             drop(result);
         }
 
-        if out_of_step {
-            if let Some(kill) = kill.take() {
-                let _ = kill.await;
-            }
+        let interrupted = stopper.kill.is_some();
 
-            let _ = self.reconnect().await;
-        } else if stop_server_query {
-            let kill = kill.unwrap_or_else(|| spawn_kill(opts.clone(), connection_id));
-            self.finish_kill(kill).await;
-        }
+        let ended = if out_of_step {
+            self.end_connection().await
+        } else if stop_server_query || interrupted {
+            self.finish_stop(&mut stopper).await
+        } else {
+            true
+        };
 
         if interrupted {
-            return Err(DbError::cancelled());
+            return Err(stopped(ended));
+        }
+
+        if !ended {
+            sink(ExecEvent::Message(MAY_RUN_ON.into()));
         }
 
         if let Some(error) = &failure
@@ -576,6 +571,14 @@ impl Conn {
     /// Refuses `sql` if settings of the session make the server read it in another
     /// way than the guard did.
     async fn check_modes(&mut self, what: &str, sql: &str, cancel: &CancellationToken) -> DbResult<()> {
+        match self.odd_modes(sql, cancel).await? {
+            Some(reason) => Err(DbError::new(format!("{what} is not possible with {reason}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// What in `sql` the server reads in another way than the guard did, and why.
+    async fn odd_modes(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Option<String>> {
         // In these modes a text can end before the place where the guard saw its
         // end, and what follows can be a call or a write.
         if sql.contains('\\') {
@@ -585,9 +588,7 @@ impl Conn {
             let changes = |m: &&str| mode.contains(m) && (*m != "ANSI_QUOTES" || sql.contains('"'));
 
             if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"].into_iter().find(changes) {
-                return Err(DbError::new(format!(
-                    "{what} is not possible with a backslash in the statement while sql_mode has {mode}."
-                )));
+                return Ok(Some(format!("a backslash while sql_mode has {mode}.")));
             }
         }
 
@@ -598,14 +599,13 @@ impl Conn {
             let charset = charset.unwrap_or_default();
 
             if !charset.starts_with("utf8") {
-                return Err(DbError::new(format!(
-                    "{what} is not possible with letters outside ASCII while character_set_client is {charset}. \
-                     DBFinch sends UTF-8."
+                return Ok(Some(format!(
+                    "letters outside ASCII while character_set_client is {charset}. DBFinch sends UTF-8."
                 )));
             }
         }
 
-        Ok(())
+        Ok(None)
     }
 
     pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
@@ -692,31 +692,19 @@ impl Conn {
             opts: self.opts.clone(),
             connection_id: self.conn()?.id(),
             kill: None,
+            patience: None,
             give_up: None,
         })
     }
 
     /// Makes the connection usable again after a stop.
     async fn finish<T>(&mut self, end: End<T>, mut stopper: Stopper) -> DbResult<T> {
-        match end {
+        let ended = match end {
             End::Finished(result) => return result,
-            End::Stopped => {
-                stopper.stop();
-
-                if let Some(kill) = stopper.kill.take() {
-                    self.finish_kill(kill).await;
-                }
-            }
-            End::OutOfStep => {
-                if let Some(kill) = stopper.kill.take() {
-                    let _ = kill.await;
-                }
-
-                let _ = self.reconnect().await;
-            }
-        }
-
-        Err(DbError::cancelled())
+            End::Stopped => self.finish_stop(&mut stopper).await,
+            End::OutOfStep => self.end_connection().await,
+        };
+        Err(stopped(ended))
     }
 
     async fn export_rows(&mut self, sql: &str, out: &mut CsvOut, cancel: &CancellationToken) -> DbResult<()> {
@@ -726,33 +714,52 @@ impl Conn {
         self.finish(end, stopper).await
     }
 
-    /// Wait for the side connection's bounded kill attempt before proceeding.
-    async fn finish_kill(&mut self, kill: tokio::task::JoinHandle<bool>) {
-        if matches!(kill.await, Ok(true)) {
-            self.drain_or_reconnect().await;
-        } else {
-            let _ = self.reconnect().await;
-        }
-    }
-
-    /// Reads what is left of a stopped query. If that fails, opens a new
-    /// connection.
-    async fn drain_or_reconnect(&mut self) {
-        let drained = match self.conn.as_mut() {
-            Some(conn) => {
-                let drain = async {
-                    // The stopped query ends with an error; read up to it.
-                    let _ = conn.query_drop("DO 0").await;
-                    conn.ping().await
-                };
-                matches!(tokio::time::timeout(STOP_TIMEOUT, drain).await, Ok(Ok(())))
-            }
+    /// Waits until the server has stopped, and makes the connection usable again.
+    /// False if the server may still run it.
+    async fn finish_stop(&mut self, stopper: &mut Stopper) -> bool {
+        stopper.stop();
+        let Some(Killer { task, done }) = stopper.kill.take() else {
+            return self.end_connection().await;
+        };
+        let alive = match self.conn.as_mut() {
+            Some(conn) => read_to_end(conn).await,
             None => false,
         };
+        drop(done);
 
-        if !drained {
-            let _ = self.reconnect().await;
+        match task.await {
+            Ok(Killed::Connection) => {
+                let _ = self.reconnect().await;
+                return true;
+            }
+            // The last one can have come too late. It must hit this and not what the
+            // user runs next.
+            Ok(Killed::Query) if alive => {
+                if let Some(conn) = self.conn.as_mut()
+                    && read_to_end(conn).await
+                {
+                    return true;
+                }
+            }
+            _ => {}
         }
+
+        self.end_connection().await
+    }
+
+    /// Opens a new connection, because the server did not confirm a stop. It would
+    /// run the rest of a script even after the old one is closed, so it is told to
+    /// end it. False if it did not confirm that either.
+    async fn end_connection(&mut self) -> bool {
+        let ended = match self.conn.as_ref().map(|conn| conn.id()) {
+            Some(id) => {
+                let killer = spawn_kill(self.opts.clone(), id, Some(Duration::ZERO));
+                matches!(killer.task.await, Ok(Killed::Connection))
+            }
+            None => true,
+        };
+        let _ = self.reconnect().await;
+        ended
     }
 
     pub async fn list_databases(&mut self) -> DbResult<Vec<String>> {
@@ -1043,45 +1050,77 @@ impl Conn {
         }
     }
 
-    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+    pub async fn apply(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
-        let (open, undo, close): (&str, &[&str], &str) = if own_transaction {
-            ("START TRANSACTION", &["ROLLBACK"], "COMMIT")
+        let number = self.number;
+        let (open, undo): (&str, &[&str]) = if own_transaction {
+            ("START TRANSACTION", &["ROLLBACK"])
         } else {
             (
                 "SAVEPOINT jbdb_apply",
                 &["ROLLBACK TO SAVEPOINT jbdb_apply", "RELEASE SAVEPOINT jbdb_apply"],
-                "RELEASE SAVEPOINT jbdb_apply",
             )
         };
 
-        self.simple(open).await?;
-        let mut counts = Vec::with_capacity(statements.len());
+        settle(self.simple(open), cancel).await?;
+        let mut outcome = self.apply_all(statements, cancel).await;
 
-        for (index, statement) in statements.iter().enumerate() {
-            let conn = self.conn()?;
-            let outcome = match conn.exec_drop(statement.sql.as_str(), params(statement)).await {
-                Ok(()) => {
-                    let count = conn.affected_rows();
-                    check_one_row(index, statement, count).map(|()| count)
-                }
-                Err(error) => Err(to_error(error)),
+        if outcome.is_ok() {
+            let saved = if own_transaction {
+                save_edits(self.simple("COMMIT"), cancel).await
+            } else {
+                settle(self.simple("RELEASE SAVEPOINT jbdb_apply"), cancel).await
             };
 
-            match outcome {
-                Ok(count) => counts.push(count),
-                Err(error) => {
-                    for sql in undo {
-                        let _ = self.simple(sql).await;
-                    }
-
-                    return Err(error);
-                }
+            if let Err(error) = saved {
+                outcome = Err(error);
             }
         }
 
-        self.simple(close).await?;
+        // A new connection has nothing to undo.
+        if outcome.is_ok() || self.number != number || self.conn.is_none() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        for sql in undo {
+            if let Err(error) = settle(self.simple(sql), cancel).await {
+                // A deadlock ends the whole transaction, and its savepoints with it.
+                if !own_transaction && !error.lost {
+                    break;
+                }
+
+                return Err(not_undone(EDITS_NOT_UNDONE, &error, &outcome));
+            }
+        }
+
+        outcome
+    }
+
+    async fn apply_all(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
+        let mut counts = Vec::with_capacity(statements.len());
+
+        for (index, statement) in statements.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(DbError::cancelled());
+            }
+
+            let mut stopper = self.stopper()?;
+            let conn = self.conn()?;
+            let done = stopper
+                .wait_for(conn.exec_drop(statement.sql.as_str(), params(statement)), cancel)
+                .await;
+            let end = match done {
+                None => End::OutOfStep,
+                Some(_) if stopper.kill.is_some() => End::Stopped,
+                Some(Ok(())) => End::Finished(Ok(conn.affected_rows())),
+                Some(Err(error)) => End::Finished(Err(to_error(error))),
+            };
+            let count = self.finish(end, stopper).await?;
+            check_one_row(index, statement, count)?;
+            counts.push(count);
+        }
+
         Ok(counts)
     }
 
@@ -1459,14 +1498,84 @@ pub fn value_text(value: Option<&Value>, kind: ValueKind, cut: bool) -> Option<C
 }
 
 /// `KILL QUERY` from a second connection. Returns whether it was sent.
-fn spawn_kill(opts: Opts, connection_id: u32) -> tokio::task::JoinHandle<bool> {
-    tokio::spawn(async move {
-        let kill = async {
-            let mut side = MyConn::new(opts).await?;
-            side.query_drop(format!("KILL QUERY {connection_id}")).await
+struct Killer {
+    task: tokio::task::JoinHandle<Killed>,
+    /// Dropped when nothing is left to stop.
+    done: DropGuard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Killed {
+    Query,
+    Connection,
+    /// The server did not take it.
+    No,
+}
+
+const MAY_RUN_ON: &str = "The server did not confirm that it stopped, so the rest of the statements may still run.";
+
+/// What a cancelled run reports.
+fn stopped(confirmed: bool) -> DbError {
+    if confirmed {
+        DbError::cancelled()
+    } else {
+        DbError::new(MAY_RUN_ON)
+    }
+}
+
+/// Stops what runs on a connection, and tries again until it is told that the end
+/// was read: MySQL forgets a KILL QUERY that comes while a statement commits or
+/// sleeps, and goes on with the rest of the script. It does not forget the end of
+/// the connection, so that comes after `patience`.
+fn spawn_kill(opts: Opts, id: u32, patience: Option<Duration>) -> Killer {
+    let done = CancellationToken::new();
+    let read = done.clone();
+
+    let task = tokio::spawn(async move {
+        let Ok(Ok(mut side)) = tokio::time::timeout(STOP_TIMEOUT, MyConn::new(opts)).await else {
+            return Killed::No;
         };
-        matches!(tokio::time::timeout(STOP_TIMEOUT, kill).await, Ok(Ok(())))
-    })
+        let started = Instant::now();
+
+        // A kill that was sent is always waited for, so that it cannot hit what
+        // the user runs next.
+        let killed = loop {
+            let last = patience.is_some_and(|patience| started.elapsed() >= patience);
+            let what = if last { "CONNECTION" } else { "QUERY" };
+            let kill = side.query_drop(format!("KILL {what} {id}"));
+
+            match tokio::time::timeout(STOP_TIMEOUT, kill).await {
+                Ok(Ok(())) if last => break Killed::Connection,
+                Ok(Ok(())) => {}
+                // It is gone already.
+                Ok(Err(mysql_async::Error::Server(error))) if error.code == NO_SUCH_THREAD => {
+                    break Killed::Connection;
+                }
+                _ => break Killed::No,
+            }
+
+            if tokio::time::timeout(STOP_AGAIN, read.cancelled()).await.is_ok() {
+                break Killed::Query;
+            }
+        };
+
+        let _ = tokio::time::timeout(STOP_TIMEOUT, side.disconnect()).await;
+        killed
+    });
+
+    Killer {
+        task,
+        done: done.drop_guard(),
+    }
+}
+
+async fn read_to_end(conn: &mut MyConn) -> bool {
+    let read = async {
+        // The stopped query ends with an error; read up to it.
+        let _ = conn.query_drop("DO 0").await;
+        conn.ping().await
+    };
+    matches!(tokio::time::timeout(STOP_TIMEOUT, read).await, Ok(Ok(())))
 }
 
 pub(crate) fn to_error(error: mysql_async::Error) -> DbError {

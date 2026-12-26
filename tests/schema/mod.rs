@@ -490,7 +490,10 @@ async fn dates_of_a_british_login(client: &mut DbClient) {
 
     for edit in &edits {
         let counts = client
-            .apply(&apply_statements(&target, std::slice::from_ref(edit)))
+            .apply(
+                &apply_statements(&target, std::slice::from_ref(edit)),
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await;
         assert_eq!(counts.expect("edit"), [1]);
     }

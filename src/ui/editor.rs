@@ -199,9 +199,11 @@ pub struct EditorState {
     replaced: bool,
 }
 
-/// Every undo step is a copy of the text, so a large one gets fewer than egui's 100.
-const LARGE_TEXT: usize = 500_000;
+/// A larger text has no colors, because typing would get slow. Every undo step is a
+/// copy of the text, so it also gets fewer than egui's 100.
+pub const LARGE_TEXT: usize = 500_000;
 const LARGE_TEXT_UNDOS: usize = 20;
+const UNDO_BYTES: usize = 40 * 1024 * 1024;
 
 impl EditorState {
     pub fn new(text: String) -> Self {
@@ -453,7 +455,7 @@ fn limit_undo(ctx: &egui::Context, id: egui::Id, state: &mut EditorState) {
         let mut edit_state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         edit_state.set_undoer(egui::util::undoer::Undoer::with_settings(
             egui::util::undoer::Settings {
-                max_undos: LARGE_TEXT_UNDOS,
+                max_undos: (UNDO_BYTES / state.text.len()).min(LARGE_TEXT_UNDOS),
                 ..Default::default()
             },
         ));
@@ -628,6 +630,10 @@ fn paint_decorations(
 
 /// Colors text with the sqlparser tokenizer.
 pub fn highlight(text: &str, engine: Engine, palette: &Palette) -> LayoutJob {
+    if text.len() > LARGE_TEXT {
+        return LayoutJob::simple(text.to_owned(), theme::mono(), palette.text, f32::INFINITY);
+    }
+
     let mut job = LayoutJob {
         wrap: egui::text::TextWrapping::no_max_width(),
         ..Default::default()
@@ -1217,6 +1223,21 @@ mod tests {
         let mut sorted = KEYWORDS.to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, KEYWORDS);
+    }
+
+    #[test]
+    fn a_large_text_has_no_colors_and_fewer_undo_steps() {
+        let palette = Palette::dark();
+        let line = "SELECT 'é';\n";
+        let mut text = line.repeat(LARGE_TEXT / line.len());
+        assert!(highlight(&text, Engine::Postgres, &palette).sections.len() > 1);
+        text.push_str(line);
+        let job = highlight(&text, Engine::Postgres, &palette);
+        assert_eq!((job.sections.len(), job.text == text), (1, true));
+
+        // The largest file still has some.
+        let steps = UNDO_BYTES / crate::sqlfile::MAX_BYTES as usize;
+        assert!((5..LARGE_TEXT_UNDOS).contains(&steps));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::sqlfile;
 use crate::sqltext;
 use crate::theme::Palette;
 use crate::update::Updater;
-use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
+use crate::worker::{self, CONNECTION_REPLACED, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
 
 use super::dialogs::Dialog;
 use super::editor::{CompletionSource, EditorState, RunRequest};
@@ -93,6 +93,8 @@ pub enum Pending {
         sql: String,
         /// Its first line in the editor.
         first_line: u32,
+        /// The user agreed to run it, whatever it does.
+        asked: bool,
     },
     Export(ExportJob),
     /// Only its plan.
@@ -140,6 +142,7 @@ pub struct ResultSource {
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
 pub(super) const APPLYING: &str = "Wait until your changes are applied.";
+pub(super) const APPLY_STOPPED: &str = "Stopped. Nothing was saved, and your changes are still here.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
 /// A new session can lead to another server, which may have a row with the same key.
 pub(super) const OLD_ROWS: &str =
@@ -1706,7 +1709,26 @@ impl App {
     }
 
     pub fn start_run(&mut self, tab_id: u64, sql: String, first_line: u32) {
-        self.start(tab_id, Pending::Query { sql, first_line });
+        self.start(
+            tab_id,
+            Pending::Query {
+                sql,
+                first_line,
+                asked: false,
+            },
+        );
+    }
+
+    /// After the question.
+    pub fn start_asked_run(&mut self, tab_id: u64, sql: String, first_line: u32) {
+        self.start(
+            tab_id,
+            Pending::Query {
+                sql,
+                first_line,
+                asked: true,
+            },
+        );
     }
 
     fn start(&mut self, tab_id: u64, work: Pending) {
@@ -1770,7 +1792,7 @@ impl App {
 
     fn send(&mut self, index: usize, work: Pending) {
         match work {
-            Pending::Query { sql, first_line } => self.send_run(index, sql, first_line),
+            Pending::Query { sql, first_line, asked } => self.send_run(index, sql, first_line, asked),
             Pending::Export(job) => self.send_export(index, job),
             Pending::Plan { sql, first_line } => self.send_explain(index, sql, first_line),
         }
@@ -2107,7 +2129,7 @@ impl App {
         }
     }
 
-    fn send_run(&mut self, index: usize, sql: String, first_line: u32) {
+    fn send_run(&mut self, index: usize, sql: String, first_line: u32, asked: bool) {
         let run_id = self.next_id();
         // A table tab's own query names its limit; do not cut it shorter.
         let row_cap = match self.tabs[index].kind {
@@ -2117,6 +2139,7 @@ impl App {
         let connection = self.connection(&self.tabs[index].connection);
         let read_only = connection.is_none_or(|c| c.read_only);
         let engine = connection.map(|c| c.engine);
+        let prod = connection.is_some_and(|c| c.env == EnvTag::Prod);
         let tab = &mut self.tabs[index];
         let Some(session) = tab.session else {
             return;
@@ -2177,6 +2200,8 @@ impl App {
             plan: None,
         });
 
+        // On Prod every write asks first, but these modes can hide one.
+        let check_modes = prod && !asked;
         let manual = tab.tx_mode == TxMode::Manual && !read_only;
         self.worker.send(Command::Execute {
             session,
@@ -2186,6 +2211,7 @@ impl App {
                 row_cap,
                 byte_budget: BYTE_BUDGET,
                 read_only,
+                check_modes,
             },
             manual,
         });
@@ -2214,7 +2240,7 @@ impl App {
             if std::mem::take(&mut tab.close_after_export) {
                 self.close_tab(index, Answered::Nothing);
             }
-        } else if tab.is_running()
+        } else if (tab.is_running() || self.apply_runs.values().any(|id| *id == tab.id))
             && let Some(session) = tab.session
         {
             self.worker.send(Command::Cancel { session });
@@ -2544,9 +2570,8 @@ impl App {
                     self.toasts
                         .show("Connection lost: the open transaction was rolled back");
                 } else if new_connection && !result.as_ref().is_err_and(|error| error.lost) {
-                    let text = "The connection was replaced. Its temporary tables and settings are gone.";
-                    tab.messages.push(text.into());
-                    self.toasts.show(text);
+                    tab.messages.push(CONNECTION_REPLACED.into());
+                    self.toasts.show(CONNECTION_REPLACED);
                 }
 
                 match result {
@@ -2703,10 +2728,23 @@ impl App {
                 }
             }
             Event::Script { request_id, result } => self.on_script(request_id, result),
-            Event::Applied { run_id, result, .. } => {
+            Event::Applied {
+                run_id,
+                result,
+                in_transaction,
+                ..
+            } => {
                 let Some(tab_id) = self.apply_runs.remove(&run_id) else {
                     return;
                 };
+
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && std::mem::replace(&mut tab.in_transaction, in_transaction)
+                    && !in_transaction
+                {
+                    tab.messages
+                        .push("The server rolled back the open transaction too.".into());
+                }
 
                 match result {
                     Ok(counts) => {
@@ -2733,6 +2771,15 @@ impl App {
                             if reads && !sql.is_empty() && !tab.is_running() {
                                 self.start_run(tab_id, sql, first_line);
                             }
+                        }
+                    }
+                    Err(error) if error.is_cancelled() => self.toasts.show(APPLY_STOPPED),
+                    Err(error) if error.is_maybe_saved() => {
+                        if let Some(index) = self.tab_index(tab_id) {
+                            self.tabs[index].fail(DbError::new(format!(
+                                "{}\nLook at the table in a new tab before you apply them again.",
+                                error.message
+                            )));
                         }
                     }
                     Err(error) => {
@@ -2952,6 +2999,7 @@ impl App {
 
         let running = self.tabs[index].running.take();
         let ok = result.is_ok();
+        let mut unsure = None;
         let connection_id = self.tabs[index].connection.clone();
         let database = self.tabs[index].database.clone();
 
@@ -2986,6 +3034,10 @@ impl App {
                     tab.messages
                         .push("Cancelled. The query was stopped on the server.".into());
                 }
+                Err(error) if error.is_unsure() => {
+                    tab.messages.push(format!("Not run. {}", error.message));
+                    unsure = Some(error.message);
+                }
                 Err(error) => {
                     tab.editor.error_line = error.line.map(|line| line + tab.run_first_line - 1);
 
@@ -2997,6 +3049,21 @@ impl App {
                     tab.error = Some(error);
                 }
             }
+        }
+
+        if let Some(danger) = unsure
+            && let Some(running) = running
+        {
+            let connection = self.connection(&connection_id);
+            self.dialogs.push(Dialog::ConfirmRun {
+                tab: self.tabs[index].id,
+                sql: running.sql,
+                first_line: self.tabs[index].run_first_line,
+                dangers: vec![danger],
+                connection: connection.map_or_else(String::new, |c| c.name.clone()),
+                prod: true,
+            });
+            return;
         }
 
         if let Some(running) = running
@@ -4364,6 +4431,75 @@ pub(super) mod tests {
         app.stop_export_and_close(tab_id);
         end_export(&mut app, session, run_id, Err(DbError::cancelled()), false);
         assert!(app.tab_index(tab_id).is_none());
+    }
+
+    #[test]
+    fn text_that_may_hide_a_write_is_asked_about_on_prod() {
+        let temp = TestDir::new();
+        let (mut app, mut commands) = app_with_table(&temp);
+        app.connections[0].engine = Engine::MySql;
+        let sql = "SELECT 'a\\'; DELETE FROM users #'";
+        let mut sent = |app: &mut App| {
+            if app.active_tab().unwrap().is_connecting() {
+                let session = app.active_tab().unwrap().session.unwrap();
+                let info = ServerInfo {
+                    product: String::new(),
+                    elapsed: Duration::ZERO,
+                    database: "db".into(),
+                };
+                app.on_opened(session, Ok(info), None);
+            }
+
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    Command::Execute {
+                        run_id, sql, options, ..
+                    } => Some((run_id, sql, options.check_modes)),
+                    _ => None,
+                })
+                .last()
+        };
+
+        app.new_query_tab(sql.into());
+        app.run_sql(sql.into(), 3, true);
+        assert!(!sent(&mut app).unwrap().2, "not on Local");
+
+        app.connections[0].env = EnvTag::Prod;
+        app.new_query_tab(sql.into());
+        app.run_sql(sql.into(), 3, true);
+        assert!(app.dialogs.is_empty(), "it reads like a SELECT");
+        let (run_id, _, check) = sent(&mut app).unwrap();
+        assert!(check);
+        let session = app.active_tab().unwrap().session.unwrap();
+        app.handle_event(Event::RunFinished {
+            session,
+            run_id,
+            result: Err(DbError::unsure("a backslash while sql_mode has NO_BACKSLASH_ESCAPES.")),
+            elapsed: Duration::ZERO,
+            in_transaction: false,
+            connection: Some(1),
+        });
+
+        let Some(Dialog::ConfirmRun {
+            sql: asked,
+            first_line,
+            dangers,
+            prod,
+            ..
+        }) = app.dialogs.pop()
+        else {
+            panic!("no question");
+        };
+        assert_eq!((asked.as_str(), first_line, prod), (sql, 3, true));
+        assert!(dangers[0].contains("cannot tell whether this only reads"));
+        let tab = app.active_tab().unwrap();
+        assert!(!tab.is_running() && tab.error.is_none());
+        let tab = tab.id;
+
+        // The answer is not asked for again.
+        app.start_asked_run(tab, asked, first_line);
+        let (_, again, check) = sent(&mut app).unwrap();
+        assert_eq!((again.as_str(), check), (sql, false));
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub type SessionId = u64;
 /// Idle time after which a session pings before running, to notice a
 /// connection the network dropped (SSM closes idle sessions after ~20 min).
 const PING_AFTER_IDLE: Duration = Duration::from_secs(45);
+pub const CONNECTION_REPLACED: &str = "The connection was replaced. Its temporary tables and settings are gone.";
 /// A ping that takes longer means a half-open connection: reconnect.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_secs(3);
@@ -231,6 +232,7 @@ pub enum Event {
         session: SessionId,
         run_id: u64,
         result: Result<Vec<u64>, DbError>,
+        in_transaction: bool,
     },
     Value {
         session: SessionId,
@@ -350,6 +352,7 @@ enum SessionCommand {
     Apply {
         run_id: u64,
         statements: Vec<ParamStatement>,
+        token: CancellationToken,
     },
     FetchValue {
         request_id: u64,
@@ -500,7 +503,17 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
                 session,
                 run_id,
                 statements,
-            } => forward(&sessions, session, SessionCommand::Apply { run_id, statements }),
+            } => {
+                if let Some(handle) = sessions.get_mut(&session) {
+                    let token = handle.closed.child_token();
+                    handle.latest_run = Some(token.clone());
+                    let _ = handle.commands.send(SessionCommand::Apply {
+                        run_id,
+                        statements,
+                        token,
+                    });
+                }
+            }
             Command::FetchValue {
                 session,
                 request_id,
@@ -817,10 +830,16 @@ async fn session_task(
                     .await;
                 outbox.send(Event::Script { request_id, result });
             }
-            SessionCommand::Apply { run_id, statements } => {
-                let result = session.with_client(async |c| c.apply(&statements).await).await;
+            SessionCommand::Apply {
+                run_id,
+                statements,
+                token,
+            } => {
+                let result = session.with_client(async |c| c.apply(&statements, &token).await).await;
 
-                if let Some(client) = session.client.as_ref() {
+                if let Some(client) = session.client.as_mut() {
+                    // The answer says it, so the next run must not.
+                    client.take_lost_transaction();
                     session.in_transaction = client.in_transaction();
                 }
 
@@ -828,6 +847,7 @@ async fn session_task(
                     session: id,
                     run_id,
                     result,
+                    in_transaction: session.in_transaction,
                 });
             }
             SessionCommand::FetchValue { request_id, statement } => {
@@ -864,6 +884,7 @@ fn refuse_waiting(id: SessionId, mut commands: mpsc::UnboundedReceiver<SessionCo
                 session: id,
                 run_id,
                 result,
+                in_transaction: false,
             });
         }
     }
@@ -897,7 +918,15 @@ async fn run_batch(
     };
 
     session.run_connection = session.client.as_ref().map(DbClient::connection_number);
-    session.client()?.execute(sql, options, &mut sink, token).await
+    let outcome = session.client()?.execute(sql, options, &mut sink, token).await;
+    let now = session.client.as_ref().map(DbClient::connection_number);
+
+    // A lost connection or transaction has its own message.
+    if now != session.run_connection && !session.in_transaction && !outcome.as_ref().is_err_and(|error| error.lost) {
+        sink(ExecEvent::Message(CONNECTION_REPLACED.into()));
+    }
+
+    outcome
 }
 
 /// Makes sure that the connection works, and opens a transaction if asked.
@@ -1094,6 +1123,7 @@ mod tests {
             let apply = SessionCommand::Apply {
                 run_id: 7,
                 statements: Vec::new(),
+                token: CancellationToken::new(),
             };
             assert!(commands.send(apply).is_ok());
             let closed = CancellationToken::new();

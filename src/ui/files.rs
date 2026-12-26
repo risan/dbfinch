@@ -251,6 +251,11 @@ impl App {
             ),
         };
         let file = TabFile::new(opening.path, &loaded);
+
+        if loaded.text.len() > editor::LARGE_TEXT {
+            self.toasts.show("This file is large, so it has no colors");
+        }
+
         // A new tab in any case: egui keeps the undo steps of a text box by its
         // id, and Ctrl+Z must not empty the file.
         let id = self.next_id();
