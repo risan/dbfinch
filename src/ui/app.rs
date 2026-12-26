@@ -139,6 +139,9 @@ const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the 
                          of its own, the limit was kept.";
 const APPLYING: &str = "Wait until your changes are applied.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
+/// A new session can lead to another server, which may have a row with the same key.
+pub(super) const OLD_ROWS: &str =
+    "The connection was changed after these rows were loaded. Nothing was applied. Revert, then run the table again.";
 const TOO_LONG_FOR_EXCEL: &str = "Excel opens only the first 1,048,576 lines of a file, so it does not show all rows.";
 const EXCEL_ROWS: u64 = 1_048_575;
 
@@ -1853,7 +1856,7 @@ impl App {
         self.tabs[index].is_loading() || self.is_applying(self.tabs[index].id)
     }
 
-    fn is_applying(&self, tab_id: u64) -> bool {
+    pub fn is_applying(&self, tab_id: u64) -> bool {
         self.apply_runs.values().any(|id| *id == tab_id)
     }
 
@@ -2291,6 +2294,11 @@ impl App {
             return;
         }
 
+        if tab.connection_changed() {
+            self.toasts.show(OLD_ROWS);
+            return;
+        }
+
         if tab.is_running() || self.is_applying(tab_id) {
             return;
         }
@@ -2313,6 +2321,12 @@ impl App {
             return;
         };
         let tab = &self.tabs[index];
+
+        if tab.connection_changed() {
+            self.toasts.show(CHANGED);
+            return;
+        }
+
         let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
             self.toasts
                 .show("The full value needs a table view with a primary key.");

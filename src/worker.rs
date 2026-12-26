@@ -626,7 +626,7 @@ async fn session_task(
 
     let opened = tokio::select! {
         biased;
-        _ = closed.cancelled() => return,
+        _ = closed.cancelled() => return refuse_waiting(id, commands, &outbox),
         opened = DbClient::connect(&session.request) => opened,
     };
     let result = opened.map(|(client, info)| {
@@ -841,12 +841,31 @@ async fn session_task(
         }
     }
 
+    refuse_waiting(id, commands, &outbox);
+
     if let Some(mut client) = session.client.take() {
         if session.in_transaction {
             let _ = client.rollback().await;
         }
 
         client.close().await;
+    }
+}
+
+/// The rows of a tab stay locked until its changes are answered, also when
+/// the session ends before their turn comes.
+fn refuse_waiting(id: SessionId, mut commands: mpsc::UnboundedReceiver<SessionCommand>, outbox: &Outbox) {
+    commands.close();
+
+    while let Ok(command) = commands.try_recv() {
+        if let SessionCommand::Apply { run_id, .. } = command {
+            let result = Err(DbError::new("The connection was closed first."));
+            outbox.send(Event::Applied {
+                session: id,
+                run_id,
+                result,
+            });
+        }
     }
 }
 
@@ -1042,6 +1061,59 @@ mod tests {
             list.send(vec![probe.clone()]).unwrap();
             tokio::time::timeout(PROBE_EVERY, notify.notified()).await.unwrap();
             assert!(matches!(received.try_recv(), Ok(Event::Probe { up: true, .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_that_still_wait_are_answered_when_the_session_ends() {
+        // A server that takes connections and never says a word.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        for closed_while_opening in [true, false] {
+            let (events, received) = std::sync::mpsc::channel();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let repaint = notify.clone();
+            let outbox = Outbox {
+                events,
+                repaint: Arc::new(move || repaint.notify_one()),
+            };
+            let request = ConnectRequest {
+                connection: crate::config::Connection {
+                    engine: crate::config::Engine::Postgres,
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    ..Default::default()
+                },
+                password: None,
+                database: None,
+                ca_path: None,
+                timeout: Duration::from_millis(300),
+            };
+            let (commands, queue) = mpsc::unbounded_channel();
+            assert!(commands.send(SessionCommand::Reconnect).is_ok());
+            let apply = SessionCommand::Apply {
+                run_id: 7,
+                statements: Vec::new(),
+            };
+            assert!(commands.send(apply).is_ok());
+            let closed = CancellationToken::new();
+            let task = tokio::spawn(session_task(1, request, queue, closed.clone(), outbox));
+
+            if !closed_while_opening {
+                notify.notified().await;
+                assert!(matches!(received.try_recv(), Ok(Event::Opened { result: Err(_), .. })));
+            }
+
+            closed.cancel();
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let answers = received.try_iter().filter_map(|event| match event {
+                Event::Applied { run_id, result, .. } => Some((run_id, result.is_err())),
+                _ => None,
+            });
+            assert_eq!(answers.collect::<Vec<_>>(), [(7, true)]);
         }
     }
 

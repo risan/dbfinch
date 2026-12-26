@@ -1439,6 +1439,7 @@ mod tests {
         let other = window.app.tabs[1].id;
         window.app.close_other_tabs(other);
         assert_eq!((window.app.tabs.len(), change(&window)), (2, Some("Zoë!")));
+        assert!(window.app.dialogs.is_empty(), "it stays without a question");
     }
 
     #[test]
@@ -1528,6 +1529,7 @@ mod tests {
         // While the changes are sent.
         let (mut window, _) = previewed();
         let (run_id, _) = confirm(&mut window);
+        assert!(window.shows("Applying…"));
         try_to_edit(&mut window, "Zoë!");
         window.click_at(window.place("Revert").center());
         assert_eq!(change(&window), Some("Zoë!"));
@@ -1550,6 +1552,40 @@ mod tests {
         window.click_at(window.place("  Run").center());
         assert!(window.app.tabs[0].is_connecting());
         try_to_edit(&mut window, "Zoë");
+    }
+
+    #[test]
+    fn changes_are_not_sent_to_another_server() {
+        let (mut window, _) = previewed();
+        window.app.dialogs.clear();
+        let id = window.app.tabs[0].connection.clone();
+        window.app.connections[0].host = "other.example".into();
+        window.app.forget_sessions(&id);
+        window.wait();
+
+        // A plan opens a session to the new server, and the old rows stay.
+        window.click_at(window.place("  Plan").center());
+        let session = window.app.tabs[0].session.expect("a new session");
+        window.app.tabs[0].running = None;
+        window.app.tabs[0].pending = None;
+        window.wait();
+        while window.commands.try_recv().is_ok() {}
+        window.click_at(window.place("Apply (1)").center());
+        assert!(window.app.dialogs.is_empty());
+        assert_eq!(window.app.toasts.last(), Some(crate::ui::app::OLD_ROWS));
+
+        // Not from an open preview either, and no full value is asked for.
+        let tab = window.app.tabs[0].id;
+        window.app.apply_edits(tab, Vec::new());
+        window.app.request_full_value(tab, 0, 1);
+        assert!(window.commands.try_recv().is_err());
+        assert_eq!(window.app.tabs[0].session, Some(session));
+        assert_eq!(change(&window), Some("Zoë!"));
+
+        // Reverted and run again, the rows are from the new server.
+        window.click_at(window.place("Revert").center());
+        window.click_at(window.place("  Run").center());
+        assert!(!window.app.tabs[0].connection_changed());
     }
 
     #[test]

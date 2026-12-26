@@ -22,6 +22,7 @@
 **Fixed**
 
 - Text in a cell that you are still editing is no longer lost when you click **Run**, a filter or **Show more rows**, switch tabs, or close the tab or the window. **Apply** sends exactly what its preview shows: text of an open cell, or keys pressed behind the preview, could be sent without being shown.
+- After you point a connection at another server, **Apply** no longer sends the changes of the rows you still see to the new one. It could, if you had asked for a plan or an export in between.
 - While changes are being applied, or a table waits for its connection, its rows cannot be edited. What you typed then used to be lost.
 - A cell of a new row that you open and leave alone keeps the default of its column. It used to become `NULL`.
 - Windows Credential Manager can lose a change without an error, for example a deleted password. DBFinch now checks each change, tries again, and tells you if that did not work.

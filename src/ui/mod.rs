@@ -1335,7 +1335,13 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     let prod = app
         .connection(&app.tabs[index].connection)
         .is_some_and(|c| c.env == EnvTag::Prod);
-    let locked = app.edits_locked(index);
+    let (locked, applying) = (app.edits_locked(index), app.is_applying(app.tabs[index].id));
+    let old_rows = app.tabs[index].connection_changed();
+    let wait = if applying {
+        "Wait until your changes are applied"
+    } else {
+        "New rows are on their way"
+    };
     let tab = &mut app.tabs[index];
     let table = tab.results.first().map(|result| &result.table);
     // The buttons are drawn before the grid, which has not ended an open cell yet.
@@ -1359,7 +1365,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     let add = ui.add_enabled_ui(rows_shown && !locked, |ui| {
         widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)").on_disabled_hover_text(
             if locked {
-                "New rows are on their way"
+                wait
             } else {
                 "The plan hides the rows. Click the result above it first."
             },
@@ -1381,6 +1387,11 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             egui::Button::new(format!("{}  Delete row", icon::TRASH)).frame(false),
         )
         .on_hover_text("Mark the selected rows for deletion (sent on Apply)")
+        .on_disabled_hover_text(if locked {
+            wait
+        } else {
+            "Select the rows first, by a click on a cell or a row number"
+        })
         .clicked()
         && let Some(rows) = rows
     {
@@ -1394,7 +1405,12 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     if pending > 0 {
         ui.separator();
-        let apply = egui::Button::new(RichText::new(format!("Apply ({pending})")).color(Color32::WHITE))
+        let label = if applying {
+            "Applying…".to_owned()
+        } else {
+            format!("Apply ({pending})")
+        };
+        let apply = egui::Button::new(RichText::new(label).color(Color32::WHITE))
             .fill(palette.accent)
             .corner_radius(CornerRadius::same(theme::RADIUS))
             .min_size(Vec2::new(0.0, 26.0));
@@ -1402,10 +1418,17 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         if ui
             .add_enabled(tab.running.is_none() && !locked, apply)
             .on_hover_text("Preview the SQL, then run it in one transaction")
+            .on_disabled_hover_text(wait)
             .clicked()
             && let Some(result) = tab.results.first()
         {
             finish_cell(&mut tab.grid, edit);
+
+            if old_rows {
+                app.toasts.show(app::OLD_ROWS);
+                return;
+            }
+
             let pending = edit.pending();
 
             // The open cell took back the only change.
@@ -1429,6 +1452,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         if ui
             .add_enabled(!locked, egui::Button::new(format!("{}  Revert", icon::ARROW_U_UP_LEFT)))
             .on_hover_text("Drop the pending changes")
+            .on_disabled_hover_text(wait)
             .clicked()
         {
             finish_cell(&mut tab.grid, edit);
