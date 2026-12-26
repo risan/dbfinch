@@ -1336,6 +1336,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         .connection(&app.tabs[index].connection)
         .is_some_and(|c| c.env == EnvTag::Prod);
     let (locked, applying) = (app.edits_locked(index), app.is_applying(app.tabs[index].id));
+    const PLAN_HIDES: &str = "The plan hides the rows. Click the result above it first.";
     let old_rows = app.tabs[index].connection_changed();
     let wait = if applying {
         "Wait until your changes are applied"
@@ -1363,13 +1364,8 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     // They work on the rows, which a plan can hide.
     let rows_shown = tab.plan.as_ref().is_none_or(|plan| !plan.shown);
     let add = ui.add_enabled_ui(rows_shown && !locked, |ui| {
-        widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)").on_disabled_hover_text(
-            if locked {
-                wait
-            } else {
-                "The plan hides the rows. Click the result above it first."
-            },
-        )
+        widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)")
+            .on_disabled_hover_text(if locked { wait } else { PLAN_HIDES })
     });
 
     if add.inner.clicked() {
@@ -1389,8 +1385,10 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         .on_hover_text("Mark the selected rows for deletion (sent on Apply)")
         .on_disabled_hover_text(if locked {
             wait
+        } else if !rows_shown {
+            PLAN_HIDES
         } else {
-            "Select the rows first, by a click on a cell or a row number"
+            "Select the rows first"
         })
         .clicked()
         && let Some(rows) = rows
@@ -1418,7 +1416,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         if ui
             .add_enabled(tab.running.is_none() && !locked, apply)
             .on_hover_text("Preview the SQL, then run it in one transaction")
-            .on_disabled_hover_text(wait)
+            .on_disabled_hover_text(if locked { wait } else { "Wait until the tab is ready" })
             .clicked()
             && let Some(result) = tab.results.first()
         {

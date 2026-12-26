@@ -192,6 +192,9 @@ pub struct Tab {
     pub shown_value: (String, String),
     pub close_after_transaction: bool,
     pub close_after_export: bool,
+    /// A session that was busy when its connection was edited. It still has
+    /// the old settings, so it is not used again once it is free.
+    old_session: Option<SessionId>,
     /// The `.sql` file of a query tab.
     pub file: Option<TabFile>,
     pub saving: Option<Saving>,
@@ -911,6 +914,7 @@ impl App {
             }
 
             if tab.is_running() || tab.in_transaction {
+                tab.old_session = tab.session;
                 continue;
             }
 
@@ -1665,7 +1669,10 @@ impl App {
 
         let session_ok = {
             let tab = &self.tabs[index];
-            tab.session.is_some() && !matches!(tab.session_state, SessionState::Failed(_) | SessionState::Closed)
+            let old = tab.session == tab.old_session && !tab.in_transaction;
+            tab.session.is_some()
+                && !old
+                && !matches!(tab.session_state, SessionState::Failed(_) | SessionState::Closed)
         };
 
         if !session_ok {
@@ -2181,6 +2188,18 @@ impl App {
             let tab = &mut self.tabs[index];
 
             if let Some(session) = tab.session {
+                // It would connect with the old settings. The next run opens a new one.
+                if tab.old_session == Some(session) {
+                    tab.session = None;
+                    tab.session_state = SessionState::Closed;
+                    tab.in_transaction = false;
+                    tab.error = None;
+                    self.worker.send(Command::Close { session });
+                    self.toasts
+                        .show("The connection was changed. The next run uses its new settings.");
+                    return;
+                }
+
                 tab.session_state = SessionState::Opening { since: Instant::now() };
                 tab.error = None;
                 // It says that the connection is lost, and offers this.
@@ -3075,6 +3094,7 @@ pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String,
         shown_value: Default::default(),
         close_after_transaction: false,
         close_after_export: false,
+        old_session: None,
         file: None,
         saving: None,
     }

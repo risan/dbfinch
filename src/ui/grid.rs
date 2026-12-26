@@ -1589,6 +1589,76 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_edited_during_a_run_is_used_by_the_next_one() {
+        let edit = |window: &mut Window| {
+            let id = window.app.tabs[0].connection.clone();
+            window.app.connections[0].host = "other.example".into();
+            window.app.forget_sessions(&id);
+        };
+        let finished = |window: &mut Window, in_transaction: bool, lost: bool| {
+            let tab = &window.app.tabs[0];
+            window.app.handle_event(Event::RunFinished {
+                session: tab.session.unwrap(),
+                run_id: tab.running.as_ref().unwrap().run_id,
+                result: if lost {
+                    Err(crate::db::DbError::lost("gone"))
+                } else {
+                    Ok(())
+                },
+                elapsed: std::time::Duration::ZERO,
+                in_transaction,
+                connection: Some(1),
+            });
+            window.wait();
+            while window.commands.try_recv().is_ok() {}
+        };
+        // The hosts that a run opens, and the sessions that it runs in.
+        let run = |window: &mut Window| {
+            while window.commands.try_recv().is_ok() {}
+            window.click_at(window.place("  Run").center());
+            let (mut hosts, mut sessions) = (Vec::new(), Vec::new());
+            while let Ok(command) = window.commands.try_recv() {
+                match command {
+                    Command::Open { request, .. } => hosts.push(request.connection.host),
+                    Command::Execute { session, .. } => sessions.push(session),
+                    _ => {}
+                }
+            }
+            (hosts, sessions)
+        };
+        let new_host = (vec!["other.example".to_owned()], Vec::new());
+
+        let mut window = users(Vec::new());
+        let old = window.app.tabs[0].session.unwrap();
+        assert_eq!(run(&mut window), (Vec::new(), vec![old]));
+        edit(&mut window);
+        assert_eq!(window.app.tabs[0].session, Some(old), "the run goes on");
+        finished(&mut window, false, false);
+        assert!(window.app.tabs[0].connection_changed());
+        assert_eq!(run(&mut window), new_host);
+
+        // An open transaction is ended where it was begun.
+        let mut window = users(Vec::new());
+        let old = window.app.tabs[0].session.unwrap();
+        run(&mut window);
+        finished(&mut window, true, false);
+        edit(&mut window);
+        assert_eq!(run(&mut window), (Vec::new(), vec![old]));
+        finished(&mut window, false, false);
+        assert_eq!(run(&mut window), new_host);
+
+        // Reconnect does not go back to the old server.
+        let mut window = users(Vec::new());
+        run(&mut window);
+        edit(&mut window);
+        finished(&mut window, false, true);
+        let tab = window.app.tabs[0].id;
+        window.app.reconnect_tab(tab);
+        assert!(matches!(window.commands.try_recv(), Ok(Command::Close { .. })));
+        assert_eq!(run(&mut window), new_host);
+    }
+
+    #[test]
     fn a_full_memory_does_not_drop_the_open_cell() {
         let mut window = users(Vec::new());
         let columns = window.app.tabs[0].results[0].table.columns.clone();
