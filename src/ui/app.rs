@@ -1848,6 +1848,11 @@ impl App {
         }
     }
 
+    /// Whether new rows will replace the loaded ones, and changes to them.
+    pub fn edits_locked(&self, index: usize) -> bool {
+        self.tabs[index].is_loading() || self.is_applying(self.tabs[index].id)
+    }
+
     fn is_applying(&self, tab_id: u64) -> bool {
         self.apply_runs.values().any(|id| *id == tab_id)
     }
@@ -2274,7 +2279,7 @@ impl App {
         });
     }
 
-    pub fn apply_edits(&mut self, tab_id: u64) {
+    pub fn apply_edits(&mut self, tab_id: u64, statements: Vec<crate::db::ParamStatement>) {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
@@ -2290,11 +2295,10 @@ impl App {
             return;
         }
 
-        let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
+        let (Some(_), Some(session)) = (&tab.edit, tab.session) else {
             return;
         };
 
-        let statements = crate::editsql::apply_statements(&edit.target, &edit.row_edits(&result.table));
         let run_id = self.next_id();
         self.apply_runs.insert(run_id, tab_id);
         self.worker.send(Command::Apply {

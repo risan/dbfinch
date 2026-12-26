@@ -147,6 +147,12 @@ impl eframe::App for App {
 impl App {
     /// Takes what happened since the last frame.
     fn before_drawing(&mut self, ctx: &egui::Context) {
+        // The grid of a tab in the background is not drawn. This comes first:
+        // rows that arrive can drop those of a tab without changes.
+        let active = self.active;
+        let hidden = self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != active);
+        hidden.for_each(|(_, tab)| tab.finish_cell());
+
         self.handle_events();
         self.follow_update(ctx);
         self.follow_saves(ctx);
@@ -159,11 +165,6 @@ impl App {
 
         self.guard_close(ctx);
         self.shortcuts(ctx);
-
-        // The grid of a tab in the background is not drawn.
-        let active = self.active;
-        let hidden = self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != active);
-        hidden.for_each(|(_, tab)| tab.finish_cell());
     }
 
     /// A minimized window draws no frames, but its taskbar button can close it.
@@ -1334,6 +1335,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     let prod = app
         .connection(&app.tabs[index].connection)
         .is_some_and(|c| c.env == EnvTag::Prod);
+    let locked = app.edits_locked(index);
     let tab = &mut app.tabs[index];
     let table = tab.results.first().map(|result| &result.table);
     // The buttons are drawn before the grid, which has not ended an open cell yet.
@@ -1354,9 +1356,14 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     // They work on the rows, which a plan can hide.
     let rows_shown = tab.plan.as_ref().is_none_or(|plan| !plan.shown);
-    let add = ui.add_enabled_ui(rows_shown, |ui| {
-        widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)")
-            .on_disabled_hover_text("The plan hides the rows. Click the result above it first.")
+    let add = ui.add_enabled_ui(rows_shown && !locked, |ui| {
+        widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)").on_disabled_hover_text(
+            if locked {
+                "New rows are on their way"
+            } else {
+                "The plan hides the rows. Click the result above it first."
+            },
+        )
     });
 
     if add.inner.clicked() {
@@ -1370,7 +1377,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     if ui
         .add_enabled(
-            rows.is_some() && rows_shown,
+            rows.is_some() && rows_shown && !locked,
             egui::Button::new(format!("{}  Delete row", icon::TRASH)).frame(false),
         )
         .on_hover_text("Mark the selected rows for deletion (sent on Apply)")
@@ -1393,7 +1400,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             .min_size(Vec2::new(0.0, 26.0));
 
         if ui
-            .add_enabled(tab.running.is_none(), apply)
+            .add_enabled(tab.running.is_none() && !locked, apply)
             .on_hover_text("Preview the SQL, then run it in one transaction")
             .clicked()
             && let Some(result) = tab.results.first()
@@ -1412,6 +1419,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
             app.dialogs.push(Dialog::ApplyPreview {
                 tab: tab_id,
                 preview,
+                statements,
                 count: pending,
                 prod,
             });
@@ -1419,7 +1427,7 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         }
 
         if ui
-            .button(format!("{}  Revert", icon::ARROW_U_UP_LEFT))
+            .add_enabled(!locked, egui::Button::new(format!("{}  Revert", icon::ARROW_U_UP_LEFT)))
             .on_hover_text("Drop the pending changes")
             .clicked()
         {
@@ -1685,6 +1693,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         }
         TabKind::Query => &[],
     };
+    let locked = app.edits_locked(index);
     let tab = &mut app.tabs[index];
     let result_index = tab.active_result;
     let editable = result_index == 0;
@@ -1700,6 +1709,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         links,
         table: &result.table,
         edit: if editable { tab.edit.as_mut() } else { None },
+        locked,
         engine,
         table_name,
         export_blocked,

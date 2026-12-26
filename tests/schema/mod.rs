@@ -693,7 +693,11 @@ async fn a_jump_to_another_database_stays_there(request: &ConnectRequest, client
     let shown = app.active_tab_mut().unwrap();
     let edit = shown.edit.as_mut().unwrap();
     edit.set(&shown.results[0].table, 0, 1, Some("changed".into()));
-    app.apply_edits(tab);
+    let shown = app.active_tab().unwrap();
+    let edit = shown.edit.as_ref().unwrap();
+    let edits = edit.row_edits(&shown.results[0].table);
+    let statements = dbfinch::editsql::apply_statements(&edit.target, &edits);
+    app.apply_edits(tab, statements);
     until(&mut app, "the edit", |app| {
         let tab = app.active_tab().unwrap();
         assert!(tab.error.is_none(), "{:?}", tab.error);

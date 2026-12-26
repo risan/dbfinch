@@ -303,6 +303,8 @@ pub fn links<'a>(columns: &[ColumnMeta], keys: &'a [ForeignKey]) -> Vec<Link<'a>
 pub struct GridInput<'a> {
     pub table: &'a ResultTable,
     pub edit: Option<&'a mut TableEdit>,
+    /// New rows are on their way, so a change made now would be lost.
+    pub locked: bool,
     pub engine: Engine,
     /// Name used in "Copy as INSERT".
     pub table_name: String,
@@ -829,7 +831,9 @@ pub fn show(
         // Keyboard.
         // Keys go to the grid when it has focus, or when nothing has (a menu
         // click drops focus, and Ctrl+C should still copy the selection).
-        let nothing_focused = ui.memory(|m| m.focused().is_none()) && state.cursor.is_some();
+        // Under a dialog nothing has it either, but the keys are not for the grid.
+        let nothing_focused =
+            ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none()) && state.cursor.is_some();
 
         // Not on the frame an edit ended: its Enter must not start a new one.
         if (response.has_focus() || nothing_focused) && state.editing.is_none() && finish.is_none() {
@@ -897,7 +901,7 @@ fn editable(input: &GridInput<'_>, row: usize, col: usize) -> bool {
         return false;
     };
 
-    if edit.deleted.contains(&row) || !edit.editable_cols.get(col).copied().unwrap_or(false) {
+    if input.locked || edit.deleted.contains(&row) || !edit.editable_cols.get(col).copied().unwrap_or(false) {
         return false;
     }
 
@@ -1235,7 +1239,7 @@ fn context_menu(ui: &mut Ui, state: &mut GridState, input: &mut GridInput<'_>, a
 
         if ui
             .add_enabled(
-                rows.is_some(),
+                rows.is_some() && !input.locked,
                 egui::Button::new(format!("{}  Delete row", icon::TRASH)),
             )
             .clicked()
@@ -1258,7 +1262,8 @@ mod tests {
 
     use crate::db::TableDetail;
     use crate::ui::app::{Detail, TabKind};
-    use crate::ui::test_window::{NONE, Window};
+    use crate::ui::test_window::{CTRL, NONE, Window};
+    use crate::worker::{Command, Event};
 
     /// The tab of `users (id, name)` with one row, whose names are foreign keys.
     fn users(keys: Vec<ForeignKey>) -> Window {
@@ -1394,18 +1399,203 @@ mod tests {
         // The first of two new rows goes, and its open cell with it.
         let tab = &mut window.app.tabs[0];
         let rows = tab.results[0].table.row_count();
-        let edit = tab.edit.as_mut().unwrap();
-        edit.added = vec![
-            BTreeMap::from([(1, Some("new".into()))]),
-            BTreeMap::from([(1, Some("second".into()))]),
-        ];
+        let new = |name: &str| BTreeMap::from([(1, Some(name.to_owned()))]);
+        tab.edit.as_mut().unwrap().added = vec![new("first"), new("second")];
         tab.grid.select_for_test(rows, 1);
-        tab.grid.edit_for_test(rows, 1);
         window.wait();
+        window.press(NONE, Key::F2);
+        window.type_text("x");
+        assert!(window.app.tabs[0].grid.is_editing());
         let delete = window.place("Delete row").center();
         window.click_at(delete);
         let added = &window.app.tabs[0].edit.as_ref().unwrap().added;
-        assert_eq!(added[..], [BTreeMap::from([(1, Some("second".into()))])]);
+        assert_eq!(added[..], [new("second")]);
+    }
+
+    #[test]
+    fn a_new_view_keeps_the_open_cell() {
+        let mut window = typing();
+        window.app.tabs[0].view.limit = 1;
+        window.app.tabs[0].view.filters.push("a = 1".into());
+        window.wait();
+        let more = window.place("Show 10").center();
+        let filter = window.texts.iter().find(|(text, _)| text.starts_with("a = 1"));
+        let filter = filter.unwrap().1.center();
+        window.click_at(more);
+        assert_eq!(change(&window), Some("Zoë!"));
+
+        window.app.tabs[0].edit.as_mut().unwrap().clear();
+        window.wait();
+        window.click_at(window.place("Zoë").center());
+        window.press(NONE, Key::F2);
+        window.type_text("?");
+        window.click_at(filter);
+        assert!(change(&window).is_some_and(|text| text.contains('?')));
+        assert_eq!(window.app.tabs[0].view.filters.len(), 1);
+        assert!(!window.app.tabs[0].is_running());
+
+        // Closing the other tabs leaves the one with the text.
+        let mut window = typing();
+        let other = window.app.tabs[1].id;
+        window.app.close_other_tabs(other);
+        assert_eq!((window.app.tabs.len(), change(&window)), (2, Some("Zoë!")));
+    }
+
+    #[test]
+    fn apply_asks_nothing_if_the_open_cell_takes_the_change_back() {
+        let mut window = typing();
+        window.press(NONE, Key::Enter);
+        window.press(NONE, Key::F2);
+        window.press(NONE, Key::End);
+        window.press(NONE, Key::Backspace);
+        let apply = window.place("Apply (1)").center();
+        window.click_at(apply);
+        assert!(window.app.dialogs.is_empty());
+        assert_eq!(window.app.tabs[0].pending_edits(), 0);
+    }
+
+    /// The question before the change to `Zoë!` is sent, and the SQL it shows.
+    fn previewed() -> (Window, String) {
+        let mut window = typing();
+        window.press(NONE, Key::Enter);
+        window.click_at(window.place("Apply (1)").center());
+        let Some(crate::ui::dialogs::Dialog::ApplyPreview { preview, .. }) = window.app.dialogs.last() else {
+            panic!("no preview");
+        };
+        let shown = preview.clone();
+        assert!(shown.contains("Zoë!"));
+        (window, shown)
+    }
+
+    /// Presses Apply in the question. Returns the run and the SQL it sent.
+    fn confirm(window: &mut Window) -> (u64, String) {
+        let button = window.texts.iter().rfind(|(text, _)| text == "Apply");
+        let button = button.unwrap().1.center();
+        window.click_at(button);
+        let sent = std::iter::from_fn(|| window.commands.try_recv().ok()).find_map(|command| match command {
+            Command::Apply { run_id, statements, .. } => Some((run_id, crate::editsql::preview(&statements))),
+            _ => None,
+        });
+        sent.expect("nothing was sent")
+    }
+
+    #[test]
+    fn keys_do_not_reach_the_grid_under_a_dialog() {
+        let (mut window, shown) = previewed();
+        window.press(CTRL, Key::Num0);
+        window.press(NONE, Key::ArrowLeft);
+        window.press(NONE, Key::F2);
+        window.type_text("9");
+        assert!(!window.app.tabs[0].grid.is_editing());
+        assert_eq!(change(&window), Some("Zoë!"));
+        assert_eq!(confirm(&mut window).1, shown);
+
+        // What the preview shows is sent, whatever happened to the rows.
+        let (mut window, shown) = previewed();
+        let tab = &mut window.app.tabs[0];
+        let edit = tab.edit.as_mut().unwrap();
+        edit.set(&tab.results[0].table, 0, 1, None);
+        assert_eq!(confirm(&mut window).1, shown);
+
+        // The same under the question before a dangerous statement.
+        let mut window = users(Vec::new());
+        window.click_at(window.place("Zoë").center());
+        window.app.run_sql("DELETE FROM users".into(), 1, true);
+        window.wait();
+        assert_eq!(window.app.dialogs.len(), 1);
+        window.press(CTRL, Key::Num0);
+        window.press(NONE, Key::F2);
+        assert!(!window.app.tabs[0].grid.is_editing());
+        assert_eq!(window.app.tabs[0].pending_edits(), 0);
+    }
+
+    /// Tries to change a cell with the keyboard, the mouse and the toolbar.
+    fn try_to_edit(window: &mut Window, text: &str) {
+        let before = window.app.tabs[0].pending_edits();
+        window.click_at(window.place(text).center());
+        window.press(NONE, Key::F2);
+        assert!(!window.app.tabs[0].grid.is_editing());
+        window.press(CTRL, Key::Num0);
+        window.click_at(window.place("Add row").center());
+        window.click_at(window.place("Delete row").center());
+        let edit = window.app.tabs[0].edit.as_ref().unwrap();
+        assert!(edit.added.is_empty() && edit.deleted.is_empty());
+        assert_eq!(window.app.tabs[0].pending_edits(), before);
+    }
+
+    #[test]
+    fn nothing_can_be_typed_into_rows_that_are_about_to_go() {
+        // While the changes are sent.
+        let (mut window, _) = previewed();
+        let (run_id, _) = confirm(&mut window);
+        try_to_edit(&mut window, "Zoë!");
+        window.click_at(window.place("Revert").center());
+        assert_eq!(change(&window), Some("Zoë!"));
+        let session = window.app.tabs[0].session.unwrap();
+        let failed = Err(crate::db::DbError::new("no"));
+        window.app.handle_event(Event::Applied {
+            session,
+            run_id,
+            result: failed,
+        });
+        window.wait();
+        assert_eq!(change(&window), Some("Zoë!"));
+        assert!(!window.app.edits_locked(0), "they can be changed again");
+
+        // While a run waits for its connection, the old rows are still there.
+        let mut window = users(Vec::new());
+        let id = window.app.tabs[0].connection.clone();
+        window.app.forget_sessions(&id);
+        window.wait();
+        window.click_at(window.place("  Run").center());
+        assert!(window.app.tabs[0].is_connecting());
+        try_to_edit(&mut window, "Zoë");
+    }
+
+    #[test]
+    fn a_full_memory_does_not_drop_the_open_cell() {
+        let mut window = users(Vec::new());
+        let columns = window.app.tabs[0].results[0].table.columns.clone();
+        window.app.activate(1);
+        window.app.run_sql("SELECT 1".into(), 1, false);
+        let tab = &window.app.tabs[1];
+        let session = tab.session.unwrap();
+        window.app.handle_event(Event::Opened {
+            session,
+            result: Ok(crate::db::ServerInfo {
+                product: "test".into(),
+                elapsed: std::time::Duration::ZERO,
+                database: "db".into(),
+            }),
+        });
+        let run_id = window.app.tabs[1].running.as_ref().unwrap().run_id;
+        let exec = |event| Event::Exec { session, run_id, event };
+        let big = "x".repeat(1024 * 1024);
+        let batch = || {
+            let mut table = ResultTable::new(columns.clone());
+            table.push_row([Some("1"), Some(big.as_str())]);
+            exec(crate::db::ExecEvent::Rows(table))
+        };
+        window.app.handle_event(exec(crate::db::ExecEvent::ResultStarted {
+            columns: columns.clone(),
+        }));
+
+        window.app.activate(0);
+        window.wait();
+        window.click_at(window.place("Zoë").center());
+        window.press(NONE, Key::F2);
+        window.press(NONE, Key::End);
+        window.type_text("!");
+        (0..41).for_each(|_| window.app.handle_event(batch()));
+
+        // The rows arrive right after the user went to the other tab.
+        let (events, received) = std::sync::mpsc::channel();
+        window.app.worker.events = received;
+        window.app.activate(1);
+        events.send(batch()).unwrap();
+        window.wait();
+        assert!(!window.app.tabs[0].evicted);
+        assert_eq!(change(&window), Some("Zoë!"));
     }
 
     #[test]
