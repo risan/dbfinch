@@ -12,7 +12,7 @@ use crate::secrets;
 use crate::theme::{self, Palette};
 use crate::worker::Command;
 
-use super::app::{App, TestState};
+use super::app::{APPLYING, App, TestState};
 use super::dialogs::Dialog;
 use super::widgets;
 
@@ -326,10 +326,7 @@ pub fn show_form(ui: &mut Ui, app: &mut App, form: &mut ConnectionForm) -> FormR
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::primary_button(ui, &palette, "Save").clicked() {
-                match save(app, form) {
-                    Ok(id) => result = FormResult::Saved(id),
-                    Err(error) => form.error = Some(error),
-                }
+                result = save(app, form, false);
             }
 
             if widgets::secondary_button(ui, "Cancel").clicked() {
@@ -647,7 +644,21 @@ fn start_test(app: &mut App, form: &mut ConnectionForm) {
     }
 }
 
-fn save(app: &mut App, form: &mut ConnectionForm) -> Result<String, String> {
+/// Saves the form. If that loses changes to rows, it asks first and the form
+/// stays open, unless the user has agreed to it.
+pub fn save(app: &mut App, form: &mut ConnectionForm, lose_edits: bool) -> FormResult {
+    match try_save(app, form, lose_edits) {
+        Ok(Some(id)) => FormResult::Saved(id),
+        Ok(None) => FormResult::Open,
+        Err(error) => {
+            form.error = Some(error);
+            FormResult::Open
+        }
+    }
+}
+
+/// `None` when it asked the user first, and nothing was saved.
+fn try_save(app: &mut App, form: &mut ConnectionForm, lose_edits: bool) -> Result<Option<String>, String> {
     form.draft.name = form.name().to_owned();
     form.draft.host = form.draft.host.trim().to_owned();
     form.draft.validate()?;
@@ -660,6 +671,22 @@ fn save(app: &mut App, form: &mut ConnectionForm) -> Result<String, String> {
         return Err("Another connection already has this name.".into());
     }
 
+    let id = form.draft.id.clone();
+    // A new name or color changes nothing for what is open.
+    let same_session = !form.password_edited && app.connection(&id).is_some_and(|c| c.same_session(&form.draft));
+
+    if !same_session {
+        if app.is_applying_for(&id) {
+            return Err(APPLYING.into());
+        }
+
+        if !lose_edits && !app.tabs_with_edits(&id).is_empty() {
+            form.error = None;
+            app.dialogs.push(Dialog::SaveLosesEdits { id });
+            return Ok(None);
+        }
+    }
+
     if form.password_edited {
         if form.password.is_empty() {
             secrets::delete_password(&form.draft.id)?;
@@ -668,15 +695,16 @@ fn save(app: &mut App, form: &mut ConnectionForm) -> Result<String, String> {
         }
     }
 
-    let id = form.draft.id.clone();
-
     match app.connections.iter_mut().find(|c| c.id == id) {
         Some(existing) => *existing = form.draft.clone(),
         None => app.connections.push(form.draft.clone()),
     }
 
     // Open sessions still hold the old settings.
-    app.forget_sessions(&id);
+    if !same_session {
+        app.discard_edits_of(&id);
+        app.forget_sessions(&id);
+    }
 
     app.save_connections();
     app.toasts.show(if form.is_new {
@@ -684,7 +712,7 @@ fn save(app: &mut App, form: &mut ConnectionForm) -> Result<String, String> {
     } else {
         "Connection saved"
     });
-    Ok(id)
+    Ok(Some(id))
 }
 
 /// The connection list: a popup under the connection button in the top bar.
@@ -864,6 +892,9 @@ pub fn delete_connection(app: &mut App, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use egui::Key;
+
+    use super::super::test_window::{NONE, Window};
     use super::*;
 
     fn refused_connection() -> DbError {
@@ -871,6 +902,143 @@ mod tests {
             unreachable: true,
             ..DbError::new("Connection refused")
         }
+    }
+
+    /// A window with one changed row, and the form of its connection.
+    fn form_over_an_edit(change: fn(&mut Connection)) -> Window {
+        let mut window = Window::new("SELECT 1");
+        window.app.activate(0);
+        let tab = &mut window.app.tabs[0];
+        let table = &tab.results[0].table;
+        tab.edit.as_mut().unwrap().set(table, 0, 1, Some("Bób".into()));
+        let mut form = ConnectionForm::edit(&window.app.connections[0]);
+        change(&mut form.draft);
+        window.app.dialogs.push(Dialog::Connection(Box::new(form)));
+        window.wait();
+        while window.commands.try_recv().is_ok() {}
+        window
+    }
+
+    fn changed_rows(window: &Window) -> usize {
+        window.app.tabs[0].pending_edits()
+    }
+
+    #[test]
+    fn saving_a_connection_asks_before_it_loses_changes() {
+        for change in [(|c| c.read_only = true) as fn(&mut Connection), |c| {
+            c.host = "other.example".into()
+        }] {
+            let mut window = form_over_an_edit(change);
+            let before = window.app.connections[0].clone();
+            let session = window.app.tabs[0].session;
+
+            // Cancel goes back to the form, and nothing was saved or closed.
+            for escape in [false, true] {
+                window.click("Save");
+                window.wait();
+                assert!(window.shows("Edited but not applied: users (1)"), "{:?}", window.texts);
+
+                if escape {
+                    window.press(NONE, Key::Escape);
+                } else {
+                    window.click("Cancel");
+                }
+
+                assert!(matches!(window.app.dialogs.as_slice(), [Dialog::Connection(form)] if form.is_dirty()));
+                assert_eq!((&window.app.connections[0], changed_rows(&window)), (&before, 1));
+                assert_eq!(window.app.tabs[0].session, session);
+                assert!(!window.app.tabs[0].connection_changed());
+                window.wait();
+            }
+
+            window.click("Save");
+            window.wait();
+            window.click("Discard and save");
+            assert!(window.app.dialogs.is_empty());
+            assert_ne!(window.app.connections[0], before);
+            assert_eq!(changed_rows(&window), 0);
+            assert!(window.app.tabs[0].connection_changed());
+        }
+    }
+
+    #[test]
+    fn a_new_name_or_color_keeps_changes_and_sessions() {
+        let mut window = form_over_an_edit(|c| {
+            c.name = "Zoë's shop".into();
+            c.color = Some([1, 2, 3]);
+            c.env = EnvTag::Staging;
+            c.probe_port = true;
+            c.probe_hint = "Start the tunnel".into();
+        });
+        let session = window.app.tabs[0].session;
+        window.click("Save");
+        assert!(window.app.dialogs.is_empty());
+        assert_eq!(window.app.connections[0].name, "Zoë's shop");
+        assert_eq!((window.app.tabs[0].session, changed_rows(&window)), (session, 1));
+        assert!(session.is_some() && !window.app.tabs[0].connection_changed());
+
+        while let Ok(command) = window.commands.try_recv() {
+            assert!(!matches!(command, Command::Close { .. } | Command::Open { .. }));
+        }
+    }
+
+    #[test]
+    fn every_other_setting_needs_a_new_session() {
+        let connection = Connection::default();
+        let changes: [fn(&mut Connection); 9] = [
+            |c| c.id.push('x'),
+            |c| c.engine = Engine::MySql,
+            |c| c.host.push('x'),
+            |c| c.port += 1,
+            |c| c.database.push('x'),
+            |c| c.user.push('x'),
+            |c| c.tls.trust_server_cert = !c.tls.trust_server_cert,
+            |c| c.read_only = !c.read_only,
+            |c| c.enabled = !c.enabled,
+        ];
+        assert!(connection.same_session(&connection.clone()));
+
+        for change in changes {
+            let mut other = connection.clone();
+            change(&mut other);
+            assert!(!connection.same_session(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_connection_waits_for_changes_that_are_being_applied() {
+        let mut window = form_over_an_edit(|c| c.read_only = true);
+        let tab = window.app.tabs[0].id;
+        window.app.apply_edits(tab, Vec::new());
+        window.wait();
+        window.click("Save");
+        assert!(window.shows(APPLYING));
+        assert!(!window.app.connections[0].read_only);
+        assert_eq!(changed_rows(&window), 1);
+
+        // Deleting it waits too.
+        let id = window.app.connections[0].id.clone();
+        window.app.dialogs = vec![Dialog::DeleteConnection {
+            id,
+            name: "Test".into(),
+        }];
+        window.wait();
+        assert!(window.shows("Edited but not applied, will be lost: users (1)"));
+        window.click("Delete");
+        assert_eq!((window.app.dialogs.len(), window.app.connections.len()), (1, 1));
+        assert_eq!(window.app.toasts.last(), Some(APPLYING));
+    }
+
+    #[test]
+    fn a_table_of_a_deleted_connection_says_so() {
+        let mut window = Window::new("SELECT 1");
+        let id = window.app.connections[0].id.clone();
+        window.app.connections.clear();
+        window.app.forget_sessions(&id);
+        assert_eq!(
+            window.app.tabs[0].edit_note.as_deref(),
+            Some("The connection was deleted")
+        );
     }
 
     #[test]
