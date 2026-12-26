@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 (not released yet)
+## 0.4.1 (2026-12-26)
 
 **New**
 
@@ -9,14 +9,16 @@
 
 **Fixed**
 
-- When the connection breaks at the moment your changes are being saved, DBFinch says that they may be saved. It used to say that nothing was changed, so applying them again could add rows twice.
 - MySQL: **Cancel** stops a script of many statements. It used to be ignored after the first statement if the ones that followed returned no rows, and the server went on with the script even after its connection was closed. If only the end of the connection stops a script, DBFinch opens a new one and says so.
 - MySQL: a script with more than 10,000 statements is followed to its end. It used to be shown as done after 10,000 results, and errors after that were lost.
-- The list of messages stays fast after a script with many thousand statements.
+- When the connection breaks at the moment your changes are being saved, DBFinch says that they may be saved. It used to say that nothing was changed, so applying them again could add rows twice.
 - MySQL: on a connection tagged Prod, a write can no longer skip the question when `sql_mode` changes how the server reads a backslash. DBFinch checks that before it runs text that seems to only read.
 - Changing or deleting a connection asks before it loses edits that you have not applied. Making it read-only used to drop them without a word, and other changes left them on the screen but impossible to apply.
 - A new name, color, environment or recovery hint for a connection no longer closes what you have open on it.
 - When one question opens over another window, such as the connection form, the two no longer flicker.
+- The list of messages stays fast after a script with many thousand statements.
+
+[Release notes and downloads](https://github.com/risan/dbfinch/releases/tag/v0.4.1)
 
 ## 0.4.0 (2026-12-26)
 

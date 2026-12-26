@@ -408,7 +408,7 @@ header.page {
   100% { opacity: 0; transform: scale(1.9) translateY(-3px); }
 }
 
-/* The live DBFinch 0.4.0 window (exact dark palette from src/theme.rs) */
+/* The live DBFinch 0.4.1 window (exact dark palette from src/theme.rs) */
 #app {
   --bg: #1e1f22;
   --panel: #2b2d30;

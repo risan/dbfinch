@@ -39,7 +39,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **See how it was made.** Copy or open the `CREATE` script of a table, view, procedure or function. A comment at the top names what it leaves out, such as triggers. For MySQL it does not mention permissions.
 - **Query** in tabs, with highlighting, completion, find and replace, and a searchable history.
 - **See the plan first.** **Ctrl+L** shows how the server would run a statement, step by step, with estimated rows and costs, and without running it.
-- **Open and save `.sql` files**, with a warning before you overwrite a change made elsewhere.
+- **Open and save `.sql` files** of up to 8 MB, with a warning before you overwrite a change made elsewhere.
 - **Edit** rows in tables that have a primary key. You see the SQL before it runs, and it runs in one transaction.
 - **Export every row** of a query to a CSV file of any size, with progress and Cancel.
 - **Copy or save** results as CSV, or copy them as TSV, JSON or `INSERT` statements.
