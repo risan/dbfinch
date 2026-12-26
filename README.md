@@ -28,11 +28,9 @@ You need 64-bit Windows and a database your PC can reach.
 When a new version is out, a button appears at the top of the window. Press it to update and restart. Versions before 0.3.0 don't have this, so download those one last time.
 
 <details>
-<summary>Windows shows a warning, or the app does not open</summary>
+<summary>Windows shows a warning</summary>
 
-- **"Windows protected your PC"**: the file is not code signed yet. Choose **More info**, then **Run anyway**. To check the file first, run `Get-FileHash .\dbfinch.exe` in PowerShell and compare the result with [SHA256SUMS.txt](https://github.com/risan/dbfinch/releases/latest/download/SHA256SUMS.txt).
-- **"VCRUNTIME140.dll is missing"**: install the [Visual C++ runtime](https://aka.ms/vc14/vc_redist.x64.exe) from Microsoft.
-
+**"Windows protected your PC"** appears because the file is not code signed yet. Choose **More info**, then **Run anyway**. To check the file first, run `Get-FileHash .\dbfinch.exe` in PowerShell and compare the result with [SHA256SUMS.txt](https://github.com/risan/dbfinch/releases/latest/download/SHA256SUMS.txt).
 </details>
 
 ## What it does
@@ -75,6 +73,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Recovery hint**, also under **Advanced**, is a note to yourself, such as how to start a tunnel. DBFinch shows it when the server can't be reached.
 - **Plans** are estimates, and work only while no transaction is open. They work for statements that read or change rows, one at a time, or one batch on SQL Server. SQL Server asks for the `SHOWPLAN` permission, and MySQL needs version 8.0.18. PostgreSQL may call some functions of a statement while it plans, but only read-only. MySQL may run stored functions, so there DBFinch only plans statements that call MySQL's own functions; it does not see a call inside a view. There are no plans for MariaDB.
 - **MySQL procedures and functions** contain `;`, so **Ctrl+Enter** runs only a part of one. Run its script with **Ctrl+Shift+Enter**.
+- **After `USE`** in the tab of a table, its rows are read-only. Open the table again to edit it.
 - **Manual** mode gives you **Commit** and **Rollback** buttons. If a SQL Server query can't be confirmed as stopped, DBFinch may drop the connection, which rolls back the open transaction.
 
 <details>
