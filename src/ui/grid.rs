@@ -600,7 +600,10 @@ pub fn show(
                     .as_ref()
                     .filter(|(name, _)| *name == meta.name)
                     .map(|(_, d)| *d);
-                let pointed = response.hover_pos().is_some_and(|pos| cell.contains(pos));
+                // Not `hover_pos` of the grid: as the button is let go, only the
+                // arrow counts as hovered, and it would be gone before its click.
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                let pointed = response.contains_pointer() && pointer.is_some_and(|pos| cell.contains(pos));
 
                 if (order.is_some() || pointed) && button.left() > numbers.right() {
                     let sort = ui
@@ -670,7 +673,8 @@ pub fn show(
         };
 
         let border_at = |pos: Pos2| -> Option<usize> {
-            if pos.y < header.top() || pos.y > header.bottom() {
+            // The row numbers cover the borders that are scrolled under them.
+            if pos.y < header.top() || pos.y > header.bottom() || pos.x < numbers.right() - 4.0 {
                 return None;
             }
 
@@ -693,8 +697,16 @@ pub fn show(
             }
         }
 
+        // A drag starts only once the pointer has moved, so where it is by then
+        // can be past the border, or in the next cell.
+        let pressed_at = if response.drag_started() {
+            ui.input(|i| i.pointer.press_origin())
+        } else {
+            response.interact_pointer_pos()
+        };
+
         if response.drag_started()
-            && let Some(pos) = response.interact_pointer_pos()
+            && let Some(pos) = pressed_at
             && let Some(col) = border_at(pos)
         {
             state.resizing = Some((col, state.widths[col], pos.x));
@@ -713,7 +725,7 @@ pub fn show(
             let shift = ui.input(|i| i.modifiers.shift);
 
             if (response.clicked() || response.drag_started() || response.secondary_clicked())
-                && let Some(pos) = response.interact_pointer_pos()
+                && let Some(pos) = pressed_at
                 && let Some(cell) = hit(pos)
             {
                 let inside = state
@@ -1443,6 +1455,69 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_the_arrow_of_a_column_sorts() {
+        use egui_phosphor::regular as icon;
+        let sorted = |window: &Window| window.app.tabs[0].view.sort.clone();
+        let click_arrow = |window: &mut Window| {
+            let name = window.place("name");
+            window.frame(vec![egui::Event::PointerMoved(name.center())], NONE);
+            window.frame(Vec::new(), NONE);
+            let glyphs = [icon::ARROWS_DOWN_UP, icon::ARROW_UP, icon::ARROW_DOWN];
+            let mut arrows = window.texts.iter();
+            let arrow = arrows.find(|(text, at)| {
+                glyphs.contains(&text.as_str()) && at.left() > name.left() && at.y_range().intersects(name.y_range())
+            });
+            let place = arrow.expect("no arrow").1.center();
+            window.click_at(place);
+        };
+        let mut window = users(Vec::new());
+        click_arrow(&mut window);
+        assert_eq!(sorted(&window), Some(("name".into(), false)));
+        assert!(window.app.tabs[0].editor.text.contains("ORDER BY"));
+
+        // With an open cell its text comes first.
+        let mut window = typing();
+        click_arrow(&mut window);
+        assert_eq!((sorted(&window), change(&window)), (None, Some("Zoë!")));
+    }
+
+    #[test]
+    fn a_drag_counts_from_where_it_was_pressed() {
+        let drag = |window: &mut Window, from: Pos2, by: Vec2| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: NONE,
+            };
+            window.frame(vec![egui::Event::PointerMoved(from)], NONE);
+            window.frame(vec![button(from, true)], NONE);
+
+            for step in 1..=4 {
+                window.frame(vec![egui::Event::PointerMoved(from + by * step as f32 / 4.0)], NONE);
+            }
+
+            window.frame(vec![button(from + by, false)], NONE);
+            window.wait();
+        };
+        let mut window = users(Vec::new());
+        let widths = window.app.tabs[0].grid.widths.clone();
+        let header = window.place("name");
+        // The border between the two columns.
+        let border = pos2(window.place("Zoë").left() - CELL_PAD, header.center().y);
+        drag(&mut window, border + vec2(1.0, 0.0), vec2(40.0, 0.0));
+        let wider = window.app.tabs[0].grid.widths.clone();
+        assert!((wider[0] - widths[0] - 40.0).abs() < 0.5, "{widths:?} {wider:?}");
+        assert_eq!(wider[1], widths[1]);
+
+        // Pressed at the right end of a cell, and drawn into the next one.
+        let border = window.place("Zoë");
+        let from = pos2(border.left() - CELL_PAD - 2.0, border.center().y);
+        drag(&mut window, from, vec2(40.0, 0.0));
+        assert_eq!(window.app.tabs[0].grid.range(), Some(((0, 0), (0, 1))));
+    }
+
+    #[test]
     fn apply_asks_nothing_if_the_open_cell_takes_the_change_back() {
         let mut window = typing();
         window.press(NONE, Key::Enter);
@@ -1700,6 +1775,13 @@ mod tests {
         assert!(window.shows("Reconnect"));
         window.click_at(window.place("Reconnect").center());
         assert!(!window.shows("Reconnect"));
+        assert!(
+            window
+                .app
+                .toasts
+                .last()
+                .is_some_and(|text| text.contains("opens a new connection"))
+        );
         assert_eq!(run(&mut window), new_host);
 
         // So does the one of a plan.

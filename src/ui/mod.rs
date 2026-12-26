@@ -966,6 +966,9 @@ fn file_line(ui: &mut Ui, app: &mut App, index: usize) -> bool {
     true
 }
 
+/// The room for the two buttons after the tabs.
+const TAB_BAR_BUTTONS: f32 = 64.0;
+
 fn tab_bar(ui: &mut Ui, app: &mut App) {
     let palette = app.palette;
     let mut activate = None;
@@ -975,76 +978,95 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
     let mut save = None;
     let mut open = false;
 
-    egui::ScrollArea::horizontal()
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.style_mut().spacing.item_spacing.x = 2.0;
+    // Only when another tab becomes the active one, or it no longer fits: the
+    // wheel can move the bar away.
+    let shown = egui::Id::unique("tab shown in the bar");
+    let room = ui.available_width() as u32;
+    let active = app
+        .active_tab()
+        .map(|tab| (tab.id, tab.title.clone(), tab.has_unsaved_file(), room));
+    let moved = ui.data(|data| data.get_temp(shown)).as_ref() != Some(&active);
+    ui.data_mut(|data| data.insert_temp(shown, active));
 
-                for (index, tab) in app.tabs.iter().enumerate() {
-                    let color = app
-                        .connection(&tab.connection)
-                        .map(|c| connections::connection_color(&palette, c))
-                        .unwrap_or(palette.text_faint);
-                    let (response, closed) = tab_chip(ui, &palette, tab, index == app.active, color);
-                    response.context_menu(|ui| {
-                        if tab.kind == TabKind::Query {
-                            if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
-                                save = Some((tab.id, false));
+    ui.horizontal_centered(|ui| {
+        ui.style_mut().spacing.item_spacing.x = 2.0;
+        ui.style_mut().always_scroll_the_only_direction = true;
+
+        egui::ScrollArea::horizontal()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .max_width((ui.available_width() - TAB_BAR_BUTTONS).max(0.0))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    for (index, tab) in app.tabs.iter().enumerate() {
+                        let color = app
+                            .connection(&tab.connection)
+                            .map(|c| connections::connection_color(&palette, c))
+                            .unwrap_or(palette.text_faint);
+                        let (response, closed) = tab_chip(ui, &palette, tab, index == app.active, color);
+
+                        if index == app.active && moved {
+                            response.scroll_to_me(None);
+                        }
+
+                        response.context_menu(|ui| {
+                            if tab.kind == TabKind::Query {
+                                if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                                    save = Some((tab.id, false));
+                                    ui.close();
+                                }
+
+                                if ui
+                                    .add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S"))
+                                    .clicked()
+                                {
+                                    save = Some((tab.id, true));
+                                    ui.close();
+                                }
+
+                                ui.separator();
+                            }
+
+                            // A tab with a file has the name of the file.
+                            if tab.kind == TabKind::Query && tab.file.is_none() && ui.button("Rename…").clicked() {
+                                rename = Some(Dialog::RenameTab {
+                                    tab: tab.id,
+                                    title: tab.title.clone(),
+                                    focus: true,
+                                });
+                                ui.close();
+                            }
+
+                            if ui.add(egui::Button::new("Close").shortcut_text("Ctrl+W")).clicked() {
+                                close = Some(index);
                                 ui.close();
                             }
 
                             if ui
-                                .add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S"))
+                                .add_enabled(app.tabs.len() > 1, egui::Button::new("Close other tabs"))
                                 .clicked()
                             {
-                                save = Some((tab.id, true));
+                                close_others = Some(tab.id);
                                 ui.close();
                             }
+                        });
 
-                            ui.separator();
+                        if response.clicked() {
+                            activate = Some(index);
                         }
 
-                        // A tab with a file has the name of the file.
-                        if tab.kind == TabKind::Query && tab.file.is_none() && ui.button("Rename…").clicked() {
-                            rename = Some(Dialog::RenameTab {
-                                tab: tab.id,
-                                title: tab.title.clone(),
-                                focus: true,
-                            });
-                            ui.close();
-                        }
-
-                        if ui.add(egui::Button::new("Close").shortcut_text("Ctrl+W")).clicked() {
+                        if closed {
                             close = Some(index);
-                            ui.close();
                         }
-
-                        if ui
-                            .add_enabled(app.tabs.len() > 1, egui::Button::new("Close other tabs"))
-                            .clicked()
-                        {
-                            close_others = Some(tab.id);
-                            ui.close();
-                        }
-                    });
-
-                    if response.clicked() {
-                        activate = Some(index);
                     }
-
-                    if closed {
-                        close = Some(index);
-                    }
-                }
-
-                if widgets::icon_button(ui, icon::PLUS, "New query tab (Ctrl+T)").clicked() {
-                    activate = Some(usize::MAX);
-                }
-
-                open = widgets::icon_button(ui, icon::FOLDER_OPEN, "Open .sql files (Ctrl+O)").clicked();
+                });
             });
-        });
+
+        if widgets::icon_button(ui, icon::PLUS, "New query tab (Ctrl+T)").clicked() {
+            activate = Some(usize::MAX);
+        }
+
+        open = widgets::icon_button(ui, icon::FOLDER_OPEN, "Open .sql files (Ctrl+O)").clicked();
+    });
 
     app.dialogs.extend(rename);
 
@@ -2019,6 +2041,49 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_window::{CTRL, Window};
+
+    #[test]
+    fn the_active_tab_and_the_buttons_stay_in_sight() {
+        let mut window = Window::new("SELECT 1");
+
+        for _ in 0..14 {
+            window.app.new_query_tab(String::new());
+        }
+
+        window.rest();
+        let in_sight = |window: &Window, title: &str| {
+            let (tab, plus) = (window.place(title), window.place(icon::PLUS));
+            assert!(plus.right() < window.size.x, "{plus:?}");
+            tab.left() > 0.0 && tab.right() < plus.left()
+        };
+        let last = window.app.active_tab().unwrap().title.clone();
+        assert!(in_sight(&window, &last));
+
+        // To a tab at the other end, and back with the keyboard.
+        window.app.activate(0);
+        window.rest();
+        assert!(in_sight(&window, "users"));
+        window.press(CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
+        window.rest();
+        assert_eq!(window.app.active_tab().unwrap().title, last);
+        assert!(in_sight(&window, &last));
+
+        // A longer name, and a smaller window.
+        let long = "a much longer name for the same tab";
+        let index = window.app.active;
+        window.app.tabs[index].title = long.into();
+        window.rest();
+        assert!(in_sight(&window, long));
+        window.app.tabs[index].title.clone_from(&last);
+        window.size.x = 700.0;
+        window.rest();
+        assert!(in_sight(&window, &last));
+
+        // The wheel moves the bar, and the bar stays there.
+        window.wheel(window.place(&last).center(), 5000.0);
+        assert!(in_sight(&window, "users") && window.app.active_tab().unwrap().title == last);
+    }
 
     #[test]
     fn formats_sizes() {

@@ -2217,7 +2217,7 @@ impl App {
             }
 
             self.toasts
-                .show("The connection was changed. The next run uses its new settings.");
+                .show("The next run opens a new connection with the current settings.");
         } else if let Some(session) = tab.session {
             tab.session_state = SessionState::Opening { since: Instant::now() };
             self.worker.send(Command::Reconnect { session });

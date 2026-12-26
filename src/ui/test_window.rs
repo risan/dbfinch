@@ -149,6 +149,31 @@ impl Window {
         self.frame(Vec::new(), NONE);
     }
 
+    /// Turns the wheel up over a place, and lets the bar come to rest.
+    pub fn wheel(&mut self, pos: Pos2, up: f32) {
+        self.frame(
+            vec![
+                Event::PointerMoved(pos),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, up),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: NONE,
+                },
+            ],
+            NONE,
+        );
+        self.rest();
+    }
+
+    /// Lets scrolling come to rest.
+    pub fn rest(&mut self) {
+        for _ in 0..60 {
+            self.frame(Vec::new(), NONE);
+        }
+    }
+
     pub fn click_at(&mut self, pos: Pos2) {
         self.click_with(egui::PointerButton::Primary, pos);
     }
