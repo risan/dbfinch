@@ -600,7 +600,10 @@ pub fn show(
                     .as_ref()
                     .filter(|(name, _)| *name == meta.name)
                     .map(|(_, d)| *d);
-                let pointed = response.hover_pos().is_some_and(|pos| cell.contains(pos));
+                // Not `hover_pos` of the grid: as the button is let go, only the
+                // arrow counts as hovered, and it would be gone before its click.
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                let pointed = response.contains_pointer() && pointer.is_some_and(|pos| cell.contains(pos));
 
                 if (order.is_some() || pointed) && button.left() > numbers.right() {
                     let sort = ui
@@ -1440,6 +1443,33 @@ mod tests {
         window.app.close_other_tabs(other);
         assert_eq!((window.app.tabs.len(), change(&window)), (2, Some("Zoë!")));
         assert!(window.app.dialogs.is_empty(), "it stays without a question");
+    }
+
+    #[test]
+    fn a_click_on_the_arrow_of_a_column_sorts() {
+        use egui_phosphor::regular as icon;
+        let sorted = |window: &Window| window.app.tabs[0].view.sort.clone();
+        let click_arrow = |window: &mut Window| {
+            let name = window.place("name");
+            window.frame(vec![egui::Event::PointerMoved(name.center())], NONE);
+            window.frame(Vec::new(), NONE);
+            let glyphs = [icon::ARROWS_DOWN_UP, icon::ARROW_UP, icon::ARROW_DOWN];
+            let mut arrows = window.texts.iter();
+            let arrow = arrows.find(|(text, at)| {
+                glyphs.contains(&text.as_str()) && at.left() > name.left() && at.y_range().intersects(name.y_range())
+            });
+            let place = arrow.expect("no arrow").1.center();
+            window.click_at(place);
+        };
+        let mut window = users(Vec::new());
+        click_arrow(&mut window);
+        assert_eq!(sorted(&window), Some(("name".into(), false)));
+        assert!(window.app.tabs[0].editor.text.contains("ORDER BY"));
+
+        // With an open cell its text comes first.
+        let mut window = typing();
+        click_arrow(&mut window);
+        assert_eq!((sorted(&window), change(&window)), (None, Some("Zoë!")));
     }
 
     #[test]
