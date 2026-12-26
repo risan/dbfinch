@@ -1937,18 +1937,47 @@ fn save_csv(app: &mut App, tab: u64, result: usize) {
 }
 
 fn messages(ui: &mut Ui, palette: &Palette, messages: &[String]) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.add_space(8.0);
+    let spacing = ui.spacing().item_spacing.y;
+    let line = ui.fonts_mut(|f| f.row_height(&theme::mono()));
+    // Never less than a message takes, so that none is left out.
+    let height = |message: &String| (message.split('\n').count() as f32 * line).ceil() + spacing;
 
-        for message in messages {
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.add(
-                    egui::Label::new(RichText::new(message).font(theme::mono()).color(palette.text)).selectable(true),
+    // A long script can have a message for each of its statements, so only those
+    // in view are drawn.
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, view| {
+            ui.spacing_mut().interact_size.y = line;
+            let top = ui.min_rect().top();
+            let mut y = 8.0;
+
+            for (index, message) in messages.iter().enumerate() {
+                let from = y;
+                y += height(message);
+
+                if y < view.top() || from > view.bottom() {
+                    continue;
+                }
+
+                let area = egui::Rect::from_min_size(
+                    egui::pos2(ui.max_rect().left(), top + from),
+                    egui::vec2(ui.available_width(), y - from - spacing),
                 );
-            });
-        }
-    });
+                let place = egui::UiBuilder::new().id_salt(index).max_rect(area);
+                ui.scope_builder(place.layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(message).font(theme::mono()).color(palette.text))
+                            .selectable(true),
+                    );
+                });
+            }
+
+            ui.expand_to_include_rect(egui::Rect::from_min_size(
+                egui::pos2(ui.max_rect().left(), top),
+                egui::vec2(1.0, y),
+            ));
+        });
 }
 
 fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
@@ -2055,6 +2084,37 @@ fn value_panel(ui: &mut Ui, app: &mut App, index: usize) {
 mod tests {
     use super::*;
     use crate::ui::test_window::{CTRL, Window};
+
+    #[test]
+    fn only_the_messages_in_view_are_drawn() {
+        let mut window = Window::new("SELECT 1");
+        let mut list = vec!["one\ntwo\n\nfour".to_owned(), String::new(), "é after".into()];
+        list.extend((0..20_000).map(|n| format!("message {n}")));
+        window.app.active_tab_mut().unwrap().messages = list;
+        window.rest();
+        let shown = |window: &Window| {
+            window
+                .texts
+                .iter()
+                .filter(|(text, _)| text.starts_with("message "))
+                .count()
+        };
+        assert!((3..100).contains(&shown(&window)), "{}", shown(&window));
+
+        // In order, and none over another.
+        let places = ["one\ntwo\n\nfour", "é after", "message 0", "message 1"].map(|text| window.place(text));
+        assert!(
+            places.windows(2).all(|pair| pair[0].bottom() <= pair[1].top() + 1.0),
+            "{places:?}"
+        );
+
+        let area = window.place("message 1").center();
+        window.wheel(area, -10_000_000.0);
+        assert!(window.shows("message 19999") && !window.shows("message 0"));
+        assert!((3..100).contains(&shown(&window)));
+        window.wheel(area, 10_000_000.0);
+        assert!(window.shows("message 0"));
+    }
 
     #[test]
     fn the_active_tab_and_the_buttons_stay_in_sight() {

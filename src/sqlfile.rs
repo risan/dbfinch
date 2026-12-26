@@ -11,8 +11,8 @@ use windows::Win32::Globalization::{GetACP, MB_ERR_INVALID_CHARS, MultiByteToWid
 
 use crate::csv_file::{self, Disk, OtherName, RealDisk, Writer};
 
-/// Typing gets slow in a larger text.
-pub const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Typing gets slow in a larger text: at this size, a key takes about 0.2 s.
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 const UTF8_MARK: &[u8] = b"\xEF\xBB\xBF";
 const UTF16_LE_MARK: &[u8] = b"\xFF\xFE";
@@ -616,7 +616,7 @@ mod tests {
         fs::write(&path, vec![b'a'; MAX_BYTES as usize * 3 / 2]).unwrap();
         assert_eq!(
             read(&path).unwrap_err(),
-            "It has 3.0 MB, and DBFinch opens files up to 2 MB."
+            "It has 12.0 MB, and DBFinch opens files up to 8 MB."
         );
         assert_eq!(read(&folder).unwrap_err(), "It is not a file.");
         assert!(read(&folder.join("none.sql")).is_err());
