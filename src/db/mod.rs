@@ -87,6 +87,15 @@ impl DbError {
         self.message == CANCELLED && !self.lost
     }
 
+    /// Changes were sent to be saved, but not even an error came back.
+    pub fn maybe_saved(cause: &str) -> Self {
+        Self::lost(format!("{MAYBE_SAVED}\n{cause}"))
+    }
+
+    pub fn is_maybe_saved(&self) -> bool {
+        self.lost && self.message.starts_with(MAYBE_SAVED)
+    }
+
     pub fn with_line_offset(mut self, first_line: u32) -> Self {
         if let Some(line) = self.line {
             let moved = line + first_line - 1;
@@ -120,6 +129,7 @@ impl std::fmt::Display for DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 const CANCELLED: &str = "Cancelled.";
+const MAYBE_SAVED: &str = "The server did not say whether it saved your changes.";
 const NO_COLUMNS: &str = "The query returned no columns, so there is nothing to save.";
 pub const OPEN_TRANSACTION: &str = "Commit or roll back the open transaction first.";
 const NO_PLAN: &str = "The server did not answer with a plan.";
@@ -137,6 +147,9 @@ fn own_savepoint() -> String {
     format!("dbfinch_{}", crate::config::new_id())
 }
 
+/// The server undoes them itself once the connection is gone.
+const EDITS_NOT_UNDONE: &str = "The connection was closed, because it could not undo your changes";
+
 /// Why a plan cost the connection, with what had gone wrong before.
 fn not_undone<T>(reason: &str, error: &DbError, outcome: &DbResult<T>) -> DbError {
     let mut text = format!("{reason}: {}", error.message);
@@ -150,7 +163,7 @@ fn not_undone<T>(reason: &str, error: &DbError, outcome: &DbResult<T>) -> DbErro
     DbError::lost(text)
 }
 
-/// Waits for a short command around an export or a plan. A cancel does not cut it off at
+/// Waits for a short command around an export, a plan or edits. A cancel does not cut it off at
 /// once, because the session would be lost with it.
 async fn settle<T>(work: impl Future<Output = DbResult<T>>, cancel: &CancellationToken) -> DbResult<T> {
     const AFTER_CANCEL: Duration = Duration::from_secs(5);
@@ -164,6 +177,18 @@ async fn settle<T>(work: impl Future<Output = DbResult<T>>, cancel: &Cancellatio
         done = work => done,
         () = give_up => Err(DbError::lost("The server did not answer, so the connection was closed.")),
     }
+}
+
+/// Saves a set of edits. A cancel comes too late for that, so it only ends the
+/// wait for a server that does not answer. Then the edits may be saved.
+async fn save_edits(commit: impl Future<Output = DbResult<()>>, cancel: &CancellationToken) -> DbResult<()> {
+    settle(commit, cancel).await.map_err(|error| {
+        if error.lost {
+            DbError::maybe_saved(&error.message)
+        } else {
+            error
+        }
+    })
 }
 
 /// Streamed results of one run.
@@ -620,12 +645,16 @@ impl DbClient {
     }
 
     /// Runs statements in one transaction; returns rows affected per statement.
-    /// Rolls back everything when one fails.
-    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+    /// Rolls back everything when one fails, or on a cancel.
+    pub async fn apply(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
+        if cancel.is_cancelled() {
+            return Err(DbError::cancelled());
+        }
+
         match self {
-            DbClient::SqlServer(c) => c.apply(statements).await,
-            DbClient::Postgres(c) => c.apply(statements).await,
-            DbClient::MySql(c) => c.apply(statements).await,
+            DbClient::SqlServer(c) => c.apply(statements, cancel).await,
+            DbClient::Postgres(c) => c.apply(statements, cancel).await,
+            DbClient::MySql(c) => c.apply(statements, cancel).await,
         }
     }
 

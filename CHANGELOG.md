@@ -2,8 +2,13 @@
 
 ## 0.4.1 (not released yet)
 
+**New**
+
+- Stop **Apply** with **Cancel** or **Esc**, for example while another session has locked the table. None of the changes are saved then, and they stay in the grid.
+
 **Fixed**
 
+- When the connection breaks at the moment your changes are being saved, DBFinch says that they may be saved. It used to say that nothing was changed, so applying them again could add rows twice.
 - Changing or deleting a connection asks before it loses edits that you have not applied. Making it read-only used to drop them without a word, and other changes left them on the screen but impossible to apply.
 - A new name, color, environment or recovery hint for a connection no longer closes what you have open on it.
 - When one question opens over another window, such as the connection form, the two no longer flicker.

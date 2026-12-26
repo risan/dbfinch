@@ -231,6 +231,7 @@ pub enum Event {
         session: SessionId,
         run_id: u64,
         result: Result<Vec<u64>, DbError>,
+        in_transaction: bool,
     },
     Value {
         session: SessionId,
@@ -350,6 +351,7 @@ enum SessionCommand {
     Apply {
         run_id: u64,
         statements: Vec<ParamStatement>,
+        token: CancellationToken,
     },
     FetchValue {
         request_id: u64,
@@ -500,7 +502,17 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, outbox: Outbox) {
                 session,
                 run_id,
                 statements,
-            } => forward(&sessions, session, SessionCommand::Apply { run_id, statements }),
+            } => {
+                if let Some(handle) = sessions.get_mut(&session) {
+                    let token = handle.closed.child_token();
+                    handle.latest_run = Some(token.clone());
+                    let _ = handle.commands.send(SessionCommand::Apply {
+                        run_id,
+                        statements,
+                        token,
+                    });
+                }
+            }
             Command::FetchValue {
                 session,
                 request_id,
@@ -817,10 +829,16 @@ async fn session_task(
                     .await;
                 outbox.send(Event::Script { request_id, result });
             }
-            SessionCommand::Apply { run_id, statements } => {
-                let result = session.with_client(async |c| c.apply(&statements).await).await;
+            SessionCommand::Apply {
+                run_id,
+                statements,
+                token,
+            } => {
+                let result = session.with_client(async |c| c.apply(&statements, &token).await).await;
 
-                if let Some(client) = session.client.as_ref() {
+                if let Some(client) = session.client.as_mut() {
+                    // The answer says it, so the next run must not.
+                    client.take_lost_transaction();
                     session.in_transaction = client.in_transaction();
                 }
 
@@ -828,6 +846,7 @@ async fn session_task(
                     session: id,
                     run_id,
                     result,
+                    in_transaction: session.in_transaction,
                 });
             }
             SessionCommand::FetchValue { request_id, statement } => {
@@ -864,6 +883,7 @@ fn refuse_waiting(id: SessionId, mut commands: mpsc::UnboundedReceiver<SessionCo
                 session: id,
                 run_id,
                 result,
+                in_transaction: false,
             });
         }
     }
@@ -1094,6 +1114,7 @@ mod tests {
             let apply = SessionCommand::Apply {
                 run_id: 7,
                 statements: Vec::new(),
+                token: CancellationToken::new(),
             };
             assert!(commands.send(apply).is_ok());
             let closed = CancellationToken::new();

@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 use super::script::{self, CatalogRow, PostgresTable};
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT, OPEN_TRANSACTION,
-    ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, TxVerb, check_one_row,
-    connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, not_undone, own_savepoint,
-    settle, statement_label, transaction_verb,
+    EDITS_NOT_UNDONE, ExecEvent, ExecOptions, ForeignKey, IndexInfo, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT,
+    OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail,
+    TxVerb, check_one_row, connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control,
+    not_undone, own_savepoint, save_edits, settle, statement_label, transaction_verb,
 };
 use crate::config::{Engine, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -1104,39 +1104,57 @@ impl Conn {
         .await
     }
 
-    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+    pub async fn apply(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
-        let (open, undo, close) = if own_transaction {
-            ("BEGIN", "ROLLBACK", "COMMIT")
+        let (open, undo) = if own_transaction {
+            ("BEGIN", "ROLLBACK")
         } else {
             (
                 "SAVEPOINT jbdb_apply",
                 "ROLLBACK TO SAVEPOINT jbdb_apply; RELEASE SAVEPOINT jbdb_apply",
-                "RELEASE SAVEPOINT jbdb_apply",
             )
         };
 
-        self.simple(open).await?;
+        settle(self.simple(open), cancel).await?;
+        let mut outcome = self.apply_all(statements, cancel).await;
+
+        if outcome.is_ok() {
+            let saved = if own_transaction {
+                save_edits(self.simple("COMMIT"), cancel).await
+            } else {
+                settle(self.simple("RELEASE SAVEPOINT jbdb_apply"), cancel).await
+            };
+
+            if let Err(error) = saved {
+                outcome = Err(error);
+            }
+        }
+
+        if outcome.as_ref().is_err_and(|e| !e.lost)
+            && let Err(error) = settle(self.simple(undo), cancel).await
+        {
+            return Err(not_undone(EDITS_NOT_UNDONE, &error, &outcome));
+        }
+
+        outcome
+    }
+
+    async fn apply_all(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
         let mut counts = Vec::with_capacity(statements.len());
 
         for (index, statement) in statements.iter().enumerate() {
             let params: Vec<&(dyn ToSql + Sync)> = statement.params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            let outcome = match self.client.execute(statement.sql.as_str(), &params).await {
-                Ok(count) => check_one_row(index, statement, count).map(|()| count),
-                Err(error) => Err(to_error(error, Some(&statement.sql))),
-            };
-
-            match outcome {
-                Ok(count) => counts.push(count),
-                Err(error) => {
-                    let _ = self.simple(undo).await;
-                    return Err(error);
-                }
-            }
+            let text = &statement.sql;
+            // In two steps, because a cancel that comes between them stops nothing on the server.
+            let prepared = self.answer(self.client.prepare(text), text, cancel).await?;
+            let count = self
+                .answer(self.client.execute(&prepared, &params), text, cancel)
+                .await?;
+            check_one_row(index, statement, count)?;
+            counts.push(count);
         }
 
-        self.simple(close).await?;
         Ok(counts)
     }
 

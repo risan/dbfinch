@@ -383,7 +383,13 @@ impl App {
                 .active_tab()
                 .is_some_and(|t| t.editor.completion_open() || t.grid.is_editing());
 
-        if escape && !other_use && !self.escape_find(ctx) && self.active_tab().is_some_and(|t| t.is_running()) {
+        if escape
+            && !other_use
+            && !self.escape_find(ctx)
+            && self
+                .active_tab()
+                .is_some_and(|t| t.is_running() || self.is_applying(t.id))
+        {
             self.cancel_active();
         }
     }
@@ -1212,14 +1218,21 @@ fn toolbar(ui: &mut Ui, app: &mut App, index: usize) {
 
     ui.horizontal_centered(|ui| {
         let running = app.tabs[index].is_running();
+        let applying = app.is_applying(tab_id);
 
-        if running {
+        if running || applying {
             let cancel = egui::Button::new(RichText::new(format!("{}  Cancel", icon::STOP)).color(Color32::WHITE))
                 .fill(palette.env_color(EnvTag::Prod))
                 .corner_radius(CornerRadius::same(theme::RADIUS))
                 .min_size(Vec2::new(0.0, 26.0));
 
-            if ui.add(cancel).on_hover_text("Stop the query (Esc)").clicked() {
+            let tooltip = if applying {
+                "Stop, and save none of the changes (Esc)"
+            } else {
+                "Stop the query (Esc)"
+            };
+
+            if ui.add(cancel).on_hover_text(tooltip).clicked() {
                 app.cancel_active();
             }
 

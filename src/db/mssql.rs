@@ -22,10 +22,10 @@ use super::mssql_messages::MessageCapture;
 use super::script::{self, CatalogRow, SqlServerTable};
 use super::{
     APPLICATION_NAME, BUDGET_SPENT, Budget, Collector, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
-    ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, ONE_RESULT,
-    OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail,
-    check_one_row, connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control, not_undone,
-    settle, statement_label,
+    EDITS_NOT_UNDONE, ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE,
+    ONE_RESULT, OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE,
+    TableDetail, check_one_row, connection_number, is_unreachable_tcp_error, left_out, mentions_transaction_control,
+    not_undone, save_edits, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -1232,41 +1232,80 @@ impl Conn {
             .map_err(to_error)
     }
 
-    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+    pub async fn apply(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
+        let number = self.number;
 
         if own_transaction {
-            self.client.begin_transaction().await.map_err(to_error)?;
+            let begin = async { self.client.begin_transaction().await.map_err(to_error) };
+            settle(begin, cancel).await?;
         } else {
-            self.simple("SAVE TRANSACTION jbdb_apply").await?;
+            settle(self.simple("SAVE TRANSACTION jbdb_apply"), cancel).await?;
         }
 
-        let mut counts = Vec::with_capacity(statements.len());
+        let mut outcome = self.apply_all(statements, cancel).await;
 
-        for (index, statement) in statements.iter().enumerate() {
-            let outcome = match self.apply_one(statement).await {
-                Ok(count) => check_one_row(index, statement, count).map(|()| count),
-                Err(error) => Err(error),
-            };
+        if outcome.is_ok() && own_transaction {
+            let commit = async { self.client.commit_transaction().await.map_err(to_error) };
 
-            match outcome {
-                Ok(count) => counts.push(count),
-                Err(error) => {
-                    if own_transaction {
-                        let _ = self.client.rollback_transaction().await;
-                    } else {
-                        let _ = self.simple("ROLLBACK TRANSACTION jbdb_apply").await;
-                        self.sync_transaction_state().await;
-                    }
-
-                    return Err(error);
-                }
+            if let Err(error) = save_edits(commit, cancel).await {
+                outcome = Err(error);
             }
         }
 
-        if own_transaction {
-            self.client.commit_transaction().await.map_err(to_error)?;
+        // A new connection has nothing to undo.
+        if outcome.is_ok() || self.number != number || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        // With XACT_ABORT on, or after a ROLLBACK in a trigger, there is no
+        // transaction left, so only the server knows whether this worked.
+        let undo = async {
+            if own_transaction {
+                let _ = self.client.rollback_transaction().await;
+            } else {
+                let _ = self.simple("ROLLBACK TRANSACTION jbdb_apply").await;
+            }
+
+            self.session_state().await
+        };
+
+        match settle(undo, cancel).await {
+            Ok((open, _)) if own_transaction && open => {
+                let error = DbError::new("a transaction is still open");
+                Err(not_undone(EDITS_NOT_UNDONE, &error, &outcome))
+            }
+            Ok((open, _)) => {
+                self.in_transaction = open;
+                outcome
+            }
+            Err(error) => Err(not_undone(EDITS_NOT_UNDONE, &error, &outcome)),
+        }
+    }
+
+    async fn apply_all(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
+        let mut counts = Vec::with_capacity(statements.len());
+
+        for (index, statement) in statements.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(DbError::cancelled());
+            }
+
+            let answer = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                answer = self.apply_one(statement) => Some(answer),
+            };
+
+            let Some(answer) = answer else {
+                self.stop_running(self.in_transaction).await?;
+                return Err(DbError::cancelled());
+            };
+
+            let count = answer?;
+            check_one_row(index, statement, count)?;
+            counts.push(count);
         }
 
         Ok(counts)

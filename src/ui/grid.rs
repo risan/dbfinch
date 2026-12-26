@@ -1614,6 +1614,7 @@ mod tests {
             session,
             run_id,
             result: failed,
+            in_transaction: false,
         });
         window.wait();
         assert_eq!(change(&window), Some("Zoë!"));

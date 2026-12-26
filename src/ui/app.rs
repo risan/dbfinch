@@ -140,6 +140,7 @@ pub struct ResultSource {
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
 pub(super) const APPLYING: &str = "Wait until your changes are applied.";
+pub(super) const APPLY_STOPPED: &str = "Stopped. Nothing was saved, and your changes are still here.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
 /// A new session can lead to another server, which may have a row with the same key.
 pub(super) const OLD_ROWS: &str =
@@ -2214,7 +2215,7 @@ impl App {
             if std::mem::take(&mut tab.close_after_export) {
                 self.close_tab(index, Answered::Nothing);
             }
-        } else if tab.is_running()
+        } else if (tab.is_running() || self.apply_runs.values().any(|id| *id == tab.id))
             && let Some(session) = tab.session
         {
             self.worker.send(Command::Cancel { session });
@@ -2703,10 +2704,23 @@ impl App {
                 }
             }
             Event::Script { request_id, result } => self.on_script(request_id, result),
-            Event::Applied { run_id, result, .. } => {
+            Event::Applied {
+                run_id,
+                result,
+                in_transaction,
+                ..
+            } => {
                 let Some(tab_id) = self.apply_runs.remove(&run_id) else {
                     return;
                 };
+
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && std::mem::replace(&mut tab.in_transaction, in_transaction)
+                    && !in_transaction
+                {
+                    tab.messages
+                        .push("The server rolled back the open transaction too.".into());
+                }
 
                 match result {
                     Ok(counts) => {
@@ -2733,6 +2747,15 @@ impl App {
                             if reads && !sql.is_empty() && !tab.is_running() {
                                 self.start_run(tab_id, sql, first_line);
                             }
+                        }
+                    }
+                    Err(error) if error.is_cancelled() => self.toasts.show(APPLY_STOPPED),
+                    Err(error) if error.is_maybe_saved() => {
+                        if let Some(index) = self.tab_index(tab_id) {
+                            self.tabs[index].fail(DbError::new(format!(
+                                "{}\nLook at the table in a new tab before you apply them again.",
+                                error.message
+                            )));
                         }
                     }
                     Err(error) => {

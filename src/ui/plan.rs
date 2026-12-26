@@ -778,7 +778,7 @@ mod tests {
     use super::*;
     use crate::db::ServerInfo;
     use crate::plan;
-    use crate::ui::app::{SessionState, Tab};
+    use crate::ui::app::{APPLY_STOPPED, SessionState, Tab};
     use crate::ui::test_window::{CTRL, NONE, Window};
     use crate::worker::{Command, Event, SessionId};
 
@@ -1000,6 +1000,7 @@ mod tests {
             session,
             run_id: 900,
             result,
+            in_transaction: false,
         });
         window.wait();
     }
@@ -1014,6 +1015,49 @@ mod tests {
         assert_eq!(window.active().pending_edits(), 0);
         assert!(window.active().is_running(), "the rows are read again");
         assert!(!window.active().is_planning());
+    }
+
+    #[test]
+    fn changes_can_be_stopped_while_they_are_applied() {
+        for by_key in [true, false] {
+            let mut window = applying();
+            window.active().in_transaction = true;
+            window.wait();
+            while window.commands.try_recv().is_ok() {}
+
+            if by_key {
+                window.press(NONE, Key::Escape);
+            } else {
+                window.click_at(window.place("  Cancel").center());
+            }
+
+            let session = window.active().session.unwrap();
+            let stopped = std::iter::from_fn(|| window.commands.try_recv().ok())
+                .any(|command| matches!(command, Command::Cancel { session: s } if s == session));
+            assert!(stopped, "by key: {by_key}");
+
+            // They stay, and can be applied again.
+            applied(&mut window, Err(DbError::cancelled()));
+            assert_eq!(window.active().pending_edits(), 1);
+            assert!(window.active().error.is_none());
+            assert_eq!(window.app.toasts.last(), Some(APPLY_STOPPED));
+            assert!(window.shows("Apply (1)"));
+            assert!(!window.active().in_transaction, "the server ended it");
+            assert_eq!(
+                window.active().messages.last().unwrap(),
+                "The server rolled back the open transaction too."
+            );
+        }
+    }
+
+    #[test]
+    fn changes_that_may_be_saved_are_not_called_undone() {
+        let mut window = applying();
+        applied(&mut window, Err(DbError::maybe_saved("Connection lost.")));
+        let message = window.active().error.clone().unwrap().message;
+        assert!(message.contains("did not say whether") && message.contains("Look at the table"));
+        assert!(!message.contains("Nothing was changed"));
+        assert_eq!(window.active().pending_edits(), 1);
     }
 
     #[test]

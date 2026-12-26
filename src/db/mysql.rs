@@ -11,10 +11,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult, ExecEvent,
-    ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE, OPEN_TRANSACTION, ObjectKind,
-    ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail, check_one_row, comment_line,
-    connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint, settle, statement_label,
+    APPLICATION_NAME, Budget, CONNECT_TIMEOUT, ColumnInfo, ConnectRequest, DbError, DbObject, DbResult,
+    EDITS_NOT_UNDONE, ExecEvent, ExecOptions, ForeignKey, IndexInfo, MAY_NOT_READ, NO_COLUMNS, NO_PLAN, OBJECT_GONE,
+    OPEN_TRANSACTION, ObjectKind, ParamStatement, Routine, RoutineKind, ScriptOf, Sink, TABLE_GONE, TableDetail,
+    check_one_row, comment_line, connection_number, is_unreachable_tcp_error, left_out, not_undone, own_savepoint,
+    save_edits, settle, statement_label,
 };
 use crate::config::{Engine, RDS_BUNDLE_PEM, TlsMode};
 use crate::csv_file::{Cell, CsvOut};
@@ -1043,45 +1044,77 @@ impl Conn {
         }
     }
 
-    pub async fn apply(&mut self, statements: &[ParamStatement]) -> DbResult<Vec<u64>> {
+    pub async fn apply(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
         // Inside the user's transaction, a savepoint undoes just this set.
         let own_transaction = !self.in_transaction;
-        let (open, undo, close): (&str, &[&str], &str) = if own_transaction {
-            ("START TRANSACTION", &["ROLLBACK"], "COMMIT")
+        let number = self.number;
+        let (open, undo): (&str, &[&str]) = if own_transaction {
+            ("START TRANSACTION", &["ROLLBACK"])
         } else {
             (
                 "SAVEPOINT jbdb_apply",
                 &["ROLLBACK TO SAVEPOINT jbdb_apply", "RELEASE SAVEPOINT jbdb_apply"],
-                "RELEASE SAVEPOINT jbdb_apply",
             )
         };
 
-        self.simple(open).await?;
-        let mut counts = Vec::with_capacity(statements.len());
+        settle(self.simple(open), cancel).await?;
+        let mut outcome = self.apply_all(statements, cancel).await;
 
-        for (index, statement) in statements.iter().enumerate() {
-            let conn = self.conn()?;
-            let outcome = match conn.exec_drop(statement.sql.as_str(), params(statement)).await {
-                Ok(()) => {
-                    let count = conn.affected_rows();
-                    check_one_row(index, statement, count).map(|()| count)
-                }
-                Err(error) => Err(to_error(error)),
+        if outcome.is_ok() {
+            let saved = if own_transaction {
+                save_edits(self.simple("COMMIT"), cancel).await
+            } else {
+                settle(self.simple("RELEASE SAVEPOINT jbdb_apply"), cancel).await
             };
 
-            match outcome {
-                Ok(count) => counts.push(count),
-                Err(error) => {
-                    for sql in undo {
-                        let _ = self.simple(sql).await;
-                    }
-
-                    return Err(error);
-                }
+            if let Err(error) = saved {
+                outcome = Err(error);
             }
         }
 
-        self.simple(close).await?;
+        // A new connection has nothing to undo.
+        if outcome.is_ok() || self.number != number || self.conn.is_none() || outcome.as_ref().is_err_and(|e| e.lost) {
+            return outcome;
+        }
+
+        for sql in undo {
+            if let Err(error) = settle(self.simple(sql), cancel).await {
+                // A deadlock ends the whole transaction, and its savepoints with it.
+                if !own_transaction && !error.lost {
+                    break;
+                }
+
+                return Err(not_undone(EDITS_NOT_UNDONE, &error, &outcome));
+            }
+        }
+
+        outcome
+    }
+
+    async fn apply_all(&mut self, statements: &[ParamStatement], cancel: &CancellationToken) -> DbResult<Vec<u64>> {
+        let mut counts = Vec::with_capacity(statements.len());
+
+        for (index, statement) in statements.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(DbError::cancelled());
+            }
+
+            let mut stopper = self.stopper()?;
+            let conn = self.conn()?;
+            let done = stopper
+                .wait_for(conn.exec_drop(statement.sql.as_str(), params(statement)), cancel)
+                .await;
+            let end = match done {
+                None => End::OutOfStep,
+                Some(_) if stopper.kill.is_some() => End::Stopped,
+                Some(Ok(())) => End::Finished(Ok(conn.affected_rows())),
+                Some(Err(error)) => End::Finished(Err(to_error(error))),
+            };
+            let count = self.finish(end, stopper).await?;
+            check_one_row(index, statement, count)?;
+            counts.push(count);
+        }
+
         Ok(counts)
     }
 
