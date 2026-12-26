@@ -1456,6 +1456,44 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
     client.close().await;
 }
 
+/// The guard reads each of these as one SELECT, so nobody was asked.
+async fn mysql_modes_that_hide_a_write(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    run(&mut client, "CREATE TABLE jbdb_hidden (id int)").await;
+    let options = ExecOptions {
+        check_modes: true,
+        ..Default::default()
+    };
+    let single = "SELECT 'a\\'; INSERT INTO jbdb_hidden VALUES (1) #'";
+    let double = "SELECT \"a\\\"; INSERT INTO jbdb_hidden VALUES (1) #\" FROM (SELECT 1 AS `a\\`) t";
+    let accented = "SELECT 'é'";
+
+    for (setting, sql, refused) in [
+        ("sql_mode = 'NO_BACKSLASH_ESCAPES'", single, true),
+        ("sql_mode = 'ANSI_QUOTES'", double, true),
+        ("sql_mode = 'ANSI_QUOTES'", single, false),
+        ("sql_mode = 'NO_BACKSLASH_ESCAPES'", "SELECT 'a'", false),
+        ("sql_mode = DEFAULT", single, false),
+        ("character_set_client = latin1", accented, true),
+        ("character_set_client = utf8mb4", accented, false),
+    ] {
+        run(&mut client, &format!("SET SESSION {setting}")).await;
+        let analysis = dbfinch::guard::analyze_writes(Engine::MySql, sql);
+        assert!(!analysis.writes && analysis.dangers.is_empty(), "{sql}");
+        let (_, outcome) = run_with(&mut client, sql, options, &CancellationToken::new()).await;
+
+        match outcome {
+            Err(error) if refused => assert!(error.is_unsure(), "{setting}: {}", error.message),
+            outcome => assert!(!refused && outcome.is_ok(), "{setting}: {outcome:?}"),
+        }
+
+        let count = scalar(&mut client, "SELECT COUNT(*) FROM jbdb_hidden").await;
+        assert_eq!(count.as_deref(), Some("0"), "{setting}");
+    }
+
+    run(&mut client, "DROP TABLE jbdb_hidden").await;
+}
+
 async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
     let mut client = connect(request).await;
     // The test container logs binary changes; allow a function that writes.
@@ -1480,6 +1518,8 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
             error.message
         );
     }
+
+    mysql_modes_that_hide_a_write(request).await;
 
     // A backslash is a letter then, so the text ends before the COMMIT.
     run(&mut client, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'").await;

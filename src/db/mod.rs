@@ -87,6 +87,15 @@ impl DbError {
         self.message == CANCELLED && !self.lost
     }
 
+    /// Nothing ran, because it could be a write that nobody was asked about.
+    pub fn unsure(reason: &str) -> Self {
+        Self::new(format!("{UNSURE}, because it has {reason}"))
+    }
+
+    pub fn is_unsure(&self) -> bool {
+        self.message.starts_with(UNSURE)
+    }
+
     /// Changes were sent to be saved, but not even an error came back.
     pub fn maybe_saved(cause: &str) -> Self {
         Self::lost(format!("{MAYBE_SAVED}\n{cause}"))
@@ -129,6 +138,7 @@ impl std::fmt::Display for DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 const CANCELLED: &str = "Cancelled.";
+const UNSURE: &str = "DBFinch cannot tell whether this only reads";
 const MAYBE_SAVED: &str = "The server did not say whether it saved your changes.";
 const NO_COLUMNS: &str = "The query returned no columns, so there is nothing to save.";
 pub const OPEN_TRANSACTION: &str = "Commit or roll back the open transaction first.";
@@ -209,6 +219,9 @@ pub struct ExecOptions {
     pub byte_budget: usize,
     /// Run inside a server-side read-only transaction (PostgreSQL, MySQL).
     pub read_only: bool,
+    /// Nobody was asked about this text, because it seemed to only read. Refuse it
+    /// if the session makes the server read it in another way (MySQL).
+    pub check_modes: bool,
 }
 
 impl Default for ExecOptions {
@@ -217,6 +230,7 @@ impl Default for ExecOptions {
             row_cap: crate::config::DEFAULT_ROW_CAP,
             byte_budget: crate::result::BYTE_BUDGET,
             read_only: false,
+            check_modes: false,
         }
     }
 }

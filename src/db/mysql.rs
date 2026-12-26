@@ -232,6 +232,10 @@ impl Conn {
             super::check_starts(crate::config::Engine::MySql, sql)?;
             self.check_modes("Running this on a read-only connection", sql, cancel)
                 .await?;
+        } else if options.check_modes
+            && let Some(reason) = self.odd_modes(sql, cancel).await?
+        {
+            return Err(DbError::unsure(&reason));
         }
 
         // Read-only connections: the server refuses writes inside this
@@ -577,6 +581,14 @@ impl Conn {
     /// Refuses `sql` if settings of the session make the server read it in another
     /// way than the guard did.
     async fn check_modes(&mut self, what: &str, sql: &str, cancel: &CancellationToken) -> DbResult<()> {
+        match self.odd_modes(sql, cancel).await? {
+            Some(reason) => Err(DbError::new(format!("{what} is not possible with {reason}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// What in `sql` the server reads in another way than the guard did, and why.
+    async fn odd_modes(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Option<String>> {
         // In these modes a text can end before the place where the guard saw its
         // end, and what follows can be a call or a write.
         if sql.contains('\\') {
@@ -586,9 +598,7 @@ impl Conn {
             let changes = |m: &&str| mode.contains(m) && (*m != "ANSI_QUOTES" || sql.contains('"'));
 
             if let Some(mode) = ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"].into_iter().find(changes) {
-                return Err(DbError::new(format!(
-                    "{what} is not possible with a backslash in the statement while sql_mode has {mode}."
-                )));
+                return Ok(Some(format!("a backslash while sql_mode has {mode}.")));
             }
         }
 
@@ -599,14 +609,13 @@ impl Conn {
             let charset = charset.unwrap_or_default();
 
             if !charset.starts_with("utf8") {
-                return Err(DbError::new(format!(
-                    "{what} is not possible with letters outside ASCII while character_set_client is {charset}. \
-                     DBFinch sends UTF-8."
+                return Ok(Some(format!(
+                    "letters outside ASCII while character_set_client is {charset}. DBFinch sends UTF-8."
                 )));
             }
         }
 
-        Ok(())
+        Ok(None)
     }
 
     pub async fn explain(&mut self, sql: &str, cancel: &CancellationToken) -> DbResult<Plan> {
