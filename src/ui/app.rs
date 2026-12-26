@@ -130,7 +130,7 @@ pub struct ResultSource {
     connection: Option<u64>,
     /// A table tab names its table, so any connection of its session will do.
     table: bool,
-    /// After `USE`, a name can mean a table of another database.
+    /// The name can mean another table: see `guard::may_move_names`.
     moved: bool,
     note: Option<&'static str>,
     /// Why this query cannot be saved to a file.
@@ -197,7 +197,7 @@ pub struct Tab {
     /// A session that was busy when its connection was edited. It still has
     /// the old settings, so it is not used again once it is free.
     old_session: Option<SessionId>,
-    /// A session in which this tab may have run `USE`.
+    /// A session in which this tab may have run `USE` or something like it.
     moved_session: Option<SessionId>,
     /// The `.sql` file of a query tab.
     pub file: Option<TabFile>,
@@ -268,7 +268,7 @@ impl Tab {
         self.source.as_ref().and_then(|s| s.refused.as_deref()) == Some(CHANGED)
     }
 
-    /// `USE` may have led it, or the rows it shows, to another database.
+    /// It, or the rows it shows, may be from another table of the same name.
     fn has_moved(&self) -> bool {
         (self.moved_session.is_some() && self.moved_session == self.session)
             || self.source.as_ref().is_some_and(|source| source.moved)
@@ -2103,8 +2103,7 @@ impl App {
         tab.last_sql.clone_from(&sql);
         tab.run_limit = (!sql.is_empty() && sql == tab.view_sql).then_some(tab.view.limit);
 
-        // One statement that only reads can use the word, not the command.
-        if sqltext::has_word(&sql, "use") && engine.is_none_or(|engine| guard::check_export(engine, &sql).is_err()) {
+        if engine.is_none_or(|engine| guard::may_move_names(engine, &sql)) {
             tab.moved_session = Some(session);
         }
 
@@ -2280,10 +2279,13 @@ impl App {
             return;
         }
 
-        // Edits name the table without its database, and a new connection
-        // starts in the first one again.
+        // Edits name the table without its database, and after a new connection
+        // the name means the first one again.
         if tab.source.as_ref().is_some_and(|source| source.moved) {
-            tab.edit_note = Some("Read-only: this tab ran USE. Open the table again to edit".into());
+            tab.edit_note = Some(
+                "Read-only: this may be another table after USE or a temporary table. Open the table again to edit"
+                    .into(),
+            );
             return;
         }
 
@@ -3685,6 +3687,7 @@ pub(super) mod tests {
     fn a_table_tab_that_ran_use_is_not_editable() {
         let temp = TestDir::new();
         let (mut app, _commands) = app_with_table(&temp);
+        app.connections[0].engine = Engine::SqlServer;
         let own = app.active_tab().unwrap().view_sql.clone();
         let run = |app: &mut App, sql: &str| {
             app.run_sql(sql.into(), 1, false);
@@ -3700,7 +3703,7 @@ pub(super) mod tests {
         run(&mut app, &own);
         assert!(!editable(&app));
         let tab = app.active_tab().unwrap();
-        assert!(tab.edit_note.as_deref().unwrap().contains("ran USE"));
+        assert!(tab.edit_note.as_deref().unwrap().contains("after USE"));
         // The columns of the table can arrive later.
         app.prepare_table_edit(app.active);
         assert!(!editable(&app));

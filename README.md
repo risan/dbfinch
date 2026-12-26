@@ -73,7 +73,7 @@ When a new version is out, a button appears at the top of the window. Press it t
 - **Recovery hint**, also under **Advanced**, is a note to yourself, such as how to start a tunnel. DBFinch shows it when the server can't be reached.
 - **Plans** are estimates, and work only while no transaction is open. They work for statements that read or change rows, one at a time, or one batch on SQL Server. SQL Server asks for the `SHOWPLAN` permission, and MySQL needs version 8.0.18. PostgreSQL may call some functions of a statement while it plans, but only read-only. MySQL may run stored functions, so there DBFinch only plans statements that call MySQL's own functions; it does not see a call inside a view. There are no plans for MariaDB.
 - **MySQL procedures and functions** contain `;`, so **Ctrl+Enter** runs only a part of one. Run its script with **Ctrl+Shift+Enter**.
-- **After `USE`** in the tab of a table, its rows are read-only. Open the table again to edit it.
+- **After `USE`**, or a temporary table on MySQL, the rows in the tab of a table are read-only. Open the table again to edit it.
 - **Manual** mode gives you **Commit** and **Rollback** buttons. If a SQL Server query can't be confirmed as stopped, DBFinch may drop the connection, which rolls back the open transaction.
 
 <details>

@@ -282,12 +282,8 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
         .map_err(|e| format!("DBFinch could not read this statement, so it was not sent ({e})."))?;
 
     // PostgreSQL gets a prepared statement, whatever it reads.
-    if engine != Engine::Postgres
-        && let Some(text) = tokens.windows(2).find_map(|pair| glued(&pair[0], &pair[1]))
-    {
-        return Err(format!(
-            "Put a space after the number in {text}. It can be read in two ways."
-        ));
+    if engine != Engine::Postgres {
+        check_readable(engine, &tokens)?;
     }
 
     let all = tokens;
@@ -295,25 +291,6 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
         .iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect();
-
-    // T-SQL has no X'…': it is a column with an alias, and `\\` ends nothing.
-    let hidden = |token: &&Token| match token {
-        Token::HexStringLiteral(text) => !text.chars().all(|c| c.is_ascii_hexdigit() || c == '_'),
-        _ => false,
-    };
-
-    if engine == Engine::SqlServer && tokens.iter().any(hidden) {
-        return Err("DBFinch could not read a text after x, so the statement was not sent.".into());
-    }
-
-    // No name starts with a digit there: `$1.5eSET` ends with a SET too.
-    let odd = |token: &&Token| bare_word(token).filter(|word| word.starts_with(|c: char| c.is_ascii_digit()));
-
-    if engine == Engine::SqlServer
-        && let Some(word) = tokens.iter().find_map(odd)
-    {
-        return Err(format!("DBFinch could not read {word}, so the statement was not sent."));
-    }
 
     let first = tokens
         .iter()
@@ -361,6 +338,65 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
             }
         }
     }
+}
+
+/// Refuses text that the server can split in another way than the tokenizer:
+/// a statement can hide there. `SELECT $1DELETE FROM t` deletes all rows.
+fn check_readable(engine: Engine, tokens: &[Token]) -> Result<(), String> {
+    if let Some(text) = tokens.windows(2).find_map(|pair| glued(&pair[0], &pair[1])) {
+        return Err(format!(
+            "Put a space after the number in {text}. It can be read in two ways."
+        ));
+    }
+
+    if engine != Engine::SqlServer {
+        return Ok(());
+    }
+
+    for token in tokens {
+        // T-SQL has no X'…': it is a column with an alias, and `\\` ends nothing.
+        if let Token::HexStringLiteral(text) = token
+            && !text.chars().all(|c| c.is_ascii_hexdigit() || c == '_')
+        {
+            return Err("DBFinch could not read a text after x, so the statement was not sent.".into());
+        }
+
+        // No name starts with a digit there: `$1.5eSET` ends with a SET too.
+        if let Some(word) = bare_word(token).filter(|word| word.starts_with(|c: char| c.is_ascii_digit())) {
+            return Err(format!("DBFinch could not read {word}, so the statement was not sent."));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether a name can mean another table after this text: `USE` changes the
+/// database, and a temporary table of MySQL hides the real one. Both end with
+/// the connection. PostgreSQL has neither for a name with its schema.
+pub fn may_move_names(engine: Engine, sql: &str) -> bool {
+    let words: &[&str] = match engine {
+        Engine::Postgres => return false,
+        Engine::SqlServer => &["use"],
+        Engine::MySql => &["use", "temporary"],
+    };
+
+    // One statement that only reads can have the word, such as `USE INDEX`.
+    if !words.iter().any(|word| sqltext::has_word(sql, word)) || check_export(engine, sql).is_ok() {
+        return false;
+    }
+
+    // In a string or a comment it does nothing, if both are sure to be one.
+    let unclear = sql.contains('\\') || sql.contains("/*!") || sql.contains("/*M!");
+    let Ok(tokens) = Tokenizer::new(dialect(engine).as_ref(), sql).tokenize() else {
+        return true;
+    };
+
+    unclear
+        || check_readable(engine, &tokens).is_err()
+        || tokens
+            .iter()
+            .filter_map(bare_word)
+            .any(|found| words.iter().any(|word| found.eq_ignore_ascii_case(word)))
 }
 
 /// A number and a word without a space between them. SQL Server reads
@@ -832,6 +868,11 @@ fn check_denied_words(engine: Engine, sql: &str) -> Result<(), String> {
         .tokenize()
         .map_err(|e| format!("Read-only connection: the statement could not be checked ({e})."))?;
 
+    // The others take a second statement only after a `;`.
+    if engine == Engine::SqlServer {
+        check_readable(engine, &tokens).map_err(|reason| format!("Read-only connection: {reason}"))?;
+    }
+
     // (upper-case word, quoted); other tokens are empty so "NEXT VALUE" must be adjacent.
     let words: Vec<(String, bool)> = tokens
         .iter()
@@ -984,6 +1025,59 @@ mod tests {
 
         assert!(check_export(Engine::SqlServer, "SELECT 1\nGO\nSELECT 2").is_err());
         assert!(check_export(Engine::SqlServer, "SELECT 1 SELECT 2").is_err());
+    }
+
+    #[test]
+    fn a_statement_cannot_hide_behind_a_number() {
+        for number in ["$1", "$1.5", "1e", "1.5e", "$1.5e", "1", "1.", "$1e"] {
+            for rest in ["DELETE FROM t", "TRUNCATE TABLE t", "SHUTDOWN", "USE other"] {
+                let sql = format!("SELECT {number}{rest}");
+                assert!(!allowed(Engine::SqlServer, &sql), "{sql}");
+                assert!(check_export(Engine::SqlServer, &sql).is_err(), "{sql}");
+                assert!(analyze_writes(Engine::SqlServer, &sql).writes, "{sql}");
+            }
+
+            assert!(may_move_names(Engine::SqlServer, &format!("SELECT {number}USE other")));
+        }
+
+        for sql in [
+            "SELECT $1, $1.5, $1 AS a, 1e5, 1.5e-3, 0x1F, a1e, [1e] FROM t",
+            "SELECT TOP 10 * FROM t WHERE price > $5.00",
+            "SELECT $IDENTITY, $ROWGUID FROM t",
+        ] {
+            assert_eq!(check_read_only(Engine::SqlServer, sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_what_can_move_a_name() {
+        for sql in [
+            "USE other",
+            "SELECT 1; use other",
+            "/*!USE other*/",
+            "UPDATE t SET a = 'x\\'; USE other -- '",
+            "CREATE TEMPORARY TABLE users AS SELECT 1",
+        ] {
+            assert!(may_move_names(Engine::MySql, sql), "{sql}");
+        }
+
+        assert!(may_move_names(Engine::SqlServer, "SELECT 1 USE other"));
+        assert!(may_move_names(Engine::SqlServer, "SELECT 'not closed USE other"));
+
+        for engine in ALL {
+            for sql in [
+                "UPDATE users SET name = 'do not use' WHERE id = 1",
+                "-- use with care\nDELETE FROM users WHERE id = 1",
+                "UPDATE users SET a = 1",
+            ] {
+                assert!(!may_move_names(engine, sql), "{engine:?} {sql}");
+            }
+        }
+
+        assert!(!may_move_names(
+            Engine::MySql,
+            "SELECT * FROM users USE INDEX (a) WHERE id = 1"
+        ));
     }
 
     #[test]
