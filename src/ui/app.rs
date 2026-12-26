@@ -132,7 +132,7 @@ pub struct ResultSource {
     table: bool,
     note: Option<&'static str>,
     /// Why this query cannot be saved to a file.
-    refused: Option<String>,
+    pub(super) refused: Option<String>,
 }
 
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
@@ -1692,6 +1692,13 @@ impl App {
                 self.worker.send(Command::Close { session: old });
             }
 
+            // A plan or an export keeps the rows, which are from the old server.
+            if tab.old_session.take().is_some()
+                && let Some(source) = &mut tab.source
+            {
+                source.refused = Some(CHANGED.into());
+            }
+
             tab.session_state = SessionState::Opening { since: Instant::now() };
             tab.error = None;
             tab.running = Some(Running {
@@ -2184,29 +2191,36 @@ impl App {
     }
 
     pub fn reconnect_tab(&mut self, tab_id: u64) {
-        if let Some(index) = self.tab_index(tab_id) {
-            let tab = &mut self.tabs[index];
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        // It would connect with the old settings. The next run opens a new one.
+        let edited = tab.session.is_none() || tab.session == tab.old_session;
 
-            if let Some(session) = tab.session {
-                // It would connect with the old settings. The next run opens a new one.
-                if tab.old_session == Some(session) {
-                    tab.session = None;
-                    tab.session_state = SessionState::Closed;
-                    tab.in_transaction = false;
-                    tab.error = None;
-                    self.worker.send(Command::Close { session });
-                    self.toasts
-                        .show("The connection was changed. The next run uses its new settings.");
-                    return;
-                }
+        if edited && tab.is_running() {
+            self.toasts.show("Wait until the query has finished");
+            return;
+        }
 
-                tab.session_state = SessionState::Opening { since: Instant::now() };
-                tab.error = None;
-                // It says that the connection is lost, and offers this.
-                tab.plan
-                    .take_if(|plan| plan.result.as_ref().is_err_and(|error| error.lost));
-                self.worker.send(Command::Reconnect { session });
+        tab.error = None;
+        // It says that the connection is lost, and offers this.
+        tab.plan
+            .take_if(|plan| plan.result.as_ref().is_err_and(|error| error.lost));
+
+        if edited {
+            tab.session_state = SessionState::Closed;
+            tab.in_transaction = false;
+
+            if let Some(session) = tab.session.take() {
+                self.worker.send(Command::Close { session });
             }
+
+            self.toasts
+                .show("The connection was changed. The next run uses its new settings.");
+        } else if let Some(session) = tab.session {
+            tab.session_state = SessionState::Opening { since: Instant::now() };
+            self.worker.send(Command::Reconnect { session });
         }
     }
 

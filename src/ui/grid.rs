@@ -1647,6 +1647,30 @@ mod tests {
         finished(&mut window, false, false);
         assert_eq!(run(&mut window), new_host);
 
+        // Rows read in that transaction are not changed on the new server.
+        let mut window = typing();
+        window.press(NONE, Key::Enter);
+        let tab = &mut window.app.tabs[0];
+        let old = tab.session.unwrap();
+        tab.in_transaction = true;
+        edit(&mut window);
+        // As another run in the transaction leaves it.
+        let tab = &mut window.app.tabs[0];
+        tab.source.as_mut().unwrap().refused = None;
+        tab.edit = Some(users(Vec::new()).app.tabs[0].edit.take().unwrap());
+        tab.in_transaction = false;
+        let table = &tab.results[0].table;
+        tab.edit.as_mut().unwrap().set(table, 0, 1, Some("new".into()));
+        window.wait();
+        window.click_at(window.place("  Plan").center());
+        assert_ne!(window.app.tabs[0].session, Some(old));
+        assert!(window.app.tabs[0].connection_changed());
+        window.app.tabs[0].running = None;
+        window.app.tabs[0].pending = None;
+        window.wait();
+        window.click_at(window.place("Apply (1)").center());
+        assert_eq!(window.app.toasts.last(), Some(crate::ui::app::OLD_ROWS));
+
         // Reconnect does not go back to the old server.
         let mut window = users(Vec::new());
         run(&mut window);
@@ -1655,6 +1679,46 @@ mod tests {
         let tab = window.app.tabs[0].id;
         window.app.reconnect_tab(tab);
         assert!(matches!(window.commands.try_recv(), Ok(Command::Close { .. })));
+        assert_eq!(run(&mut window), new_host);
+
+        // It waits for what still runs there.
+        let mut window = users(Vec::new());
+        run(&mut window);
+        edit(&mut window);
+        let (tab, session) = (window.app.tabs[0].id, window.app.tabs[0].session);
+        while window.commands.try_recv().is_ok() {}
+        window.app.reconnect_tab(tab);
+        assert!(window.app.tabs[0].session == session && window.app.tabs[0].is_running());
+        assert!(window.commands.try_recv().is_err());
+
+        // The button goes away, also when the edit came after the error.
+        let mut window = users(Vec::new());
+        run(&mut window);
+        finished(&mut window, false, true);
+        edit(&mut window);
+        window.wait();
+        assert!(window.shows("Reconnect"));
+        window.click_at(window.place("Reconnect").center());
+        assert!(!window.shows("Reconnect"));
+        assert_eq!(run(&mut window), new_host);
+
+        // So does the one of a plan.
+        let mut window = users(Vec::new());
+        window.click_at(window.place("  Plan").center());
+        edit(&mut window);
+        let tab = &window.app.tabs[0];
+        window.app.handle_event(Event::Explained {
+            session: tab.session.unwrap(),
+            run_id: tab.running.as_ref().unwrap().run_id,
+            result: Err(crate::db::DbError::lost("gone")),
+            elapsed: std::time::Duration::ZERO,
+            in_transaction: false,
+            new_connection: false,
+            transaction_lost: false,
+        });
+        window.wait();
+        window.click_at(window.place("Reconnect").center());
+        assert!(!window.shows("Reconnect") && window.app.tabs[0].plan.is_none());
         assert_eq!(run(&mut window), new_host);
     }
 
