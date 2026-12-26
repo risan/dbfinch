@@ -9,7 +9,7 @@ use sqlparser::ast::{SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::config::Engine;
 use crate::sqltext;
@@ -281,6 +281,8 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
         .tokenize()
         .map_err(|e| format!("DBFinch could not read this statement, so it was not sent ({e})."))?;
 
+    check_ends(engine, batch, &tokens)?;
+
     // PostgreSQL gets a prepared statement, whatever it reads.
     if engine != Engine::Postgres {
         check_readable(engine, &tokens)?;
@@ -340,6 +342,54 @@ pub fn check_plan(engine: Engine, sql: &str, read_only: bool) -> Result<(), Stri
     }
 }
 
+const LONE: &str = "DBFinch could not read a name with # or @, so the statement was not sent.";
+
+/// Refuses a name or a `--` comment that ends somewhere else for the server than
+/// for the tokenizer: the end of the statement can hide in it. For the comment,
+/// the tokenizer knows only a line feed.
+fn check_ends(engine: Engine, sql: &str, tokens: &[Token]) -> Result<(), String> {
+    // After # and @ it takes the next character, whatever that is.
+    let lone = |token: &Token| match token {
+        Token::Word(word) => {
+            word.quote_style.is_none()
+                && word
+                    .value
+                    .contains(|c: char| !c.is_alphanumeric() && !"_@#$".contains(c))
+        }
+        _ => false,
+    };
+
+    if tokens.iter().any(lone) {
+        return Err(LONE.into());
+    }
+
+    if engine == Engine::MySql {
+        // After these characters, only one of them takes `--` for a comment.
+        let unclear = |c: char| !matches!(c, ' ' | '\t' | '\r' | '\n') && (c.is_whitespace() || c.is_control());
+
+        if sql.split("--").skip(1).any(|rest| rest.starts_with(unclear)) {
+            return Err("Put a normal space after --. What is there now can be read in two ways.".into());
+        }
+
+        return Ok(());
+    }
+
+    let hides = |token: &Token| match token {
+        Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => {
+            comment.trim_end_matches(['\r', '\n']).contains('\r')
+        }
+        _ => false,
+    };
+
+    if tokens.iter().any(hides) {
+        return Err(
+            "A comment has an old line end (CR) in it, and what follows would run. Start a new line there.".into(),
+        );
+    }
+
+    Ok(())
+}
+
 /// Refuses text that the server can split in another way than the tokenizer:
 /// a statement can hide there. `SELECT $1DELETE FROM t` deletes all rows.
 fn check_readable(engine: Engine, tokens: &[Token]) -> Result<(), String> {
@@ -354,6 +404,22 @@ fn check_readable(engine: Engine, tokens: &[Token]) -> Result<(), String> {
     }
 
     for token in tokens {
+        // A lone # is a name there, and the tokenizer can take it for a part of
+        // an operator.
+        if matches!(
+            token,
+            Token::Sharp
+                | Token::HashMinus
+                | Token::HashArrow
+                | Token::HashLongArrow
+                | Token::AtSign
+                | Token::AtAt
+                | Token::AtArrow
+                | Token::AtQuestion
+        ) {
+            return Err(LONE.into());
+        }
+
         // T-SQL has no X'…': it is a column with an alias, and `\\` ends nothing.
         if let Token::HexStringLiteral(text) = token
             && !text.chars().all(|c| c.is_ascii_hexdigit() || c == '_')
@@ -377,7 +443,8 @@ pub fn may_move_names(engine: Engine, sql: &str) -> bool {
     let words: &[&str] = match engine {
         Engine::Postgres => return false,
         Engine::SqlServer => &["use"],
-        Engine::MySql => &["use", "temporary"],
+        // PREPARE can take the statement from a string.
+        Engine::MySql => &["use", "temporary", "prepare"],
     };
 
     // One statement that only reads can have the word, such as `USE INDEX`.
@@ -392,6 +459,7 @@ pub fn may_move_names(engine: Engine, sql: &str) -> bool {
     };
 
     unclear
+        || check_ends(engine, sql, &tokens).is_err()
         || check_readable(engine, &tokens).is_err()
         || tokens
             .iter()
@@ -402,7 +470,16 @@ pub fn may_move_names(engine: Engine, sql: &str) -> bool {
 /// A number and a word without a space between them. SQL Server reads
 /// `1eSET` as `1e SET` and `$1SET` as `$1 SET`, and the tokenizer does not.
 fn glued(token: &Token, next: &Token) -> Option<String> {
-    const COLUMNS: &[&str] = &["$ACTION", "$IDENTITY", "$ROWGUID", "$PARTITION"];
+    const COLUMNS: &[&str] = &[
+        "$ACTION",
+        "$IDENTITY",
+        "$ROWGUID",
+        "$PARTITION",
+        "$NODE_ID",
+        "$EDGE_ID",
+        "$FROM_ID",
+        "$TO_ID",
+    ];
 
     match (token, next) {
         (Token::Number(number, _), Token::Word(word)) if word.quote_style.is_none() => {
@@ -491,14 +568,6 @@ fn check_plan_mysql(sql: &str, tokens: &[&Token]) -> Result<(), String> {
     // The server runs what is inside these comments; the parser may not see it.
     if sql.contains("/*!") || sql.contains("/*M!") {
         return Err("A plan is not possible with executable comments (/*! … */).".into());
-    }
-
-    // After these characters, only one of the parser and the server takes `--` for
-    // a comment.
-    let unclear = |c: char| !matches!(c, ' ' | '\t' | '\r' | '\n') && (c.is_whitespace() || c.is_control());
-
-    if sql.split("--").skip(1).any(|rest| rest.starts_with(unclear)) {
-        return Err("Put a normal space after --. What is there now can be read in two ways.".into());
     }
 
     for (index, token) in tokens.iter().enumerate() {
@@ -868,9 +937,12 @@ fn check_denied_words(engine: Engine, sql: &str) -> Result<(), String> {
         .tokenize()
         .map_err(|e| format!("Read-only connection: the statement could not be checked ({e})."))?;
 
+    let unread = |reason| format!("Read-only connection: {reason}");
+    check_ends(engine, sql, &tokens).map_err(unread)?;
+
     // The others take a second statement only after a `;`.
     if engine == Engine::SqlServer {
-        check_readable(engine, &tokens).map_err(|reason| format!("Read-only connection: {reason}"))?;
+        check_readable(engine, &tokens).map_err(unread)?;
     }
 
     // (upper-case word, quoted); other tokens are empty so "NEXT VALUE" must be adjacent.
@@ -1040,7 +1112,42 @@ mod tests {
             assert!(may_move_names(Engine::SqlServer, &format!("SELECT {number}USE other")));
         }
 
+        // SQL Server 2022 deletes the rows with each of these.
         for sql in [
+            "SELECT 1 #;DELETE FROM t",
+            "SELECT 1 #\tDELETE FROM t",
+            "SELECT 1 #\nDELETE FROM t",
+            "SELECT 1 # DELETE FROM t",
+            "SELECT 1 AS #\nDELETE FROM t",
+            "SELECT 1 #--/*\nDELETE FROM t --*/ 2",
+            "SELECT 1 ##\tDELETE FROM t",
+            "SELECT 1 a#\tDELETE FROM t",
+            "SELECT $\tDELETE FROM t",
+            "SELECT 1 -- a\rDELETE FROM t",
+            "SELECT 1 /* /* */ */ DELETE FROM t",
+            "SELECT 'a\\' DELETE FROM t --'",
+            "SELECT \"a\\\" FROM (SELECT 1 [a\\]) x DELETE FROM t --\"",
+            "SELECT 1 [a]]b] DELETE FROM t",
+        ] {
+            assert!(!allowed(Engine::SqlServer, sql), "{sql}");
+            assert!(analyze_writes(Engine::SqlServer, sql).writes, "{sql}");
+        }
+
+        assert!(!allowed(Engine::Postgres, "SELECT 1 -- a\r; DELETE FROM t"));
+        assert!(!allowed(Engine::MySql, "SELECT 1 --\u{a0}; DELETE FROM t"));
+        assert!(!allowed(Engine::MySql, "SELECT @;DELETE FROM t"));
+        assert!(allowed(
+            Engine::MySql,
+            "SELECT @a, @@version, @@session.sql_mode, a$b FROM `x y`"
+        ));
+
+        for engine in ALL {
+            assert!(allowed(engine, "-- one\r\nSELECT 1 -- two\r\n, 2 -- three\r\n"));
+        }
+
+        for sql in [
+            "SELECT $node_id, name FROM Person",
+            "SELECT * FROM #t JOIN ##g ON a# = @@SPID",
             "SELECT $1, $1.5, $1 AS a, 1e5, 1.5e-3, 0x1F, a1e, [1e] FROM t",
             "SELECT TOP 10 * FROM t WHERE price > $5.00",
             "SELECT $IDENTITY, $ROWGUID FROM t",

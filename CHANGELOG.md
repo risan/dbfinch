@@ -24,7 +24,7 @@
 
 **Fixed: running SQL**
 
-- SQL Server: a statement glued to a number can no longer pass as a read. `SELECT $1DELETE FROM users` is two statements for the server, and it ran on a read-only connection.
+- A write can no longer pass as a read in text that the server splits in another way than DBFinch did, such as `SELECT $1DELETE FROM users` or a lone `#` on SQL Server. It ran on a read-only connection there, and without a question on one tagged Prod.
 - SQL Server: stopping a query, or reaching the row limit, keeps your temp tables and your open transaction, unless `XACT_ABORT` is on. It is also much faster when the query returns many rows.
 - SQL Server: `money` and `smallmoney` values are exact and show four decimals, such as `12.3400`. Large amounts used to be rounded.
 - SQL Server: **Ctrl+Enter** on `CREATE PROCEDURE`, `FUNCTION` or `TRIGGER` runs all of it, up to the next `GO`. It used to stop at the first `;`, which could save half a procedure over the whole one. The first statement after a `GO` no longer runs the end of the batch before it too.
