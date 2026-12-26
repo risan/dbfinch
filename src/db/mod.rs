@@ -647,6 +647,9 @@ impl DbClient {
     }
 }
 
+pub(crate) const READ_ONLY_TRANSACTION: &str =
+    "Transaction commands cannot run on a read-only connection, so nothing was run.";
+
 /// Words after which the server's transaction state may differ from ours:
 /// the engine then asks the server. Over-matching only costs a round trip.
 pub(crate) fn mentions_transaction_control(engine: Engine, sql: &str) -> bool {

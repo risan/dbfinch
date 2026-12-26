@@ -299,6 +299,12 @@ impl Conn {
         mut sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
+        // The guard refuses these before. One that hides from it would end the
+        // read-only transaction, and what follows could write.
+        if options.read_only && mentions_transaction_control(Engine::Postgres, sql) {
+            return Err(DbError::new(super::READ_ONLY_TRANSACTION));
+        }
+
         // Read-only connections: every batch runs in its own read-only
         // transaction, so the server refuses writes hidden in functions. This
         // works per transaction, so it also holds behind PgBouncer.

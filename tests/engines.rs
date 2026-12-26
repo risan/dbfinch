@@ -1186,6 +1186,22 @@ async fn postgres_read_only(request: &dbfinch::db::ConnectRequest) {
         );
     }
 
+    // Nor can a COMMIT end the transaction that refuses them.
+    for sql in [
+        "COMMIT; DELETE FROM jbdb_scratch.people",
+        "SELECT 1; ROLLBACK; DELETE FROM jbdb_scratch.people",
+        "SELECT 1 >--'\n0; COMMIT; DELETE FROM jbdb_scratch.people --'",
+    ] {
+        let (rows, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("refused");
+        assert!(
+            error.message.contains("read-only connection"),
+            "{sql}: {}",
+            error.message
+        );
+        assert!(rows.results.is_empty());
+    }
+
     // A capped read does not break the statements after it.
     let capped = ExecOptions {
         row_cap: 10,
@@ -1248,6 +1264,19 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
         let error = outcome.expect_err("server refuses");
         assert!(
             error.message.contains("READ ONLY transaction"),
+            "{sql}: {}",
+            error.message
+        );
+    }
+
+    for sql in [
+        "COMMIT; DELETE FROM people",
+        "SELECT @#'\n; COMMIT; DELETE FROM people #'",
+    ] {
+        let (_, outcome) = run_with(&mut client, sql, read_only, &CancellationToken::new()).await;
+        let error = outcome.expect_err("refused");
+        assert!(
+            error.message.contains("read-only connection"),
             "{sql}: {}",
             error.message
         );

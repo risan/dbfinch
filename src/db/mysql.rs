@@ -227,6 +227,12 @@ impl Conn {
         mut sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> DbResult<()> {
+        // The guard refuses these before. One that hides from it would end the
+        // read-only transaction, and what follows could write.
+        if options.read_only && super::mentions_transaction_control(crate::config::Engine::MySql, sql) {
+            return Err(DbError::new(super::READ_ONLY_TRANSACTION));
+        }
+
         // Read-only connections: the server refuses writes inside this
         // transaction, also ones hidden in functions.
         if options.read_only {
