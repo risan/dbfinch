@@ -1780,7 +1780,7 @@ mod tests {
                 .app
                 .toasts
                 .last()
-                .is_some_and(|text| text.contains("connection was changed"))
+                .is_some_and(|text| text.contains("opens a new connection"))
         );
         assert_eq!(run(&mut window), new_host);
 
