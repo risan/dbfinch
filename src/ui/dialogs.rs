@@ -9,7 +9,7 @@ use crate::config::ThemeChoice;
 use crate::update::{self, State as UpdateState};
 use crate::worker::TxAction;
 
-use super::app::{Answered, App};
+use super::app::{APPLYING, Answered, App};
 use super::connections::{self, ConnectionForm, FormResult};
 use super::widgets;
 use crate::theme;
@@ -19,6 +19,10 @@ pub enum Dialog {
     DeleteConnection {
         id: String,
         name: String,
+    },
+    /// Saving the connection form under this question loses changes to rows.
+    SaveLosesEdits {
+        id: String,
     },
     CloseTab {
         tab: u64,
@@ -161,6 +165,7 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let Some(mut dialog) = app.dialogs.pop() else {
         return;
     };
+    let below = app.dialogs.len();
 
     let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(
         egui::Frame::popup(&ctx.global_style())
@@ -204,8 +209,9 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     }
 
     if keep {
-        // Dialogs pushed during this frame stack on top of this one.
-        let pushed = std::mem::take(&mut app.dialogs);
+        // Dialogs pushed during this frame stack on top of this one, and those
+        // that were under it stay there.
+        let pushed = app.dialogs.split_off(below.min(app.dialogs.len()));
         app.dialogs.push(dialog);
         app.dialogs.extend(pushed);
     }
@@ -261,6 +267,12 @@ fn three_answers(ui: &mut Ui, palette: &theme::Palette, first: &str, second: &st
     .inner
 }
 
+fn connection_saved(app: &mut App, id: &str) {
+    if app.current.as_deref() == Some(id) || app.current.is_none() {
+        app.select_connection(id);
+    }
+}
+
 fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
     let palette = app.palette;
 
@@ -269,20 +281,54 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             FormResult::Open => Outcome::Keep,
             FormResult::Cancel => Outcome::Close,
             FormResult::Saved(id) => {
-                if app.current.as_deref() == Some(id.as_str()) || app.current.is_none() {
-                    app.select_connection(&id);
-                }
-
+                connection_saved(app, &id);
                 Outcome::Close
             }
         },
+        Dialog::SaveLosesEdits { id } => {
+            ui.set_width(420.0);
+            title(ui, "Discard your changes?");
+            ui.label(format!("Edited but not applied: {}", app.tabs_with_edits(id)));
+            ui.label("Saving these settings opens a new connection, and the changes are lost. To keep them, cancel and apply them first.");
+
+            match answer(ui, &palette, "Discard and save", true) {
+                Some(true) => {
+                    // The form is right under this question.
+                    if let Some(Dialog::Connection(mut form)) = app.dialogs.pop() {
+                        if let FormResult::Saved(id) = connections::save(app, &mut form, true) {
+                            if let Some(test) = form.test_id {
+                                app.tests.remove(&test);
+                            }
+
+                            connection_saved(app, &id);
+                        } else {
+                            app.dialogs.push(Dialog::Connection(form));
+                        }
+                    }
+                }
+                Some(false) => {}
+                None => return Outcome::Keep,
+            }
+
+            Outcome::Close
+        }
         Dialog::DeleteConnection { id, name } => {
             ui.set_width(420.0);
             title(ui, "Delete connection?");
             ui.label(format!(
                 "\"{name}\" and its saved password will be removed. Its query history stays on disk."
             ));
+            let edited = app.tabs_with_edits(id);
+
+            if !edited.is_empty() {
+                ui.label(format!("Edited but not applied, will be lost: {edited}"));
+            }
+
             match answer(ui, &palette, "Delete", true) {
+                Some(true) if app.is_applying_for(id) => {
+                    app.toasts.show(APPLYING);
+                    return Outcome::Keep;
+                }
                 Some(true) => connections::delete_connection(app, id),
                 Some(false) => {}
                 None => return Outcome::Keep,

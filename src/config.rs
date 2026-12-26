@@ -121,6 +121,22 @@ pub struct Connection {
     pub enabled: bool,
 }
 
+impl Connection {
+    /// Whether a session opened with the other settings is as good as a new one:
+    /// only what the app shows, asks or watches differs.
+    pub fn same_session(&self, other: &Self) -> bool {
+        let other = Self {
+            name: self.name.clone(),
+            env: self.env,
+            color: self.color,
+            probe_port: self.probe_port,
+            probe_hint: self.probe_hint.clone(),
+            ..other.clone()
+        };
+        *self == other
+    }
+}
+
 impl Default for Connection {
     fn default() -> Self {
         Self {

@@ -139,7 +139,7 @@ pub struct ResultSource {
 
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
-const APPLYING: &str = "Wait until your changes are applied.";
+pub(super) const APPLYING: &str = "Wait until your changes are applied.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
 /// A new session can lead to another server, which may have a row with the same key.
 pub(super) const OLD_ROWS: &str =
@@ -880,6 +880,37 @@ impl App {
         }
     }
 
+    /// The tabs of a connection with changes that are not applied yet, such as
+    /// "users (2), orders (1)". Empty when there are none.
+    pub fn tabs_with_edits(&mut self, id: &str) -> String {
+        let mut titles = Vec::new();
+
+        for tab in self.tabs.iter_mut().filter(|t| t.connection == id) {
+            tab.finish_cell();
+
+            if tab.pending_edits() > 0 {
+                titles.push(format!("{} ({})", tab.title, tab.pending_edits()));
+            }
+        }
+
+        titles.join(", ")
+    }
+
+    pub fn discard_edits_of(&mut self, id: &str) {
+        for tab in self.tabs.iter_mut().filter(|t| t.connection == id) {
+            tab.finish_cell();
+
+            if let Some(edit) = &mut tab.edit {
+                edit.clear();
+            }
+        }
+    }
+
+    /// Whether the server is still working on changes from a tab of this connection.
+    pub fn is_applying_for(&self, id: &str) -> bool {
+        self.tabs.iter().any(|t| t.connection == id && self.is_applying(t.id))
+    }
+
     /// Closes every session of a connection that is not busy, so the next use
     /// opens one with its new settings. Called after an edit or a delete.
     pub fn forget_sessions(&mut self, id: &str) {
@@ -899,6 +930,7 @@ impl App {
             }
         });
 
+        let deleted = self.connection(id).is_none();
         let read_only = self.connection(id).is_none_or(|c| c.read_only);
 
         for tab in self.tabs.iter_mut().filter(|t| t.connection == id) {
@@ -913,7 +945,12 @@ impl App {
                 tab.tx_mode = TxMode::Auto;
 
                 if tab.edit.take().is_some() {
-                    tab.edit_note = Some("Read-only connection".into());
+                    let note = if deleted {
+                        "The connection was deleted"
+                    } else {
+                        "Read-only connection"
+                    };
+                    tab.edit_note = Some(note.into());
                 }
             }
 
