@@ -978,10 +978,14 @@ fn tab_bar(ui: &mut Ui, app: &mut App) {
     let mut save = None;
     let mut open = false;
 
-    // Only when another tab becomes the active one: the wheel can move the bar away.
+    // Only when another tab becomes the active one, or it no longer fits: the
+    // wheel can move the bar away.
     let shown = egui::Id::unique("tab shown in the bar");
-    let active = app.active_tab().map(|tab| tab.id);
-    let moved = ui.data(|data| data.get_temp(shown)) != Some(active);
+    let room = ui.available_width() as u32;
+    let active = app
+        .active_tab()
+        .map(|tab| (tab.id, tab.title.clone(), tab.has_unsaved_file(), room));
+    let moved = ui.data(|data| data.get_temp(shown)).as_ref() != Some(&active);
     ui.data_mut(|data| data.insert_temp(shown, active));
 
     ui.horizontal_centered(|ui| {
@@ -2050,7 +2054,7 @@ mod tests {
         window.rest();
         let in_sight = |window: &Window, title: &str| {
             let (tab, plus) = (window.place(title), window.place(icon::PLUS));
-            assert!(plus.right() < 900.0, "{plus:?}");
+            assert!(plus.right() < window.size.x, "{plus:?}");
             tab.left() > 0.0 && tab.right() < plus.left()
         };
         let last = window.app.active_tab().unwrap().title.clone();
@@ -2063,6 +2067,17 @@ mod tests {
         window.press(CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
         window.rest();
         assert_eq!(window.app.active_tab().unwrap().title, last);
+        assert!(in_sight(&window, &last));
+
+        // A longer name, and a smaller window.
+        let long = "a much longer name for the same tab";
+        let index = window.app.active;
+        window.app.tabs[index].title = long.into();
+        window.rest();
+        assert!(in_sight(&window, long));
+        window.app.tabs[index].title.clone_from(&last);
+        window.size.x = 700.0;
+        window.rest();
         assert!(in_sight(&window, &last));
 
         // The wheel moves the bar, and the bar stays there.

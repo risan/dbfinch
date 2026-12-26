@@ -27,6 +27,7 @@
 - While changes are being applied, or a table waits for its connection, its rows cannot be edited. What you typed then used to be lost.
 - A cell of a new row that you open and leave alone keeps the default of its column. It used to become `NULL`.
 - A click on the arrow in a column header sorts by that column. It used to do nothing until the column was already sorted.
+- Dragging the border of a column changes its width at once. It mostly did nothing unless you held the button still first. Selecting cells with the mouse starts at the cell you pressed.
 - With many tabs open, the tab bar shows the tab you are on, and its two buttons stay in sight. The mouse wheel moves the bar.
 - Windows Credential Manager can lose a change without an error, for example a deleted password. DBFinch now checks each change, tries again, and tells you if that did not work.
 - Closing DBFinch from the taskbar while it is minimized asks about unsaved edits and open transactions, as it does when the window is open. It used to close at once.
