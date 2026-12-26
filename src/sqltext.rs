@@ -32,6 +32,12 @@ pub fn split_statements(engine: Engine, sql: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Surely more than one statement, in a text that takes long to parse.
+pub fn is_long_script(engine: Engine, sql: &str) -> bool {
+    // More than two, because the last one can be only a comment.
+    sql.len() > 100_000 && split_statements(engine, sql).len() > 2
+}
+
 /// The statement under `cursor` (a byte offset). When the cursor sits just
 /// after a `;` or in blank space, the statement before it is used.
 pub fn statement_at(engine: Engine, sql: &str, cursor: usize) -> Option<Range<usize>> {
