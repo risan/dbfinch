@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use dbfinch::config::Engine;
-use dbfinch::db::{DbClient, ExecOptions, ObjectKind};
+use dbfinch::db::{DbClient, ExecEvent, ExecOptions, ObjectKind};
 use dbfinch::result::{CUT_MARK, Capped};
 use dbfinch::worker::{Command, Event};
 use tokio_util::sync::CancellationToken;
@@ -387,6 +387,7 @@ async fn exercise(dialect: &Dialect, request: &dbfinch::db::ConnectRequest) {
     // Edits applied in one transaction.
     edits(dialect, &mut client, &mut other).await;
     cancelled_edits(dialect, request, &mut client, &mut other).await;
+    cancelled_scripts(dialect, request, &mut client, &mut other).await;
     copied_inserts_run(dialect, &mut client).await;
 
     client.close().await;
@@ -1161,6 +1162,198 @@ async fn cancelled_edits(
     run(client, &format!("DROP TABLE {table}")).await;
 }
 
+/// A cancel ends the whole script and not only one of its statements.
+async fn cancelled_scripts(
+    dialect: &Dialect,
+    request: &dbfinch::db::ConnectRequest,
+    client: &mut DbClient,
+    other: &mut DbClient,
+) {
+    let engine = dialect.engine;
+    let table = format!("{}script", dialect.prefix);
+    run(client, &format!("CREATE TABLE {table} (id int)")).await;
+    let insert = format!("INSERT INTO {table} VALUES (1);\n");
+    let count = format!("SELECT COUNT(*) FROM {table}");
+    let options = ExecOptions::default();
+
+    // While a later statement runs.
+    let slow = match engine {
+        // SLEEP hides that it was stopped, so the script would go on.
+        Engine::MySql => {
+            "SELECT COUNT(*) FROM information_schema.collations a, information_schema.collations b, \
+             information_schema.collations c, information_schema.collations d WHERE a.id + b.id + c.id < d.id"
+        }
+        _ => dialect.sleep,
+    };
+    let script = format!("{insert}{slow};\n{insert}");
+    let started = Instant::now();
+    let (_, outcome) = run_with(client, &script, options, &cancel_after(400)).await;
+    assert!(outcome.unwrap_err().is_cancelled(), "{engine:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{engine:?}: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(scalar(other, &count).await.as_deref(), Some("1"), "{engine:?}");
+
+    // Between short ones, at different moments.
+    let script = insert.repeat(20_000);
+
+    for ms in [1, 40, 111, 260, 503] {
+        run(client, &format!("DELETE FROM {table}")).await;
+        let number = client.connection_number();
+        let started = Instant::now();
+        let (done, outcome) = run_with(client, &script, options, &cancel_after(ms)).await;
+        assert!(outcome.unwrap_err().is_cancelled(), "{engine:?}: {ms} ms");
+        let late = started.elapsed() - Duration::from_millis(ms);
+        let same = client.connection_number() == number;
+        eprintln!("{engine:?}: a script stopped {late:?} after the cancel, same connection: {same}");
+        assert!(late < Duration::from_secs(3), "{engine:?}: {late:?}");
+        let rows: usize = scalar(other, &count).await.unwrap().parse().unwrap();
+        // The answer of the last one can get lost in the cancel.
+        let answers = done.affected.len();
+        assert!(
+            (answers..=answers + 1).contains(&rows),
+            "{engine:?}: {rows} rows, {answers} answers"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            scalar(other, &count).await,
+            Some(rows.to_string()),
+            "{engine:?}: it runs on"
+        );
+    }
+
+    // An open transaction is kept, and with it the connection.
+    run(client, &format!("DELETE FROM {table}")).await;
+    let number = client.connection_number();
+    client.begin().await.expect("begin");
+    let (_, outcome) = run_with(client, &script, options, &cancel_after(150)).await;
+    assert!(outcome.unwrap_err().is_cancelled(), "{engine:?}");
+    assert!(
+        client.in_transaction() && client.connection_number() == number,
+        "{engine:?}"
+    );
+    client.rollback().await.expect("rollback");
+    assert_eq!(scalar(other, &count).await.as_deref(), Some("0"), "{engine:?}");
+    replaced_connection_is_told(request, script).await;
+
+    run(client, &format!("DROP TABLE {table}")).await;
+}
+
+/// Its temporary tables are gone then, so the user must learn of it.
+async fn replaced_connection_is_told(request: &dbfinch::db::ConnectRequest, script: String) {
+    let engine = request.connection.engine;
+    let request = request.clone();
+    let told = tokio::task::spawn_blocking(move || {
+        let worker = dbfinch::worker::start(std::sync::Arc::new(|| {}));
+        worker.send(Command::Open { session: 1, request });
+        let mut told = false;
+        let mut connections = Vec::new();
+
+        for (run_id, sql) in [(1, script), (2, "SELECT 1".into())] {
+            worker.send(Command::Execute {
+                session: 1,
+                run_id,
+                sql,
+                options: ExecOptions::default(),
+                manual: false,
+            });
+            let mut stop_at = (run_id == 1).then_some(200);
+
+            loop {
+                match worker.events.recv_timeout(Duration::from_secs(20)).expect("an event") {
+                    Event::Exec {
+                        event: ExecEvent::Affected { .. },
+                        ..
+                    } => {
+                        stop_at = stop_at.map(|left: i32| left - 1);
+
+                        if stop_at == Some(0) {
+                            worker.send(Command::Cancel { session: 1 });
+                        }
+                    }
+                    Event::Exec {
+                        event: ExecEvent::Message(text),
+                        ..
+                    } => {
+                        told |= text == dbfinch::worker::CONNECTION_REPLACED;
+                    }
+                    Event::RunFinished { result, connection, .. } => {
+                        assert_eq!(result.is_err_and(|e| e.is_cancelled()), run_id == 1);
+                        connections.push(connection.expect("a connection"));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(told, connections[0] != connections[1]);
+        told
+    });
+    let told = told.await.unwrap();
+    eprintln!("{engine:?}: connection replaced by a stop: {told}");
+}
+
+/// The error of a late statement in a long script counts too.
+async fn mysql_long_script(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    let script = format!("{}SELECT * FROM jbdb_missing", "DO 0;\n".repeat(12_000));
+    let (done, outcome) = run_with(&mut client, &script, ExecOptions::default(), &CancellationToken::new()).await;
+    let error = outcome.unwrap_err();
+    assert!(error.message.contains("jbdb_missing"), "{}", error.message);
+    assert_eq!((error.line, done.affected.len()), (Some(12_001), 12_000));
+}
+
+/// SLEEP hides that it was stopped, so the script goes on and is stopped again.
+async fn mysql_stop_that_is_hidden(request: &dbfinch::db::ConnectRequest) {
+    let mut client = connect(request).await;
+    let number = client.connection_number();
+    let script = "DO SLEEP(3); ".repeat(20);
+    let started = Instant::now();
+    let (_, outcome) = run_with(&mut client, &script, ExecOptions::default(), &cancel_after(300)).await;
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+
+    // Nothing of it is left on the server, and no late stop hits the next query.
+    let left = "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'DO SLEEP%'";
+    assert_eq!(scalar(&mut client, left).await.as_deref(), Some("0"));
+
+    for _ in 0..20 {
+        assert_eq!(scalar(&mut client, "SELECT SLEEP(0.02)").await.as_deref(), Some("0"));
+    }
+
+    eprintln!(
+        "MySql: stopped 20 sleeps in {:?}, same connection: {}",
+        started.elapsed(),
+        client.connection_number() == number
+    );
+}
+
+/// The server lets in no second connection that could stop the script.
+async fn mysql_stop_that_fails(request: &dbfinch::db::ConnectRequest) {
+    let mut admin = connect(request).await;
+    run(&mut admin, "DROP USER IF EXISTS jbdb_scratch").await;
+    run(&mut admin, "CREATE USER jbdb_scratch WITH MAX_USER_CONNECTIONS 1").await;
+    let mut single = request.clone();
+    single.connection.user = "jbdb_scratch".into();
+    single.connection.database = String::new();
+    single.database = None;
+    single.password = None;
+    let mut client = connect(&single).await;
+    let script = "DO 0; DO SLEEP(9); DO 0";
+    let (_, outcome) = run_with(&mut client, script, ExecOptions::default(), &cancel_after(200)).await;
+    let error = outcome.unwrap_err();
+    assert!(
+        !error.is_cancelled() && error.message.contains("may still run"),
+        "{}",
+        error.message
+    );
+    client.close().await;
+    run(&mut admin, "DROP USER jbdb_scratch").await;
+}
+
 /// A deferred trigger makes COMMIT itself slow. A cancel comes too late then.
 async fn postgres_cancel_while_edits_are_saved(request: &dbfinch::db::ConnectRequest) {
     use dbfinch::db::ParamStatement;
@@ -1520,6 +1713,9 @@ async fn mysql_read_only(request: &dbfinch::db::ConnectRequest) {
     }
 
     mysql_modes_that_hide_a_write(request).await;
+    mysql_long_script(request).await;
+    mysql_stop_that_is_hidden(request).await;
+    mysql_stop_that_fails(request).await;
 
     // A backslash is a letter then, so the text ends before the COMMIT.
     run(&mut client, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'").await;

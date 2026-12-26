@@ -23,6 +23,7 @@ pub type SessionId = u64;
 /// Idle time after which a session pings before running, to notice a
 /// connection the network dropped (SSM closes idle sessions after ~20 min).
 const PING_AFTER_IDLE: Duration = Duration::from_secs(45);
+pub const CONNECTION_REPLACED: &str = "The connection was replaced. Its temporary tables and settings are gone.";
 /// A ping that takes longer means a half-open connection: reconnect.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_secs(3);
@@ -917,7 +918,15 @@ async fn run_batch(
     };
 
     session.run_connection = session.client.as_ref().map(DbClient::connection_number);
-    session.client()?.execute(sql, options, &mut sink, token).await
+    let outcome = session.client()?.execute(sql, options, &mut sink, token).await;
+    let now = session.client.as_ref().map(DbClient::connection_number);
+
+    // A lost connection or transaction has its own message.
+    if now != session.run_connection && !session.in_transaction && !outcome.as_ref().is_err_and(|error| error.lost) {
+        sink(ExecEvent::Message(CONNECTION_REPLACED.into()));
+    }
+
+    outcome
 }
 
 /// Makes sure that the connection works, and opens a transaction if asked.

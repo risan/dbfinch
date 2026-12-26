@@ -22,7 +22,7 @@ use crate::sqlfile;
 use crate::sqltext;
 use crate::theme::Palette;
 use crate::update::Updater;
-use crate::worker::{self, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
+use crate::worker::{self, CONNECTION_REPLACED, Command, Event, Probe, SessionId, TxAction, WorkerHandle};
 
 use super::dialogs::Dialog;
 use super::editor::{CompletionSource, EditorState, RunRequest};
@@ -2570,9 +2570,8 @@ impl App {
                     self.toasts
                         .show("Connection lost: the open transaction was rolled back");
                 } else if new_connection && !result.as_ref().is_err_and(|error| error.lost) {
-                    let text = "The connection was replaced. Its temporary tables and settings are gone.";
-                    tab.messages.push(text.into());
-                    self.toasts.show(text);
+                    tab.messages.push(CONNECTION_REPLACED.into());
+                    self.toasts.show(CONNECTION_REPLACED);
                 }
 
                 match result {
