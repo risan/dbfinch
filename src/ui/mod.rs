@@ -147,6 +147,12 @@ impl eframe::App for App {
 impl App {
     /// Takes what happened since the last frame.
     fn before_drawing(&mut self, ctx: &egui::Context) {
+        // The grid of a tab in the background is not drawn. This comes first:
+        // rows that arrive can drop those of a tab without changes.
+        let active = self.active;
+        let hidden = self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != active);
+        hidden.for_each(|(_, tab)| tab.finish_cell());
+
         self.handle_events();
         self.follow_update(ctx);
         self.follow_saves(ctx);
@@ -270,6 +276,8 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return false;
         }
+
+        self.tabs.iter_mut().for_each(app::Tab::finish_cell);
 
         // First the files: unsaved work is asked about when they are done.
         let question = if !self.allow_close && !self.saves.is_empty() {
@@ -1327,7 +1335,22 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
     let prod = app
         .connection(&app.tabs[index].connection)
         .is_some_and(|c| c.env == EnvTag::Prod);
+    let (locked, applying) = (app.edits_locked(index), app.is_applying(app.tabs[index].id));
+    const PLAN_HIDES: &str = "The plan hides the rows. Click the result above it first.";
+    let old_rows = app.tabs[index].connection_changed();
+    let wait = if applying {
+        "Wait until your changes are applied"
+    } else {
+        "New rows are on their way"
+    };
     let tab = &mut app.tabs[index];
+    let table = tab.results.first().map(|result| &result.table);
+    // The buttons are drawn before the grid, which has not ended an open cell yet.
+    let finish_cell = |grid: &mut grid::GridState, edit: &mut grid::TableEdit| {
+        if let Some(table) = table {
+            grid.finish_edit(table, Some(edit));
+        }
+    };
 
     let Some(edit) = tab.edit.as_mut() else {
         if let Some(note) = &tab.edit_note {
@@ -1340,12 +1363,13 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     // They work on the rows, which a plan can hide.
     let rows_shown = tab.plan.as_ref().is_none_or(|plan| !plan.shown);
-    let add = ui.add_enabled_ui(rows_shown, |ui| {
+    let add = ui.add_enabled_ui(rows_shown && !locked, |ui| {
         widgets::tool_button(ui, icon::PLUS, "Add row", "Add a new row (sent on Apply)")
-            .on_disabled_hover_text("The plan hides the rows. Click the result above it first.")
+            .on_disabled_hover_text(if locked { wait } else { PLAN_HIDES })
     });
 
     if add.inner.clicked() {
+        finish_cell(&mut tab.grid, edit);
         edit.added.push(BTreeMap::new());
         let rows = tab.results.first().map(|r| r.table.row_count()).unwrap_or(0) + edit.added.len() - 1;
         tab.grid.scroll_to_row(rows);
@@ -1355,13 +1379,22 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     if ui
         .add_enabled(
-            rows.is_some() && rows_shown,
+            rows.is_some() && rows_shown && !locked,
             egui::Button::new(format!("{}  Delete row", icon::TRASH)).frame(false),
         )
         .on_hover_text("Mark the selected rows for deletion (sent on Apply)")
+        .on_disabled_hover_text(if locked {
+            wait
+        } else if !rows_shown {
+            PLAN_HIDES
+        } else {
+            "Select the rows first"
+        })
         .clicked()
         && let Some(rows) = rows
     {
+        // First, because this can take a new row away and move the others.
+        finish_cell(&mut tab.grid, edit);
         let table_rows = tab.results.first().map(|r| r.table.row_count()).unwrap_or(0);
         edit.toggle_delete(rows, table_rows);
     }
@@ -1370,23 +1403,44 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
 
     if pending > 0 {
         ui.separator();
-        let apply = egui::Button::new(RichText::new(format!("Apply ({pending})")).color(Color32::WHITE))
+        let label = if applying {
+            "Applying…".to_owned()
+        } else {
+            format!("Apply ({pending})")
+        };
+        let apply = egui::Button::new(RichText::new(label).color(Color32::WHITE))
             .fill(palette.accent)
             .corner_radius(CornerRadius::same(theme::RADIUS))
             .min_size(Vec2::new(0.0, 26.0));
 
         if ui
-            .add_enabled(tab.running.is_none(), apply)
+            .add_enabled(tab.running.is_none() && !locked, apply)
             .on_hover_text("Preview the SQL, then run it in one transaction")
+            .on_disabled_hover_text(if locked { wait } else { "Wait until the tab is ready" })
             .clicked()
             && let Some(result) = tab.results.first()
         {
+            finish_cell(&mut tab.grid, edit);
+
+            if old_rows {
+                app.toasts.show(app::OLD_ROWS);
+                return;
+            }
+
+            let pending = edit.pending();
+
+            // The open cell took back the only change.
+            if pending == 0 {
+                return;
+            }
+
             let statements = crate::editsql::apply_statements(&edit.target, &edit.row_edits(&result.table));
             let preview = crate::editsql::preview(&statements);
             let tab_id = tab.id;
             app.dialogs.push(Dialog::ApplyPreview {
                 tab: tab_id,
                 preview,
+                statements,
                 count: pending,
                 prod,
             });
@@ -1394,10 +1448,12 @@ fn table_edit_controls(ui: &mut Ui, app: &mut App, index: usize) {
         }
 
         if ui
-            .button(format!("{}  Revert", icon::ARROW_U_UP_LEFT))
+            .add_enabled(!locked, egui::Button::new(format!("{}  Revert", icon::ARROW_U_UP_LEFT)))
             .on_hover_text("Drop the pending changes")
+            .on_disabled_hover_text(wait)
             .clicked()
         {
+            finish_cell(&mut tab.grid, edit);
             edit.clear();
         }
     } else {
@@ -1659,6 +1715,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         }
         TabKind::Query => &[],
     };
+    let locked = app.edits_locked(index);
     let tab = &mut app.tabs[index];
     let result_index = tab.active_result;
     let editable = result_index == 0;
@@ -1674,6 +1731,7 @@ fn results(ui: &mut Ui, app: &mut App, index: usize) {
         links,
         table: &result.table,
         edit: if editable { tab.edit.as_mut() } else { None },
+        locked,
         engine,
         table_name,
         export_blocked,

@@ -132,13 +132,16 @@ pub struct ResultSource {
     table: bool,
     note: Option<&'static str>,
     /// Why this query cannot be saved to a file.
-    refused: Option<String>,
+    pub(super) refused: Option<String>,
 }
 
 const OWN_LIMIT: &str = "The query of this tab was changed, so the file has the rows of that query. If it has a limit \
                          of its own, the limit was kept.";
 const APPLYING: &str = "Wait until your changes are applied.";
 const CHANGED: &str = "The connection was closed or changed. Run the query again first.";
+/// A new session can lead to another server, which may have a row with the same key.
+pub(super) const OLD_ROWS: &str =
+    "The connection was changed after these rows were loaded. Nothing was applied. Revert, then run the table again.";
 const TOO_LONG_FOR_EXCEL: &str = "Excel opens only the first 1,048,576 lines of a file, so it does not show all rows.";
 const EXCEL_ROWS: u64 = 1_048_575;
 
@@ -189,6 +192,9 @@ pub struct Tab {
     pub shown_value: (String, String),
     pub close_after_transaction: bool,
     pub close_after_export: bool,
+    /// A session that was busy when its connection was edited. It still has
+    /// the old settings, so it is not used again once it is free.
+    old_session: Option<SessionId>,
     /// The `.sql` file of a query tab.
     pub file: Option<TabFile>,
     pub saving: Option<Saving>,
@@ -908,6 +914,7 @@ impl App {
             }
 
             if tab.is_running() || tab.in_transaction {
+                tab.old_session = tab.session;
                 continue;
             }
 
@@ -1257,9 +1264,11 @@ impl App {
     }
 
     pub fn close_tab(&mut self, index: usize, answered: Answered) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+
+        tab.finish_cell();
 
         if tab.exporting().is_some() {
             self.dialogs.push(Dialog::StopExport { tab: tab.id });
@@ -1322,6 +1331,7 @@ impl App {
 
     /// Closes the other tabs, except those with work that would be lost.
     pub fn close_other_tabs(&mut self, id: u64) {
+        self.tabs.iter_mut().for_each(Tab::finish_cell);
         let others: Vec<u64> = self
             .tabs
             .iter()
@@ -1542,6 +1552,8 @@ impl App {
 
     /// A new run replaces the rows that pending edits belong to.
     fn refuse_with_pending_edits(&mut self, index: usize) -> bool {
+        // A click in the toolbar comes before the grid sees that it lost the focus.
+        self.tabs[index].finish_cell();
         let pending = self.tabs[index].pending_edits() > 0;
 
         if pending {
@@ -1657,7 +1669,10 @@ impl App {
 
         let session_ok = {
             let tab = &self.tabs[index];
-            tab.session.is_some() && !matches!(tab.session_state, SessionState::Failed(_) | SessionState::Closed)
+            let old = tab.session == tab.old_session && !tab.in_transaction;
+            tab.session.is_some()
+                && !old
+                && !matches!(tab.session_state, SessionState::Failed(_) | SessionState::Closed)
         };
 
         if !session_ok {
@@ -1675,6 +1690,13 @@ impl App {
 
             if let Some(old) = tab.session.replace(session) {
                 self.worker.send(Command::Close { session: old });
+            }
+
+            // A plan or an export keeps the rows, which are from the old server.
+            if tab.old_session.take().is_some()
+                && let Some(source) = &mut tab.source
+            {
+                source.refused = Some(CHANGED.into());
             }
 
             tab.session_state = SessionState::Opening { since: Instant::now() };
@@ -1843,7 +1865,12 @@ impl App {
         }
     }
 
-    fn is_applying(&self, tab_id: u64) -> bool {
+    /// Whether new rows will replace the loaded ones, and changes to them.
+    pub fn edits_locked(&self, index: usize) -> bool {
+        self.tabs[index].is_loading() || self.is_applying(self.tabs[index].id)
+    }
+
+    pub fn is_applying(&self, tab_id: u64) -> bool {
         self.apply_runs.values().any(|id| *id == tab_id)
     }
 
@@ -2164,17 +2191,36 @@ impl App {
     }
 
     pub fn reconnect_tab(&mut self, tab_id: u64) {
-        if let Some(index) = self.tab_index(tab_id) {
-            let tab = &mut self.tabs[index];
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        // It would connect with the old settings. The next run opens a new one.
+        let edited = tab.session.is_none() || tab.session == tab.old_session;
 
-            if let Some(session) = tab.session {
-                tab.session_state = SessionState::Opening { since: Instant::now() };
-                tab.error = None;
-                // It says that the connection is lost, and offers this.
-                tab.plan
-                    .take_if(|plan| plan.result.as_ref().is_err_and(|error| error.lost));
-                self.worker.send(Command::Reconnect { session });
+        if edited && tab.is_running() {
+            self.toasts.show("Wait until the query has finished");
+            return;
+        }
+
+        tab.error = None;
+        // It says that the connection is lost, and offers this.
+        tab.plan
+            .take_if(|plan| plan.result.as_ref().is_err_and(|error| error.lost));
+
+        if edited {
+            tab.session_state = SessionState::Closed;
+            tab.in_transaction = false;
+
+            if let Some(session) = tab.session.take() {
+                self.worker.send(Command::Close { session });
             }
+
+            self.toasts
+                .show("The connection was changed. The next run uses its new settings.");
+        } else if let Some(session) = tab.session {
+            tab.session_state = SessionState::Opening { since: Instant::now() };
+            self.worker.send(Command::Reconnect { session });
         }
     }
 
@@ -2269,7 +2315,7 @@ impl App {
         });
     }
 
-    pub fn apply_edits(&mut self, tab_id: u64) {
+    pub fn apply_edits(&mut self, tab_id: u64, statements: Vec<crate::db::ParamStatement>) {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
@@ -2281,15 +2327,19 @@ impl App {
             return;
         }
 
+        if tab.connection_changed() {
+            self.toasts.show(OLD_ROWS);
+            return;
+        }
+
         if tab.is_running() || self.is_applying(tab_id) {
             return;
         }
 
-        let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
+        let (Some(_), Some(session)) = (&tab.edit, tab.session) else {
             return;
         };
 
-        let statements = crate::editsql::apply_statements(&edit.target, &edit.row_edits(&result.table));
         let run_id = self.next_id();
         self.apply_runs.insert(run_id, tab_id);
         self.worker.send(Command::Apply {
@@ -2304,6 +2354,12 @@ impl App {
             return;
         };
         let tab = &self.tabs[index];
+
+        if tab.connection_changed() {
+            self.toasts.show(CHANGED);
+            return;
+        }
+
         let (Some(edit), Some(result), Some(session)) = (&tab.edit, tab.results.first(), tab.session) else {
             self.toasts
                 .show("The full value needs a table view with a primary key.");
@@ -3052,6 +3108,7 @@ pub(super) fn new_tab(id: u64, title: String, kind: TabKind, connection: String,
         shown_value: Default::default(),
         close_after_transaction: false,
         close_after_export: false,
+        old_session: None,
         file: None,
         saving: None,
     }

@@ -70,6 +70,8 @@ pub enum Dialog {
     ApplyPreview {
         tab: u64,
         preview: String,
+        /// What the preview shows, and so what is sent.
+        statements: Vec<crate::db::ParamStatement>,
         count: usize,
         prod: bool,
     },
@@ -576,6 +578,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
         Dialog::ApplyPreview {
             tab,
             preview,
+            statements,
             count,
             prod,
         } => {
@@ -592,7 +595,7 @@ fn body(ui: &mut Ui, app: &mut App, dialog: &mut Dialog) -> Outcome {
             code_block(ui, app, preview, 320.0);
 
             match answer(ui, &palette, "Apply", *prod) {
-                Some(true) => app.apply_edits(*tab),
+                Some(true) => app.apply_edits(*tab, std::mem::take(statements)),
                 Some(false) => {}
                 None => return Outcome::Keep,
             }
